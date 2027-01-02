@@ -104,7 +104,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const float d = float(unpackHalf2x16(s.x | (s.y << 4) | (s.z << 8) | (s.w << 12)).x);
     const uint sc = scales[ib8 / 8];
     const uint qs = data_a[ib].qs[ib8];
-    const uint qh = data_a[ib].qh[ib16] >> (4 * (ib8 & 1));
+    const uint qh = uint(data_a[ib].qh[ib16]) >> (4 * (ib8 & 1));
     const float dl = d * (2 * bitfieldExtract(sc, 3 * int(ib16 & 3), 3) + 1);
     const float delta = ((qh & 8) != 0) ? -IQ1M_DELTA : IQ1M_DELTA;
     const int16_t grid = int16_t(iq1s_grid[qs | ((qh & 7) << 8)]);
@@ -158,7 +158,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint ib8 = idx % 4;
 
     const float d = float(data_a[ib].d);
-    const uint scale = (data_a[ib].scales[ib32] >> (2 * (ib8 & 2))) & 0xf;
+    const uint scale = (uint(data_a[ib].scales[ib32]) >> (2 * (ib8 & 2))) & 0xf;
     const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + scale));
     const uint qs = data_a[ib].qs[4 * ib32 + ib8];
     const uint sign7 = qs >> 9;
@@ -187,7 +187,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint ib8 = idx % 32;
     const uint ib32 = ib8 / 4;
 
-    const uint scale = (data_a[ib].scales[ib32] >> (2 * (ib8 & 2))) & 0xf;
+    const uint scale = (uint(data_a[ib].scales[ib32]) >> (2 * (ib8 & 2))) & 0xf;
     const uint qs = data_a[ib].qs[ib8];
     const uint qh = data_a[ib].qh[ib32];
     const uint qhshift = 2 * (ib8 % 4);
@@ -298,7 +298,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const float d = float(data_a[ib].d);
     const uint qs = data_a[ib].qs[iqs];
     const uint qh = data_a[ib].qh[iqh];
-    const int8_t sign = int8_t(data_a[ib].signs[iqs / 2] >> (4 * (idx % 2)));
+    const int8_t sign = int8_t(uint(data_a[ib].signs[iqs / 2]) >> (4 * (idx % 2)));
     const uint scale = data_a[ib].scales[iqs / 16];
     const float db = d * (1 + 2 * ((scale >> (4 * (iqh & 1))) & 0xf));
     const uint32_t grid = iq3s_grid[qs | ((qh << (8 - (iqs % 8))) & 256)];
@@ -319,7 +319,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint ib32 = (idx % 32) / 4;
     const uint iq = 4 * ib32 + (idx % 4);
 
-    const uint sl = (data_a[ib].scales_l[ib32/2] >> (4 * (ib32 & 1))) & 0xF;
+    const uint sl = (uint(data_a[ib].scales_l[ib32/2]) >> (4 * (ib32 & 1))) & 0xF;
     const uint sh = ((data_a[ib].scales_h) >> (2 * ib32)) & 3;
     const float d = float(data_a[ib].d);
     const float dl = d * float(int(sl | (sh << 4)) - 32);

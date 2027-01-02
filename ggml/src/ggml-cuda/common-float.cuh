@@ -34,9 +34,8 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     return static_cast<float>(xf) / 2;
 #elif defined(GGML_USE_HIP) && (defined(GCN) || defined(CDNA))
     // Prefer v_ldexp_f32 over 32-bit literals in VGPRs to preserve occupancy; RDNA uses bit-construct because v_ldexp_f32 is quarter-rate.
-    if (x == 0u || x == 0x7Fu) {
-        return 0.0f;
-    }
+    // Zero decodes naturally. Remap only 0x7F so the unrolled columns can share the weight decode.
+    x = x == 0x7Fu ? 0u : x;
     const uint32_t exp = (x >> 3) & 0xFu;
     const float man = (float) ((x & 7u) | (exp ? 8u : 0u));
     return ldexpf(man, max((int) exp - 11, -10));

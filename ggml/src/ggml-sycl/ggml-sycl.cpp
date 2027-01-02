@@ -108,6 +108,7 @@ int g_ggml_sycl_enable_optimize = 1;
 int g_ggml_sycl_enable_commu_fast = 0;
 int g_ggml_sycl_enable_graph = 0;
 int g_ggml_sycl_enable_dnn = 1;
+int g_ggml_sycl_dnn_deterministic = 0;
 int g_ggml_sycl_fa_onednn = 1;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
 int g_ggml_sycl_enable_mkl_fa = 1;
@@ -115,6 +116,8 @@ int g_ggml_sycl_fa_dpas = 1;
 int g_ggml_sycl_lightning_indexer = 0;
 int g_ggml_sycl_lightning_indexer_xmx_types = GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT;
 int g_ggml_sycl_lightning_indexer_xmx_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
+int g_ggml_sycl_fa_dpas_f16_kv = 0;
+int g_ggml_sycl_fa_dpas_q8_0_retile = 0;
 int g_ggml_sycl_memtrace = 0;
 int g_ggml_sycl_memtrace_step = 64;
 int g_ggml_sycl_enable_vmm = 1;
@@ -122,6 +125,10 @@ int g_ggml_sycl_enable_fusion = 1;
 int g_ggml_sycl_fuse_conv_window = 1;
 int g_ggml_sycl_enable_esimd = 1;
 int g_ggml_sycl_mmid_esimd = 1;
+int g_ggml_sycl_dense_esimd_max_cols = -1;  // -1: per weight type (ggml_sycl_dense_esimd_max_cols)
+int64_t g_ggml_sycl_dense_esimd_min_weights = 16 * 1024 * 1024;
+int g_ggml_sycl_dense_esimd_gm = 8;
+int g_ggml_sycl_dense_esimd_kranges = -1;
 int g_ggml_sycl_mmvq_wide = 1;
 int g_ggml_sycl_enable_xmx_esimd = 1;
 int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
@@ -131,11 +138,13 @@ int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
 int g_ggml_sycl_xmx_gather_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
 int g_ggml_sycl_xmx_emulated_hw = 0;
 int g_ggml_sycl_mmid_sched = GGML_SYCL_MMID_SCHED_DEVICE;
-int g_ggml_sycl_dynamic_precision = GGML_SYCL_DYNAMIC_PRECISION_DEFAULT;
+int g_ggml_sycl_fp16 = 0;
+int g_ggml_sycl_dynamic_precision = GGML_SYCL_DYNAMIC_PRECISION_F32;
 int g_ggml_sycl_dynamic_required_precision = GGML_SYCL_DYNAMIC_PRECISION_F32;
+int g_ggml_sycl_gdn_chunked = 1;
 static const char * ggml_sycl_dynamic_precision_names[] = { "F16", "BF16", "TF32", "F32" };
 
-// value of a GGML_SYCL_DYNAMIC_PRECISION-style variable; def if unset or invalid
+// value of a GGML_SYCL_DYNAMIC_PRECISION-style variable; def if unset, abort if invalid
 static int ggml_sycl_get_env_precision(const char * name, int def) {
     const char * env = getenv(name);
     if (!env) {
@@ -150,8 +159,8 @@ static int ggml_sycl_get_env_precision(const char * name, int def) {
             return i;
         }
     }
-    GGML_LOG_WARN("%s: unknown %s=%s, using %s\n", __func__, name, env, ggml_sycl_dynamic_precision_names[def]);
-    return def;
+    GGML_LOG_ERROR("%s: invalid %s=%s, expected F16, BF16, TF32 or F32\n", __func__, name, env);
+    GGML_ABORT("invalid %s", name);
 }
 int g_ggml_sycl_use_async_mem_op = 0;
 int g_ggml_sycl_use_async_mem_op_requested = 1;
@@ -443,6 +452,7 @@ static void ggml_check_sycl() try {
     if (!initialized) {
         initialize_sycl_begining();
 
+        g_ggml_sycl_fp16 = ggml_sycl_get_env("GGML_SYCL_OPT_BY_F16", 0);
         g_ggml_sycl_debug = ggml_sycl_get_env("GGML_SYCL_DEBUG", 0);
         g_ggml_sycl_dev_debug = ggml_sycl_get_env("GGML_SYCL_DEV_DEBUG", 0);
         g_ggml_sycl_fa_tile_debug = ggml_sycl_get_env("GGML_SYCL_FA_TILE_DEBUG", 0);
@@ -450,6 +460,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_enable_commu_fast = ggml_sycl_get_env("GGML_SYCL_ENABLE_COMMU_FAST", 0);
         g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
         g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
+        g_ggml_sycl_dnn_deterministic = ggml_sycl_get_env("GGML_SYCL_DNN_DETERMINISTIC", 0);
         g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
         g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
@@ -457,6 +468,23 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_lightning_indexer = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER", 0);
         g_ggml_sycl_lightning_indexer_xmx_types = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES", GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT);
         g_ggml_sycl_lightning_indexer_xmx_shapes = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
+        g_ggml_sycl_fa_dpas_f16_kv = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_F16_KV", 0);
+        if (g_ggml_sycl_fa_dpas_f16_kv != 0 && g_ggml_sycl_fa_dpas_f16_kv != 1) {
+            GGML_LOG_WARN("GGML_SYCL_FA_DPAS_F16_KV=%d: unsupported, disabling (supported: 0, 1)\n",
+                          g_ggml_sycl_fa_dpas_f16_kv);
+            g_ggml_sycl_fa_dpas_f16_kv = 0;
+        }
+        g_ggml_sycl_fa_dpas_q8_0_retile = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_Q8_0_RETILE", 0);
+        if (g_ggml_sycl_fa_dpas_q8_0_retile != 0 && g_ggml_sycl_fa_dpas_q8_0_retile != 1) {
+            GGML_LOG_WARN("GGML_SYCL_FA_DPAS_Q8_0_RETILE=%d: unsupported, disabling (supported: 0, 1)\n",
+                          g_ggml_sycl_fa_dpas_q8_0_retile);
+            g_ggml_sycl_fa_dpas_q8_0_retile = 0;
+        }
+        if (!g_ggml_sycl_fa_dpas) {
+            // the F16-KV / q8_0-retile arms apply only when the DPAS path is active
+            g_ggml_sycl_fa_dpas_f16_kv = 0;
+            g_ggml_sycl_fa_dpas_q8_0_retile = 0;
+        }
         g_ggml_sycl_memtrace = ggml_sycl_get_env("GGML_SYCL_MEMTRACE", 0);
         g_ggml_sycl_memtrace_step = ggml_sycl_get_env("GGML_SYCL_MEMTRACE_STEP", 64);
         g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
@@ -464,6 +492,11 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
         g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
         g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
+        g_ggml_sycl_dense_esimd_max_cols =
+            getenv("GGML_SYCL_DENSE_ESIMD_MAX_COLS") ? ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_MAX_COLS", 0) : -1;
+        g_ggml_sycl_dense_esimd_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS", 16 * 1024 * 1024);
+        g_ggml_sycl_dense_esimd_gm = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_GM", 8);
+        g_ggml_sycl_dense_esimd_kranges = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_KRANGES", -1);
         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
         g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
@@ -483,9 +516,21 @@ static void ggml_check_sycl() try {
             g_ggml_sycl_xmx_emulated_hw = 0;
         }
         g_ggml_sycl_dynamic_precision =
-            ggml_sycl_get_env_precision("GGML_SYCL_DYNAMIC_PRECISION", GGML_SYCL_DYNAMIC_PRECISION_DEFAULT);
+            ggml_sycl_get_env_precision("GGML_SYCL_DYNAMIC_PRECISION",
+                                        g_ggml_sycl_fp16 ? GGML_SYCL_DYNAMIC_PRECISION_F16 : GGML_SYCL_DYNAMIC_PRECISION_F32);
         g_ggml_sycl_dynamic_required_precision =
             ggml_sycl_get_env_precision("GGML_SYCL_DYNAMIC_REQUIRED_PRECISION", GGML_SYCL_DYNAMIC_PRECISION_F32);
+        g_ggml_sycl_gdn_chunked = ggml_sycl_get_env("GGML_SYCL_GDN_CHUNKED", 1);
+        {
+            // per-device choices that depend on the variables above
+            ggml_sycl_device_info & info = ggml_sycl_info();
+            for (int i = 0; i < info.device_count; ++i) {
+                sycl_device_info & dev = info.devices[i];
+                dev.gdn_xmx_combo      = ggml_sycl_gdn_xmx_combo(dpct::dev_mgr::instance().get_device(i));
+                // the fused GEMM core uses the Xe2 DPAS shape
+                dev.gdn_fused_core     = g_ggml_sycl_enable_esimd && ggml_sycl_xmx_supports_arch(dev.hw_info.arch);
+            }
+        }
 
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
         g_ggml_sycl_use_level_zero_api = ggml_sycl_get_env("GGML_SYCL_USE_LEVEL_ZERO_API", 1);
@@ -529,12 +574,6 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_DNNL: no\n");
 #endif
 
-#if defined(GGML_SYCL_F16)
-        GGML_LOG_INFO("  GGML_SYCL_F16: yes\n");
-#else
-        GGML_LOG_INFO("  GGML_SYCL_F16: no\n");
-#endif
-
 #if defined(GGML_SYCL_XMX_EMULATION)
         GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATION: yes (dpas and joint_matrix in software, slow)\n");
 #else
@@ -572,6 +611,7 @@ static void ggml_check_sycl() try {
 
         //Print the running environment variables for SYCL backend
         GGML_LOG_INFO("Running with Environment Variables:\n");
+        GGML_LOG_INFO("  GGML_SYCL_OPT_BY_F16: %d\n", g_ggml_sycl_fp16);
         GGML_LOG_INFO("  GGML_SYCL_DEBUG: %d\n", g_ggml_sycl_debug);
         GGML_LOG_INFO("  GGML_SYCL_DEV_DEBUG: %d\n", g_ggml_sycl_dev_debug);
         GGML_LOG_INFO("  GGML_SYCL_FA_TILE_DEBUG: %d\n", g_ggml_sycl_fa_tile_debug);
@@ -588,6 +628,7 @@ static void ggml_check_sycl() try {
 
 #if defined(GGML_SYCL_DNNL)
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: %d\n", g_ggml_sycl_enable_dnn);
+        GGML_LOG_INFO("  GGML_SYCL_DNN_DETERMINISTIC: %d\n", g_ggml_sycl_dnn_deterministic);
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
 #else
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: DNN disabled by compile flag\n");
@@ -599,6 +640,8 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER: %d\n", g_ggml_sycl_lightning_indexer);
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES: %d\n", g_ggml_sycl_lightning_indexer_xmx_types);
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES: %d\n", g_ggml_sycl_lightning_indexer_xmx_shapes);
+        GGML_LOG_INFO("  GGML_SYCL_FA_DPAS_F16_KV: %d\n", g_ggml_sycl_fa_dpas_f16_kv);
+        GGML_LOG_INFO("  GGML_SYCL_FA_DPAS_Q8_0_RETILE: %d\n", g_ggml_sycl_fa_dpas_q8_0_retile);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE_STEP: %d\n", g_ggml_sycl_memtrace_step);
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_COMMU_FAST: %d\n", g_ggml_sycl_enable_commu_fast);
@@ -621,12 +664,19 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_TYPES: %d\n", g_ggml_sycl_xmx_gather_types);
         GGML_LOG_INFO("  GGML_SYCL_MMID_SCHED: %d\n", g_ggml_sycl_mmid_sched);
         GGML_LOG_INFO("  GGML_SYCL_MMID_ESIMD: %d\n", g_ggml_sycl_mmid_esimd);
+        if (g_ggml_sycl_dense_esimd_max_cols < 0) {
+            GGML_LOG_INFO("  GGML_SYCL_DENSE_ESIMD_MAX_COLS: per weight type\n");
+        } else {
+            GGML_LOG_INFO("  GGML_SYCL_DENSE_ESIMD_MAX_COLS: %d\n", g_ggml_sycl_dense_esimd_max_cols);
+        }
+        GGML_LOG_INFO("  GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS: %lld\n", (long long) g_ggml_sycl_dense_esimd_min_weights);
         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
         GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATED_HW: %d\n", g_ggml_sycl_xmx_emulated_hw);
         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
                       ggml_sycl_dynamic_precision_names[g_ggml_sycl_dynamic_precision]);
         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_REQUIRED_PRECISION: %s\n",
                       ggml_sycl_dynamic_precision_names[g_ggml_sycl_dynamic_required_precision]);
+        GGML_LOG_INFO("  GGML_SYCL_GDN_CHUNKED: %d\n", g_ggml_sycl_gdn_chunked);
 
 #if defined(GGML_SYCL_SUPPORT_VMM)
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_VMM: %d\n", g_ggml_sycl_enable_vmm);
@@ -1200,6 +1250,12 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         queue_ptr stream_src = src_ctx->stream;
         size_t size = ggml_nbytes(src);
 
+        // dev2dev_memcpy is for two devices, its Level Zero path can hang on a copy within one device
+        if (src_ctx->device == dst_ctx->device) {
+            SYCL_CHECK(CHECK_TRY_ERROR(stream_dst->memcpy(dst->data, src->data, size).wait()));
+            return true;
+        }
+
         //todo. it's dirty solutino to walkaroud known issue:device2device cross GPUs.
         dev2dev_memcpy(dst_ctx->device, *stream_dst, src_ctx->device, *stream_src, dst->data, src->data, size);
 
@@ -1270,22 +1326,6 @@ static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     SYCL_CHECK(CHECK_TRY_ERROR((*stream).wait()));
 }
 
-static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
-    GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
-    if (buffer == nullptr) {
-        return;
-    }
-
-    ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
-
-    if (ctx != nullptr) {
-        for (ggml_tensor_extra_gpu * extra : ctx->tensor_extras) {
-            release_extra_gpu(extra);
-        }
-        ctx->tensor_extras.clear();  // reset the tensor_extras vector
-    }
-}
-
 static const ggml_backend_buffer_i ggml_backend_sycl_buffer_interface = {
     /* .free_buffer     = */ ggml_backend_sycl_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_sycl_buffer_get_base,
@@ -1297,7 +1337,9 @@ static const ggml_backend_buffer_i ggml_backend_sycl_buffer_interface = {
     /* .get_tensor_2d   = */ NULL,
     /* .cpy_tensor      = */ ggml_backend_sycl_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_sycl_buffer_clear,
-    /* .reset           = */ ggml_backend_sycl_buffer_reset,
+    // no reset: only compute buffers are reset and they hold no tensor extras.
+    // a reset hook also stops graph reuse in shared compute buffers
+    /* .reset           = */ NULL,
     /* .set_tensor_n    = */ NULL,
     /* .get_tensor_n    = */ NULL,
     /* .cpy_tensor_n    = */ NULL,
@@ -2495,6 +2537,8 @@ static void mul_mat_vec_nc_bf16_f32( // nc == non-contiguous
     const int row_dst = row_x;
     const int idst = channel*nrows_dst + row_dst;
 
+    GGML_UNUSED(stride3_x);
+
     float tmp = 0.0f;
 
     for (int col_x0 = 0; col_x0 < ncols_x; col_x0 += item_ct1.get_local_range(2)) {
@@ -2539,6 +2583,8 @@ static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
     const int idst = channel*nrows_dst + row_dst;
 
     float tmp = 0.0f;
+
+    GGML_UNUSED(stride3_x);
 
     for (int col_x0 = 0; col_x0 < ncols_x;
          col_x0 += item_ct1.get_local_range(2)) {
@@ -2753,8 +2799,8 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const 
 }
 
 
-static void sum_rows_f32_sycl(const float *x, float *dst, const int ncols,
-                              const int nrows, queue_ptr stream) {
+void sum_rows_f32_sycl(const float *x, float *dst, const int ncols,
+                       const int nrows, queue_ptr stream) {
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
     const sycl::range<3> block_nums(1, nrows, 1);
     stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
@@ -3236,10 +3282,12 @@ static void top_k_f32_sycl(
 }
 
 static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
-                               const int nrows, queue_ptr stream) {
+                               const int nrows, const int64_t s00, const int64_t s01,
+                               queue_ptr stream) {
     const sycl::range<3> block_dims(1, 1, SYCL_ARGMAX_BLOCK_SIZE);
     const sycl::range<3> block_nums(1, nrows, 1);
     const size_t shared_mem = 256 * sizeof(float);
+    const int64_t col_step = 256 * s00;
 
     stream->submit([&](sycl::handler &cgh) {
         sycl::local_accessor<float, 1> shared_data(
@@ -3254,10 +3302,11 @@ static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
                 const int row = item_ct1.get_global_id(1);
 
                 float max_val = -INFINITY;
-                int max_idx = -1;
+                int max_idx = tid;
 
-                for (int col = tid; col < ncols; col += 256) {
-                    float val = x[row * ncols + col];
+                const float * src = x + row * s01 + tid * s00;
+                for (int col = tid; col < ncols; col += 256, src += col_step) {
+                    float val = *src;
                     if (val > max_val) {
                         max_val = val;
                         max_idx = col;
@@ -3398,19 +3447,19 @@ inline void ggml_sycl_op_mul_mat_sycl(
     const int64_t ne0 = dst->ne[0]; // used by MKL only
     // the main device has a larger memory buffer to hold the results from all GPUs
     // ldc == nrows of the matrix that cuBLAS writes into
-    int ldc = id == ctx.device ? ne0 : row_diff; // used by MKL only
-
-#ifdef GGML_SYCL_F16
-    bool use_fp16 = true;  // TODO(Yu) SYCL capability check
-#else
-    bool use_fp16 = false;
-#endif
+        int ldc = id == ctx.device ? ne0 : row_diff; // used by MKL only
+        bool use_fp16 = g_ggml_sycl_fp16;
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
+    // oneDNN's jit gemm for m=1, k=1 assumes 4-byte aligned operands (libdnnl 3.13).
+    // At an odd element offset the output shifts by one column. A batch slice stride
+    // can put src0_dd_i there. Those shapes take the f32 route below instead.
+    const bool dnnl_m1k1_unaligned = row_diff == 1 && ne10 == 1 && ((uintptr_t) src0_dd_i % 4 != 0);
+
     // Fast path for bf16 src0
     if (src0->type == GGML_TYPE_BF16 && g_ggml_sycl_enable_dnn &&
         ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) && ggml_is_contiguous(src0) &&
-        row_diff == src0->ne[1]) {
+        row_diff == src0->ne[1] && !dnnl_m1k1_unaligned) {
         using bf16_t = sycl::ext::oneapi::bfloat16;
         ggml_sycl_pool_alloc<bf16_t> src1_as_bf16(ctx.pool(), src1_ncols*ne10);
         if (src1->type != GGML_TYPE_BF16) {
@@ -3664,10 +3713,12 @@ inline void ggml_sycl_op_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * d
 
     const int64_t ncols = dst->src[0]->ne[0];
     const int64_t nrows = ggml_nrows(dst->src[0]);
-    // the kernel indexes in 32-bit
-    GGML_ASSERT(ncols * nrows <= INT32_MAX);
+    const int64_t s00   = dst->src[0]->nb[0] / sizeof(float);
+    const int64_t s01   = dst->src[0]->nb[1] / sizeof(float);
+    // the kernel counts columns and rows in 32-bit
+    GGML_ASSERT(ncols <= INT32_MAX - SYCL_ARGMAX_BLOCK_SIZE && nrows <= INT32_MAX);
 
-    argmax_f32_i32_sycl(src0_dd, dst_dd, ncols, nrows, main_stream);
+    argmax_f32_i32_sycl(src0_dd, dst_dd, ncols, nrows, s00, s01, main_stream);
 }
 
 static void tri_f32_sycl(
@@ -4059,8 +4110,8 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                         scope_op_debug_print scope_dbg_print(__func__, "/quantize_row_q8_1_sycl", dst,
                                                              /*num_src=*/2, " : converting src1 to Q8_1");
                         try {
-                            quantize_row_q8_1_sycl<quantize_q8_1>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
-                                                                  src1_padded_col_size, stream);
+                            quantize_row_q8_1_sycl<quantize_f>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
+                                                               src1_padded_col_size, stream);
                         } catch (const sycl::exception & exc) {
                             std::cerr << "Quantize_row_q8_1_sycl error" << exc.what()
                                       << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
@@ -4217,11 +4268,11 @@ static void ggml_sycl_mul_mat_vec_nc(ggml_backend_sycl_context & ctx, const ggml
     GGML_ASSERT(!ggml_is_transposed(src0));
     GGML_ASSERT(!ggml_is_transposed(src1));
     GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer));
-    GGML_ASSERT(src0->type == GGML_TYPE_F16
 #ifdef GGML_SYCL_HAS_BF16
-                || src0->type == GGML_TYPE_BF16
+    GGML_ASSERT(src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
+#else
+    GGML_ASSERT(src0->type == GGML_TYPE_F16);
 #endif
-    );
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->ne[1] == 1);
     GGML_ASSERT(src1->ne[3] == 1);
@@ -5414,6 +5465,36 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
     return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 }
 
+// Widest product (activation columns) the dense ESIMD GEMM takes for a weight type. Above the size threshold the
+// crossover with dequantize + oneDNN depends on the type and the layout, not the size (B60, 16M-89M weights). The
+// caps follow the reordered layout a weight has after its first decode: the IQ formats dequantize slowly and still
+// win at 1024 columns; Q3_K, Q4_K, Q5_K and Q8_0 stop winning between 256 and 512, the other types above 128.
+// GGML_SYCL_DENSE_ESIMD_MAX_COLS replaces the table with one value for every type.
+static int ggml_sycl_dense_esimd_max_cols(ggml_type type) {
+    if (g_ggml_sycl_dense_esimd_max_cols >= 0) {
+        return g_ggml_sycl_dense_esimd_max_cols;
+    }
+    switch (type) {
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+            return 1024;
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q8_0:
+            return 256;
+        default:
+            return 128;
+    }
+}
+
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
@@ -5429,6 +5510,28 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     }
 
     const bool split = ggml_backend_buffer_is_sycl_split(src0->buffer);
+
+    // Dense ESIMD dequant GEMM (on by default) for the products where it beats the other kernels: more columns than
+    // the mat-vec kernels take (MMVQ up to 8, the XMX mat-vec on reordered weights up to GGML_SYCL_XMX_MAX_COLS), at
+    // most ggml_sycl_dense_esimd_max_cols() of them (wider, dequantize + oneDNN wins), and a weight of at least
+    // GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS values (on small matrices too few tiles fill the device).
+    const int64_t dense_n = src1->ne[1];
+    if (g_ggml_sycl_dense_esimd_max_cols != 0 && g_ggml_sycl_enable_esimd && !split && dst->op == GGML_OP_MUL_MAT &&
+        ggml_is_quantized(src0->type) && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 &&
+        dst->type == GGML_TYPE_F32 && dense_n > MMVQ_MAX_BATCH_SIZE &&
+        dense_n <= ggml_sycl_dense_esimd_max_cols(src0->type) &&
+        src0->ne[0] * src0->ne[1] >= g_ggml_sycl_dense_esimd_min_weights && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        !can_use_xmx_batch(ctx.device, src0, src1)) {
+        const auto * extra     = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+        const bool   reordered = extra && extra->optimized_feature.reorder;
+        if (ggml_sycl_dense_dequant_gemm_esimd(src0->type, src0->data, (const float *) src1->data,
+                                               ggml_sycl_src1_prec(dst), (float *) dst->data, src0->ne[1],
+                                               src1->ne[1], src0->ne[0], reordered, ctx.pool(), ctx.stream())) {
+            return;
+        }
+    }
+
     int64_t min_compute_capability = INT_MAX;
 
     if (split) {
@@ -5454,10 +5557,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
         use_dequantize_mul_mat_vec = false;
     }
-#ifdef GGML_SYCL_F16
     // dmmv may convert src1 to f16 in this build [TAG_GGML_PREC]
-    use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && ggml_sycl_src1_f16_ok(dst);
-#endif
+    if (g_ggml_sycl_fp16) {
+        use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && ggml_sycl_src1_f16_ok(dst);
+    }
 
     bool use_mul_mat_vec_q = can_use_mul_mat_vec_q(ctx.device, src0, src1, dst);
 
@@ -6355,7 +6458,7 @@ static void ggml_sycl_argsort(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
 static void ggml_sycl_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
+    GGML_ASSERT(ggml_is_matrix(dst->src[0]));
     ggml_sycl_op_argmax(ctx, dst);
 }
 
@@ -7342,12 +7445,10 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
         return true;
     }
 #endif
-#ifdef GGML_SYCL_F16
-    if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && ggml_is_contiguous(src0) &&
+    if (g_ggml_sycl_fp16 && (src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && ggml_is_contiguous(src0) &&
         ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED) {
         return true;
     }
-#endif
     // the F32 branch only uses oneDNN for large GEMMs and calls oneMKL directly otherwise
     const int64_t gemm_flops = src0->ne[1] * src1->ne[1] * src0->ne[0];
     return gemm_flops >= SYCL_F32_DNNL_MIN_GEMM_FLOPS;
@@ -8107,7 +8208,6 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             }
         case GGML_OP_CONCAT:
         case GGML_OP_DUP:
-        case GGML_OP_ARGMAX:
         case GGML_OP_NONE:
         case GGML_OP_RESHAPE:
         case GGML_OP_VIEW:
@@ -8121,6 +8221,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_DIV:
         case GGML_OP_REPEAT:
             return true;
+        case GGML_OP_ARGMAX:
+            return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_PAD_REFLECT_1D:
             return ggml_is_contiguous(op->src[0]) && op-> type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SQR:
@@ -8193,7 +8295,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_MEAN:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_ARGSORT:
-            return true;
+            return ggml_is_contiguous(op->src[0]);
         case GGML_OP_TOP_K: {
             const ggml_tensor * src0 = op->src[0];
             const int k = op->ne[0];
@@ -8254,13 +8356,15 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_DIAG:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_CROSS_ENTROPY_LOSS:
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
-            return true;
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32;
         case GGML_OP_SOLVE_TRI:
             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
         case GGML_OP_FLASH_ATTN_EXT:
-            // K/V row lists and dense bias are not supported
-            return op->src[5] == nullptr && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op)) && ggml_sycl_flash_attn_ext_supported(device, op);
+            // dense bias is not supported
+            return (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op)) && ggml_sycl_flash_attn_ext_supported(device, op);
         default:
             return false;
     }
@@ -8608,6 +8712,21 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     auto * ctx1 = (ggml_backend_sycl_context *) comm_ctx->backends[1]->context;
     queue_ptr q0 = ctx0->stream();
     queue_ptr q1 = ctx1->stream();
+
+    // Zero tensors skipped due to a zero-sized slice before reducing (matches CUDA/fallback behavior).
+    const bool compute0 = (tensors[0]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    const bool compute1 = (tensors[1]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    if (!compute0 && !compute1) {
+        q0->memset(tensors[0]->data, 0, nbytes);
+        q1->memset(tensors[1]->data, 0, nbytes);
+        return true;
+    }
+    if (!compute0) {
+        q0->memset(tensors[0]->data, 0, nbytes);
+    }
+    if (!compute1) {
+        q1->memset(tensors[1]->data, 0, nbytes);
+    }
 
     // Grow per-device byte buffers if needed (4 * nelem bytes each).
     if (comm_ctx->buf_nelem < nelem) {

@@ -89,6 +89,11 @@ cmake --build build --config Release
         cmake --preset x64-windows-llvm-release
         cmake --build build-x64-windows-llvm-release
         ```
+- Building on [Haiku](https://www.haiku-os.org/) (x86_64): the default CMake build works as-is. The CPU backend is supported, and the RPC backend can be enabled with `-DGGML_RPC=ON`:
+  ```bash
+  cmake -B build -DGGML_RPC=ON
+  cmake --build build --config Release -j $(nproc)
+  ```
 - If you want HTTPS/TLS features, you may install OpenSSL development libraries. If not installed, the project will build and run without SSL support.
   - **Debian / Ubuntu:** `sudo apt-get install libssl-dev`
   - **Fedora / RHEL / Rocky / Alma:** `sudo dnf install openssl-devel`
@@ -443,7 +448,7 @@ This provides GPU acceleration on AMD RDNA3, RDNA3.5 and RDNA4 GPUs (gfx1100, gf
 
 The backend statically links the HRX runtime and Loom compiler. It does not require `libhrx.so`, `libloomc.so`, or an installed HRX SDK at runtime.
 
-Building requires CMake 3.26 or newer, Python 3, and a C++20 compiler. CMake uses `FetchContent` to download [HRX v0.2.0](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) and verifies the archive's SHA-256 checksum.
+Building requires Python 3 and a C++20 compiler. Windows hosts require CMake 4.2 or newer. Other hosts require CMake 3.26 or newer. CMake uses `FetchContent` to download [HRX v0.2.0](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) and verifies the archive's SHA-256 checksum.
 
 ```bash
 cmake -B build -DGGML_HRX=ON

@@ -7,6 +7,13 @@ void llama_model_bitnet::load_arch_hparams(llama_model_loader & ml) {
         case 26: type = LLM_TYPE_3B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+
+    // 1bitLLM BitNet uses silu, Microsoft BitNet b1.58 2B4T uses relu2
+    hparams.llm_ffn_op = LLM_FFN_SILU;
+    std::string hidden_act;
+    if (ml.get_key(LLM_KV_HIDDEN_ACT, hidden_act, false)) {
+        hparams.llm_ffn_op = llm_ffn_op_type_from_string(hidden_act, hparams.llm_ffn_op, false);
+    }
 }
 
 void llama_model_bitnet::load_arch_tensors(llama_model_loader &) {
@@ -113,7 +120,7 @@ llama_model_bitnet::graph::graph(const llm_graph_params & params) : llm_graph_co
                 model.layers[il].ffn_gate, NULL,
                 NULL,                      NULL,
                 NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
+                hparams.llm_ffn_op, LLM_FFN_PAR, il);
         cb(cur, "ffn_sub_out", il);
 
         cur = build_norm(cur,

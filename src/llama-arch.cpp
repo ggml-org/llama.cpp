@@ -98,6 +98,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_GLM4,             "glm4"             },
     { LLM_ARCH_GLM4_MOE,         "glm4moe"          },
     { LLM_ARCH_GLM_DSA,          "glm-dsa"          },
+    { LLM_ARCH_GLM_LOOP,         "glm-loop"         },
     { LLM_ARCH_BITNET,           "bitnet"           },
     { LLM_ARCH_T5,               "t5"               },
     { LLM_ARCH_T5ENCODER,        "t5encoder"        },
@@ -140,6 +141,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_HY_V3,            "hy_v3"            },
     { LLM_ARCH_HY_V4,            "hy_v4"            },
     { LLM_ARCH_HY_V4_FLASH,      "hy_v4_flash"      },
+    { LLM_ARCH_HY_V4_NEXT_DFLY,  "hy_v4_next_dfly"  },
     { LLM_ARCH_SMOLLM3,          "smollm3"          },
     { LLM_ARCH_OPENAI_MOE,       "gpt-oss"          },
     { LLM_ARCH_LFM2,             "lfm2"             },
@@ -462,6 +464,16 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_NORM_BEFORE_RESIDUAL,  "%s.norm_before_residual" },
     { LLM_KV_NORM_BEFORE_FC,        "%s.norm_before_fc"       },
 
+    { LLM_KV_DFLY_SCHEMA_VERSION,                      "%s.schema_version"                     },
+    { LLM_KV_DFLY_TARGET_KV_LAYERS,                    "%s.target_kv_layers"                   },
+    { LLM_KV_DFLY_TARGET_INDEX_LAYERS,                 "%s.target_index_layers"                },
+    { LLM_KV_DFLY_TARGET_INDEX_TOP_K,                  "%s.target_index_top_k"                 },
+    { LLM_KV_DFLY_HIDDEN_CORRECTION_LENGTH,            "%s.hidden_correction_length"           },
+    { LLM_KV_DFLY_LOGIT_CORRECTION_RANK,               "%s.logit_correction_rank"              },
+    { LLM_KV_DFLY_MTP_FUSION,                          "%s.mtp_fusion"                         },
+    { LLM_KV_DFLY_ROPE_LAYOUT,                         "%s.rope_layout"                        },
+    { LLM_KV_DFLY_SOURCE_MROPE_SECTIONS,               "%s.source_mrope_sections"              },
+    { LLM_KV_DFLY_HAS_CONFIDENCE_HEAD,                 "%s.has_confidence_head"                },
     { LLM_KV_DFLASH_BLOCK_SIZE,                        "%s.block_size"                        },
     { LLM_KV_DFLASH_CONV_KERNEL_SIZE,                  "%s.conv_kernel_size"                  },
     { LLM_KV_DFLASH_CONV_GROUP_SIZE,                   "%s.conv_group_size"                   },
@@ -615,6 +627,8 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_FFN_LATENT_UP,                          "blk.%d.ffn_latent_up" },
     { LLM_TENSOR_FFN_POST_CONV,                          "blk.%d.ffn_post_conv" },
     { LLM_TENSOR_FFN_RES_QUERY,                          "blk.%d.ffn_res_query" },
+    { LLM_TENSOR_LOOP_GATE_0,                            "loop_gate_0" },
+    { LLM_TENSOR_LOOP_GATE_1,                            "loop_gate_1" },
     { LLM_TENSOR_LOOP_MSG_QUERY,                         "blk.%d.loop_msg_query" },
     { LLM_TENSOR_LOOP_Q_CTRL_DOWN,                       "blk.%d.loop_q_ctrl_down" },
     { LLM_TENSOR_LOOP_Q_CTRL_GAIN,                       "blk.%d.loop_q_ctrl_gain" },
@@ -812,6 +826,9 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_NEXTN_HNORM,                            "blk.%d.nextn.hnorm" },
     { LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD,                 "blk.%d.nextn.shared_head_head" },
     { LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,                 "blk.%d.nextn.shared_head_norm" },
+    { LLM_TENSOR_NEXTN_INPUT_LAYERNORM,                  "blk.%d.nextn.input_layernorm" },
+    { LLM_TENSOR_NEXTN_POST_ATTN_NORM,                   "blk.%d.nextn.post_attention_layernorm" },
+    { LLM_TENSOR_NEXTN_POST_NORM,                        "blk.%d.nextn.post_norm" },
     { LLM_TENSOR_NEXTN_HC_HEAD_NORM,                     "blk.%d.nextn.hc_head_norm" },
     { LLM_TENSOR_NEXTN_HC_HEAD_DOWN,                     "blk.%d.nextn.hc_head_down" },
     { LLM_TENSOR_NEXTN_HC_HEAD_UP,                       "blk.%d.nextn.hc_head_up" },
@@ -936,6 +953,20 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_FC,                                     "fc" },
     { LLM_TENSOR_D2T,                                    "d2t" },
     { LLM_TENSOR_FC_NORM,                                "fc_norm" },
+    { LLM_TENSOR_DFLY_FUSION_ENORM,                      "dfly_fusion_enorm" },
+    { LLM_TENSOR_DFLY_FUSION_HNORM,                      "dfly_fusion_hnorm" },
+    { LLM_TENSOR_DFLY_FUSION_EH,                         "dfly_fusion_eh" },
+    { LLM_TENSOR_DFLY_FUSION_GATE,                       "dfly_fusion_gate" },
+    { LLM_TENSOR_DFLY_FUSION_GATE1,                      "dfly_fusion_gate1" },
+    { LLM_TENSOR_DFLY_FUSION_GATE2,                      "dfly_fusion_gate2" },
+    { LLM_TENSOR_DFLY_CORRECTION_ENORM,                  "dfly_correction_enorm" },
+    { LLM_TENSOR_DFLY_CORRECTION_HNORM,                  "dfly_correction_hnorm" },
+    { LLM_TENSOR_DFLY_CORRECTION_GATE,                   "dfly_correction_gate" },
+    { LLM_TENSOR_DFLY_CORRECTION_UP,                     "dfly_correction_up" },
+    { LLM_TENSOR_DFLY_CORRECTION_DOWN,                   "dfly_correction_down" },
+    { LLM_TENSOR_DFLY_CORRECTION_SCALE,                  "dfly_correction_scale" },
+    { LLM_TENSOR_DFLY_CORRECTION_OUT,                    "dfly_correction_out" },
+    { LLM_TENSOR_DFLY_CONFIDENCE,                        "dfly_confidence" },
     { LLM_TENSOR_DSPARK_MARKOV_W1,                       "markov_w1" },
     { LLM_TENSOR_DSPARK_MARKOV_W2,                       "markov_w2" },
     { LLM_TENSOR_DSPARK_CONF_PROJ,                       "conf_proj" },
@@ -1320,6 +1351,9 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_NEXTN_HNORM,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_NEXTN_INPUT_LAYERNORM,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_NEXTN_POST_ATTN_NORM,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_NEXTN_POST_NORM,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_NEXTN_HC_HEAD_NORM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_NEXTN_HC_HEAD_DOWN,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_NEXTN_HC_HEAD_UP,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
@@ -1329,6 +1363,8 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_FFN_LATENT_UP,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_FFN_POST_CONV,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SSM_CONV}},
     {LLM_TENSOR_FFN_RES_QUERY,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_GATE_0,                {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_LOOP_GATE_1,                {LLM_TENSOR_LAYER_OUTPUT, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_LOOP_MSG_QUERY,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_LOOP_Q_CTRL_DOWN,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_LOOP_Q_CTRL_GAIN,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
@@ -1386,6 +1422,20 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_D2T,                        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_SET_ROWS}},
     // dspark
     {LLM_TENSOR_FC_NORM,                    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_FUSION_ENORM,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_FUSION_HNORM,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_FUSION_EH,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY_FUSION_GATE,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_FUSION_GATE1,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_FUSION_GATE2,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_CORRECTION_ENORM,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_CORRECTION_HNORM,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_CORRECTION_GATE,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY_CORRECTION_UP,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY_CORRECTION_DOWN,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY_CORRECTION_SCALE,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_CORRECTION_OUT,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY_CONFIDENCE,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_DSPARK_MARKOV_W1,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
     {LLM_TENSOR_DSPARK_MARKOV_W2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_DSPARK_CONF_PROJ,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
@@ -1602,6 +1652,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
         case LLM_ARCH_GRANITE_SWITCH:
         case LLM_ARCH_EAGLE3:
         case LLM_ARCH_DFLASH:
+        case LLM_ARCH_HY_V4_NEXT_DFLY:
         case LLM_ARCH_GEMMA4_ASSISTANT:
         case LLM_ARCH_LIMITE:
         case LLM_ARCH_INKLING2:
@@ -1637,10 +1688,12 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_HY_V4:
+        case LLM_ARCH_HY_V4_NEXT_DFLY:
         case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_BITNET:
         case LLM_ARCH_T5:
         case LLM_ARCH_COHERE_ASR_V2:
@@ -1669,6 +1722,20 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     }
 }
 
+bool llm_arch_supports_act_bf16(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool llm_arch_mmid_down_bf16(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_MISTRAL4:
@@ -1693,6 +1760,7 @@ bool llama_arch_supports_save(llm_arch arch) {
         case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_CLEF2:
         case LLM_ARCH_NEMOCHONK:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
         case LLM_ARCH_VLLM_DECISION2:
             return false;

@@ -16,7 +16,7 @@
 #include <openvino/op/matmul.hpp>
 #include <openvino/op/reduce_sum.hpp>
 #include <openvino/op/reshape.hpp>
-#include <openvino/op/slice.hpp>
+#include <openvino/op/scaled_dot_product_attention.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
 #include <openvino/op/util/op_types.hpp>
@@ -33,8 +33,102 @@ OutputVector translate_mulmat(const NodeContext & context) {
 
     int op_case = context.get_op_case();
 
+    if (op_case == 5) {
+        // Fused -nfa attention: MUL_MAT(K, Q) -> SOFT_MAX -> MUL_MAT(V, probs) lowered to SDPA.
+        auto info = context.get_fused_sdpa_info();
+        FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing fused SDPA metadata for MUL_MAT op_case 5");
+
+        auto q = convert_q_to_f16(context.get_input(info->q_name));
+
+        ov::Output<ov::Node> k;
+        ov::Output<ov::Node> v;
+        if (info->k_flat_kv.has_value() && info->v_flat_kv.has_value()) {
+            std::tie(k, v) = read_flat_kv_pair(context, *info->k_flat_kv, *info->v_flat_kv);
+        } else {
+            k = context.get_input(info->k_name);
+            if (k.get_element_type() != ov::element::f16) {
+                k = std::make_shared<ov::op::v0::Convert>(k, ov::element::f16);
+            }
+            auto v_raw = context.get_input(info->v_name);
+            if (info->v_is_transposed) {
+                ov::Output<ov::Node> v_cur = v_raw;
+                if (auto conv = ov::as_type_ptr<ov::op::v0::Convert>(v_cur.get_node_shared_ptr())) {
+                    v_cur = conv->input_value(0);
+                }
+                bool unwrapped = false;
+                if (auto tr = ov::as_type_ptr<ov::op::v1::Transpose>(v_cur.get_node_shared_ptr())) {
+                    if (auto perm_c = ov::as_type_ptr<ov::op::v0::Constant>(tr->input_value(1).get_node_shared_ptr());
+                        perm_c && perm_c->cast_vector<int64_t>() == std::vector<int64_t>{0, 2, 3, 1}) {
+                        ov::Output<ov::Node> v_in = tr->input_value(0);
+                        if (v_in.get_element_type() != ov::element::f16) {
+                            v_in = std::make_shared<ov::op::v0::Convert>(v_in, ov::element::f16);
+                        }
+                        v = std::make_shared<ov::op::v1::Transpose>(
+                            v_in, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
+                        unwrapped = true;
+                    }
+                }
+                if (!unwrapped) {
+                    if (v_raw.get_element_type() != ov::element::f16) {
+                        v_raw = std::make_shared<ov::op::v0::Convert>(v_raw, ov::element::f16);
+                    }
+                    v = std::make_shared<ov::op::v1::Transpose>(
+                        v_raw, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 1, 3, 2}));
+                }
+            } else {
+                v = v_raw.get_element_type() == ov::element::f16 ?
+                        v_raw :
+                        std::make_shared<ov::op::v0::Convert>(v_raw, ov::element::f16);
+            }
+        }
+
+        auto scale_node =
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<float>{info->scale});
+        ov::Output<ov::Node> mask;
+        if (!info->mask_name.empty()) {
+            const std::string mask_f16_key = "__sdpa_mask_f16_" + info->mask_name;
+            if (context.has_input(mask_f16_key)) {
+                mask = context.get_input(mask_f16_key);
+            } else {
+                mask = context.get_input(info->mask_name);
+                if (mask.get_element_type() != ov::element::f16) {
+                    mask = std::make_shared<ov::op::v0::Convert>(mask, ov::element::f16);
+                }
+                context.put_shared(mask_f16_key, mask);
+            }
+            mask = clamp_sdpa_mask_f16(context, info->mask_name, mask);
+        } else {
+            mask = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.0f});
+        }
+
+        ov::Output<ov::Node> res =
+            std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, mask, scale_node, /*causal=*/false);
+        if (!info->output_f16 && res.get_element_type() != context.get_output_type()) {
+            res = std::make_shared<ov::op::v0::Convert>(res, context.get_output_type());
+        }
+        return rename_outputs_with_suffix({res}, context.get_name());
+    }
+
+    if (op_case == 3 || op_case == 4) {
+        // Unfused flat-KV K (op_case 3, transpose_b=true) or token-major V (op_case 4, transpose_b=false) read.
+        auto kv_info = context.get_flat_kv_node_info(0);
+        FRONT_END_OP_CONVERSION_CHECK(kv_info.has_value(), "Missing flat KV slice metadata for MUL_MAT op_case ",
+                                      op_case);
+        ov::Output<ov::Node> B_kv = read_flat_kv_tensor(context, *kv_info);
+        ov::Output<ov::Node> A_kv = process_view_input_new(context, 1);
+        if (A_kv.get_element_type() != B_kv.get_element_type()) {
+            B_kv = std::make_shared<ov::op::v0::Convert>(B_kv, A_kv.get_element_type());
+        }
+        ov::Output<ov::Node> res = std::make_shared<ov::op::v0::MatMul>(A_kv, B_kv, false, op_case == 3);
+        if (res.get_element_type() != context.get_output_type()) {
+            res = std::make_shared<ov::op::v0::Convert>(res, context.get_output_type());
+        }
+        return rename_outputs_with_suffix({res}, context.get_name());
+    }
+
     ov::Output<ov::Node> B = process_view_input_new(context, 0);
     ov::Output<ov::Node> A = process_view_input_new(context, 1);
+    auto B_shape = context.get_input_shape(0).to_shape();
     const auto & B_info = B.get_node()->get_rt_info();
     // Only the weight node itself carries the zero-point correction (see extract_quantized_weights). A Slice or Reshape of the weight (a VIEW) has none and keeps the integer zero point.
     const auto zp_correction_it = B_info.find(GGML_OV_ZP_CORRECTION);
@@ -63,6 +157,8 @@ OutputVector translate_mulmat(const NodeContext & context) {
                 auto order = order_const->cast_vector<int64_t>();
                 if (order == std::vector<int64_t>{2, 0, 1, 3} || order == std::vector<int64_t>{3, 0, 1, 2}) {
                     std::swap(order[2], order[3]);
+                    // The batch expansion below must reshape B with the folded matrix axes.
+                    std::swap(B_shape[2], B_shape[3]);
                     B = std::make_shared<ov::op::v1::Transpose>(
                         tr->input_value(0),
                         ov::op::v0::Constant::create(ov::element::i64, {order.size()}, order));
@@ -72,9 +168,9 @@ OutputVector translate_mulmat(const NodeContext & context) {
         }
     }
 
-    // MUL_MAT stores the minimum src1 precision in op_params[3].
+    // MUL_MAT stores the minimum src1 precision in op_params[3]. op_case 6: raw target features (see compute_op_case).
     const auto * params = context.get_output_op_params();
-    const bool preserve_f32 = params != nullptr && params[3] == GGML_PREC_F32;
+    const bool preserve_f32 = (params != nullptr && params[3] == GGML_PREC_F32) || op_case == 6;
     if (preserve_f32) {
         if (A.get_element_type() != ov::element::f32) {
             A = std::make_shared<ov::op::v0::Convert>(A, ov::element::f32);
@@ -95,44 +191,40 @@ OutputVector translate_mulmat(const NodeContext & context) {
             ov::mark_as_precision_sensitive(node->input(0));
             ov::mark_as_precision_sensitive(node->input(1));
         }
+        if (op_case == 6) {
+            node->get_rt_info()[GGML_OV_F32_FEATURES] = true;
+        }
         return node;
     };
 
-    auto B_shape = context.get_input_shape(0).to_shape();
     auto A_shape = context.get_input_shape(1).to_shape();
     int64_t A_batch = A_shape[1];
     int64_t B_batch = B_shape[1];
 
-    auto A_batch_larger = A_batch > B_batch;
-    auto batch_large = A_batch_larger ? A_batch : B_batch;
-    auto batch_small = A_batch_larger ? B_batch : A_batch;
-
-    Output<Node> Z = A_batch_larger ? B : A;
-    auto Z_shape = A_batch_larger ? B_shape : A_shape;
-    int64_t factor = batch_large / batch_small;
-    if (factor > 1 && batch_small > 1 && A_batch_larger && A_shape[0] == B_shape[0]) {
+    // ggml_can_mul_mat: the batch of src1 (A) is a multiple of the batch of src0 (B)
+    const int64_t factor = A_batch / B_batch;
+    if (factor > 1 && B_batch > 1 && A_shape[0] == B_shape[0]) {
         // B is shared by groups of factor consecutive A matrices (grouped-query attention with `-fa off`: K and V
         // have fewer heads than Q and KQ). Stack each group along the rows of A instead of repeating B, which would
         // copy the whole K or V cache factor times per layer and token:
-        //   A [n, batch_large, rows, k] -> [n, batch_small, factor * rows, k] (a pure reshape: the group is adjacent)
-        //   A x B^T [n, batch_small, factor * rows, cols] -> [n, batch_large, rows, cols]
+        //   A [n, A_batch, rows, k] -> [n, B_batch, factor * rows, k] (a pure reshape: the group is adjacent)
+        //   A x B^T [n, B_batch, factor * rows, cols] -> [n, A_batch, rows, cols]
         // The zeros copy the input dimensions (special_zero), which may be dynamic.
         ov::Output<Node> A_grouped = std::make_shared<ov::op::v1::Reshape>(
-            A, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, batch_small, -1, 0}), true);
+            A, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, B_batch, -1, 0}), true);
         // A is often a Reshape of the grouped scores (see softmax): take them directly. With one Reshape less, the
         // OpenVINO SDPAFusion can match the attention
         const auto * A_reshape = ov::as_type<ov::op::v1::Reshape>(A.get_node());
         const auto * A_target =
             A_reshape != nullptr ? ov::as_type<ov::op::v0::Constant>(A_reshape->get_input_node_ptr(1)) : nullptr;
         if (context.is_stateful() && A_target != nullptr && A_reshape->get_special_zero() &&
-            A_target->cast_vector<int64_t>() == std::vector<int64_t>{0, batch_large, -1, 0} &&
-            A_reshape->get_input_partial_shape(0)[1] == batch_small) {
+            A_target->cast_vector<int64_t>() == std::vector<int64_t>{0, A_batch, -1, 0} &&
+            A_reshape->get_input_partial_shape(0)[1] == B_batch) {
             A_grouped = A_reshape->input_value(0);
         }
         ov::Output<Node> res = make_matmul(A_grouped, B);
         res = std::make_shared<ov::op::v1::Reshape>(
-            res, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, batch_large, -1, 0}),
-            true);
+            res, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, A_batch, -1, 0}), true);
         // lets SOFT_MAX work on the grouped scores (see softmax)
         res.get_node()->get_rt_info()[GGML_OV_GROUPED_ROWS] = factor;
         const auto output_type = context.get_output_type();
@@ -141,31 +233,22 @@ OutputVector translate_mulmat(const NodeContext & context) {
         }
         return rename_outputs_with_suffix({res}, context.get_name());
     }
-    if (factor > 1 && batch_small > 1) {
-        auto batch_large_node = ov::op::v0::Constant::create(ov::element::i64, {1}, std::vector<int64_t>{batch_large});
-        auto batch_small_node = ov::op::v0::Constant::create(ov::element::i64, {1}, std::vector<int64_t>{batch_small});
-        auto factor_node = ov::op::v0::Constant::create(ov::element::i64, {1}, std::vector<int64_t>{factor});
-
+    if (factor > 1 && B_batch > 1) {
         auto unsqueeze_axes = ov::op::v0::Constant::create(ov::element::i64, Shape{}, {2});
-        auto Z_unsqueezed = std::make_shared<ov::op::v0::Unsqueeze>(Z, unsqueeze_axes);
+        auto B_unsqueezed = std::make_shared<ov::op::v0::Unsqueeze>(B, unsqueeze_axes);
 
         auto broadcast_shape = ov::op::v0::Constant::create(
             ov::element::i64, {5}, {(int64_t) 1, (int64_t) 1, factor, (int64_t) 1, (int64_t) 1});
-        auto new_Z_shape = ov::op::v0::Constant::create(ov::element::i64, {4},
-                                                        {(int64_t) 0, batch_large, (int64_t) -1, (int64_t) Z_shape[3]});
+        auto new_B_shape = ov::op::v0::Constant::create(ov::element::i64, {4},
+                                                        {(int64_t) 0, A_batch, (int64_t) -1, (int64_t) B_shape[3]});
         if (op_case == 2) {
-            new_Z_shape = ov::op::v0::Constant::create(ov::element::i64, {4},
-                                                       {(int64_t) 0, batch_large, (int64_t) Z_shape[2], (int64_t) -1});
+            new_B_shape = ov::op::v0::Constant::create(ov::element::i64, {4},
+                                                       {(int64_t) 0, A_batch, (int64_t) B_shape[2], (int64_t) -1});
         }
 
-        auto Z_broadcasted = std::make_shared<ov::op::v3::Broadcast>(Z_unsqueezed, broadcast_shape,
+        auto B_broadcasted = std::make_shared<ov::op::v3::Broadcast>(B_unsqueezed, broadcast_shape,
                                                                      ov::op::BroadcastType::BIDIRECTIONAL);
-        Z = std::make_shared<ov::op::v1::Reshape>(Z_broadcasted, new_Z_shape, true);
-    }
-    if (A_batch_larger) {
-        B = Z;
-    } else {
-        A = Z;
+        B = std::make_shared<ov::op::v1::Reshape>(B_broadcasted, new_B_shape, true);
     }
 
     ov::Output<Node> res = make_matmul(A, B);

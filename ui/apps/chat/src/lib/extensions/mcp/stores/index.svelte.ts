@@ -30,6 +30,7 @@ import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 import {
 	currentHuggingFaceAccountHeaders,
 	refreshHuggingFaceAccount,
+	sentHuggingFaceAccountToken,
 	signInHuggingFaceAccountWithToken,
 	signOutHuggingFaceAccountOf
 } from '#lib/extensions/mcp/hf-account.ts';
@@ -299,7 +300,7 @@ class MCPStore implements McpHealthHost {
 	 * Builds server configuration from a settings entry; the client picks the transport from the URL.
 	 */
 	buildServerConfig(
-		entry: Pick<MCPServerSettingsEntry, 'headers' | 'url' | 'useProxy'>,
+		entry: Pick<MCPServerSettingsEntry, 'headers' | 'id' | 'url' | 'useProxy'>,
 		connectionTimeoutMs = DEFAULT_MCP_CONFIG.connectionTimeoutMs
 	): MCPServerConfig | undefined {
 		if (!entry?.url) {
@@ -319,8 +320,8 @@ class MCPStore implements McpHealthHost {
 			}
 		}
 
-		// the Hub's MCP server is signed in with the Hugging Face account's token, unless it was
-		// given an Authorization of its own, which wins
+		// the Hub's MCP server takes the Hugging Face account's token, unless it has a sign-in or an
+		// Authorization of its own, which win
 		const accountHeaders = currentHuggingFaceAccountHeaders(entry);
 
 		if (accountHeaders) headers = { ...headers, ...accountHeaders };
@@ -1211,6 +1212,11 @@ class MCPStore implements McpHealthHost {
 		// a removed one signs the account out
 		if (bearerTokenOf(updated.headers)) signInHuggingFaceAccountWithToken(updated);
 		else signOutHuggingFaceAccountOf(previous);
+	}
+
+	/** Whether the server's last connection used the Hugging Face account's token. */
+	usesHuggingFaceAccount(server: Pick<MCPServerSettingsEntry, 'headers' | 'id' | 'url'>): boolean {
+		return !!sentHuggingFaceAccountToken(server, this.serverConfigs.get(server.id)?.headers);
 	}
 
 	/**

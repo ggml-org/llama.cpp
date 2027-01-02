@@ -962,8 +962,23 @@ mtmd_image_size mtmd_image_preprocessor_qwen3vl::smart_resize(int width, int hei
 
 bool mtmd_image_preprocessor_qwen3vl::get_video_frame_size(int n_frames, int width, int height, mtmd_image_size & out) const {
     // Qwen3VLVideoProcessor (and Lfm3VlVideoProcessor) size: shortest_edge 4096, longest_edge 25165824, temporal_patch_size 2
-    out = smart_resize(width, height, hparams.patch_size * hparams.n_merge, 4096, 25165824, n_frames, 2);
+    const int     factor      = hparams.patch_size * hparams.n_merge;
+    const int64_t min_pixels  = 4096;
+    if (hparams.video_max_frame_tokens <= 0) {
+        out = smart_resize(width, height, factor, min_pixels, 25165824, n_frames, 2);
+        return true;
+    }
+    // cap_pixels_per_frame of Qwen3VLVideoProcessor: an even frame count shares max_frames * frame_cap pixels, each frame at most frame_cap
+    const int     n          = n_frames + n_frames % 2;
+    const int64_t frame_cap  = (int64_t) hparams.video_max_frame_tokens * factor * factor;
+    const int64_t longest    = hparams.video_max_frames > 0 ? frame_cap * hparams.video_max_frames : 25165824;
+    const int64_t per_frame  = std::max(std::min(frame_cap, longest / n), (int64_t) (min_pixels * 1.05));
+    out = smart_resize(width, height, factor, min_pixels, per_frame * n, n, 2);
     return true;
+}
+
+int mtmd_image_preprocessor_qwen3vl::get_video_max_frames() const {
+    return hparams.video_max_frames;
 }
 
 mtmd_image_preproc_out mtmd_image_preprocessor_qwen3vl::preprocess_video_frame(const mtmd_image_u8 & img) const {
@@ -2173,6 +2188,127 @@ mtmd_image_preproc_out mtmd_image_preprocessor_granite::preprocess(const mtmd_im
     entry.anyres.grid_y  = grid_y;
     entry.anyres.orig_nx = orig_size.width;
     entry.anyres.orig_ny = orig_size.height;
+    return output;
+}
+
+//
+// mtmd_image_preprocessor_granite_docling_v2
+//
+
+// HF get_tile_budget: dense_max_patches applies only when the page aspect is inside (dense_min_aspect, dense_max_aspect] and the tiled canvas under-resolves the page width.
+int mtmd_image_preprocessor_granite_docling_v2::get_page_max_patches(const mtmd_image_size & orig) const {
+    const int max_patches = hparams.preproc_max_patches > 0 ? hparams.preproc_max_patches : 1;
+    // Granite Docling V2 always crops to patches with min_patches = 1
+    if (max_patches <= 1) {
+        return 1;
+    }
+
+    const int   dense_max_patches = hparams.preproc_dense_max_patches;
+    const float dense_max_scale   = hparams.preproc_dense_max_scale;
+    const float dense_min_aspect  = hparams.preproc_dense_min_aspect;
+    const float dense_max_aspect  = hparams.preproc_dense_max_aspect;
+    if (dense_max_patches <= 0 || (dense_max_scale <= 0.0f && dense_min_aspect <= 0.0f)) {
+        return max_patches;
+    }
+    if (orig.width <= 0 || orig.height <= 0) {
+        return max_patches;
+    }
+
+    const float aspect_ratio = (float) orig.width / (float) orig.height;
+    if (dense_min_aspect > 0.0f && aspect_ratio <= dense_min_aspect) {
+        return max_patches;
+    }
+    if (dense_max_aspect > 0.0f && aspect_ratio > dense_max_aspect) {
+        return max_patches;
+    }
+
+    if (dense_max_scale > 0.0f) {
+        int grid_x = 1;
+        int grid_y = 1;
+        get_optimal_tiled_canvas(orig, max_patches, grid_x, grid_y);
+        if (!((float) grid_x * (float) hparams.image_size / (float) orig.width < dense_max_scale)) {
+            return max_patches;
+        }
+    }
+    return dense_max_patches;
+}
+
+// HF get_optimal_tiled_canvas: pick the grid whose aspect ratio is closest to the page, favouring more tiles on ties while the tiles still cover at most twice the page area.
+void mtmd_image_preprocessor_granite_docling_v2::get_optimal_tiled_canvas(
+        const mtmd_image_size & orig, int max_patches, int & grid_x, int & grid_y) const {
+    const int min_patches = 1;
+    const int tile        = hparams.image_size;
+    const int max_side    = std::min(max_patches, 16);
+
+    // grids ordered by tile count, then by width (HF sorted() is stable)
+    std::vector<mtmd_image_size> grids;
+    for (int w = 1; w <= max_side; w++) {
+        for (int h = 1; h <= max_side; h++) {
+            if (w * h >= min_patches && w * h <= max_patches) {
+                grids.push_back({w, h});
+            }
+        }
+    }
+    std::stable_sort(grids.begin(), grids.end(), [](const mtmd_image_size & a, const mtmd_image_size & b) {
+        return a.width * a.height < b.width * b.height;
+    });
+
+    const double aspect = (double) orig.width / (double) orig.height;
+    const double area   = (double) orig.width * (double) orig.height;
+
+    double best_ratio_diff = std::numeric_limits<double>::infinity();
+    mtmd_image_size best = {1, 1};
+    for (const auto & g : grids) {
+        const double ratio_diff = std::abs(aspect - (double) g.width / (double) g.height);
+        if (ratio_diff < best_ratio_diff) {
+            best_ratio_diff = ratio_diff;
+            best = g;
+        } else if (ratio_diff == best_ratio_diff) {
+            if (area > 0.5 * (double) tile * (double) tile * (double) g.width * (double) g.height) {
+                best = g;
+            }
+        }
+    }
+
+    grid_x = best.width;
+    grid_y = best.height;
+}
+
+mtmd_image_preproc_out mtmd_image_preprocessor_granite_docling_v2::preprocess(const mtmd_image_u8 & img) const {
+    const mtmd_image_size orig = img.get_size();
+    const int tile = hparams.image_size;
+    GGML_ASSERT(tile > 0);
+
+    int grid_x = 1;
+    int grid_y = 1;
+    const int max_patches = get_page_max_patches(orig);
+    if (max_patches > 1) {
+        get_optimal_tiled_canvas(orig, max_patches, grid_x, grid_y);
+    }
+
+    // the page is stretched to the canvas, so every tile is exactly image_size x image_size
+    slice_instructions inst;
+    inst.overview_size = {tile, tile};
+    inst.refined_size  = {tile * grid_x, tile * grid_y};
+    inst.grid_size     = {grid_x, grid_y};
+    for (int y = 0; y < grid_y; y++) {
+        for (int x = 0; x < grid_x; x++) {
+            inst.slices.push_back({x * tile, y * tile, {tile, tile}});
+        }
+    }
+
+    LOG_DBG("%s: grid size: %d x %d (%d tiles + %s)\n", __func__, grid_x, grid_y,
+            grid_x * grid_y, grid_x * grid_y > 1 ? "thumbnail" : "no thumbnail");
+
+    auto sliced = slice_image(img, inst);
+
+    mtmd_image_preproc_out output;
+    output.append(hparams, sliced.slices, true);
+    if (grid_x * grid_y > 1) {
+        output.append_overview(hparams, sliced.overview, true);
+    }
+    output.grid_x = grid_x;
+    output.grid_y = grid_y;
     return output;
 }
 

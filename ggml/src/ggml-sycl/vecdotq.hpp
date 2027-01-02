@@ -111,19 +111,38 @@ static __dpct_inline__ float vec_dot_q6_K_q8_1_impl_mmvq_scalar(
     return d * sumf;
 }
 
-static __dpct_inline__ void get_int_from_table_16(const uint32_t &q4,
-                                                  const uint8_t *values,
-                                                  int &val1, int &val2) {
+// Decode 8 nibbles of q4 to kvalues_iq4nl int8 values (low nibbles -> val1, high nibbles -> val2) without table loads.
+// With u = value + 128: u >> 4 is code - [9 <= code <= 14], and each bit of u & 15 is computed in-place for all 8 nibbles.
+static __dpct_inline__ void iq4nl_codes_to_int8(const uint32_t q4, int & val1, int & val2) {
+    const uint32_t l1 = q4 << 1;
+    const uint32_t l2 = q4 << 2;
+    const uint32_t l3 = q4 << 3;
+    const uint32_t r1 = q4 >> 1;
+    const uint32_t r2 = q4 >> 2;
+    const uint32_t r3 = q4 >> 3;
 
-    uint32_t aux32; const uint8_t * q8 = (const uint8_t *)&aux32;
-    aux32 = q4 & 0x0f0f0f0f;
-    uint16_t v1 = values[q8[0]] | (values[q8[1]] << 8);
-    uint16_t v2 = values[q8[2]] | (values[q8[3]] << 8);
-    val1 = v1 | (v2 << 16);
-    aux32 = (q4 >> 4) & 0x0f0f0f0f;
-    v1 = values[q8[0]] | (values[q8[1]] << 8);
-    v2 = values[q8[2]] | (values[q8[3]] << 8);
-    val2 = v1 | (v2 << 16);
+    // bits 0..3 of u, args: the code bits 0..3 moved to that position
+    const auto bit0 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return ~(q2 ^ ((q0 | q2) & ~(q1 ^ (q3 & (q1 | ~q2)))));
+    };
+    const auto bit1 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return q0 ^ ((q0 & ~q1) | (q2 & ~(q0 ^ q3)));
+    };
+    const auto bit2 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return (q0 & (q2 ^ q3)) | (q1 ^ (q2 | (q1 & q3)));
+    };
+    const auto bit3 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return ~((q3 | ~(q1 ^ q2)) & ~(q0 ^ (q1 | (q0 & q2))));
+    };
+    const uint32_t b01 = (bit0(q4, r1, r2, r3) & 0x55555555u) | (bit1(l1, q4, r1, r2) & 0xaaaaaaaau);
+    const uint32_t b23 = (bit2(l2, l1, q4, r1) & 0x55555555u) | (bit3(l3, l2, l1, q4) & 0xaaaaaaaau);
+    const uint32_t lo  = (b01 & 0x33333333u) | (b23 & 0xccccccccu);
+
+    const uint32_t c9_14 = r3 & ((q4 ^ r1) | (q4 ^ r2)) & 0x11111111u;
+    const uint32_t hi    = (q4 - c9_14) ^ 0x88888888u; // remove +128 offset
+
+    val1 = (int) ((lo & 0x0f0f0f0fu) | ((hi << 4) & 0xf0f0f0f0u));
+    val2 = (int) (((lo >> 4) & 0x0f0f0f0fu) | (hi & 0xf0f0f0f0u));
 }
 
 // Four E2M1 codes (one per byte, bits 0..3) to their kvalues_mxfp4 int8 values. SWAR arithmetic
@@ -899,7 +918,7 @@ static __dpct_inline__ float vec_dot_q4_0_q8_1_impl(const int * v, const int * u
 #define VDR_Q4_1_Q8_1_MMVQ 2
 #define VDR_Q4_1_Q8_1_MMQ  4
 
-template <int vdr>
+template <bool use_fp16, int vdr>
 static __dpct_inline__ float vec_dot_q4_1_q8_1_impl(const int *v, const int *u,
                                                     const sycl::half2 &dm4,
                                                     const sycl::half2 &ds8) {
@@ -916,19 +935,18 @@ static __dpct_inline__ float vec_dot_q4_1_q8_1_impl(const int *v, const int *u,
         sumi = dpct::dp4a(vi1, u[2 * i + 1], sumi);
     }
 
-#ifdef GGML_SYCL_F16
-    const sycl::float2 tmp =
-        (dm4 * ds8).convert<float, sycl::rounding_mode::automatic>();
-    const float d4d8 = tmp.x();
-    const float m4s8 = tmp.y();
-#else
-    const sycl::float2 dm4f =
-        dm4.convert<float, sycl::rounding_mode::automatic>();
-    const sycl::float2 ds8f =
-        ds8.convert<float, sycl::rounding_mode::automatic>();
-    const float d4d8 = dm4f.x() * ds8f.x();
-    const float m4s8 = dm4f.y() * ds8f.y();
-#endif // GGML_SYCL_F16
+    float d4d8;
+    float m4s8;
+    if constexpr (use_fp16) {
+        const sycl::float2 tmp = (dm4 * ds8).convert<float, sycl::rounding_mode::automatic>();
+        d4d8 = tmp.x();
+        m4s8 = tmp.y();
+    } else {
+        const sycl::float2 dm4f = dm4.convert<float, sycl::rounding_mode::automatic>();
+        const sycl::float2 ds8f = ds8.convert<float, sycl::rounding_mode::automatic>();
+        d4d8 = dm4f.x() * ds8f.x();
+        m4s8 = dm4f.y() * ds8f.y();
+    }
 
     // scale second part of sum by QI8_1/(vdr * QR4_1) to compensate for multiple threads adding it
     return sumi * d4d8 + m4s8 / (QI8_1 / (vdr * QR4_1));
@@ -972,7 +990,7 @@ vec_dot_q5_0_q8_1_impl(const int *vl, const int *vh, const int *u,
 #define VDR_Q5_1_Q8_1_MMVQ 2
 #define VDR_Q5_1_Q8_1_MMQ  4
 
-template <int vdr>
+template <bool use_fp16, int vdr>
 static __dpct_inline__ float
 vec_dot_q5_1_q8_1_impl(const int *vl, const int *vh, const int *u,
                        const sycl::half2 &dm5, const sycl::half2 &ds8) {
@@ -998,21 +1016,18 @@ vec_dot_q5_1_q8_1_impl(const int *vl, const int *vh, const int *u,
                           sumi); // SIMD dot product of quantized values
     }
 
-#ifdef GGML_SYCL_F16
-     const sycl::float2 tmp =
-        (dm5 * ds8).convert<float, sycl::rounding_mode::automatic>();
-    const float d5d8 = tmp.x();
-    const float m5s8 = tmp.y();
-
-
-#else
-    const sycl::float2 dm5f =
-        dm5.convert<float, sycl::rounding_mode::automatic>();
-    const sycl::float2 ds8f =
-        ds8.convert<float, sycl::rounding_mode::automatic>();
-    const float d5d8 = dm5f.x() * ds8f.x();
-    const float m5s8 = dm5f.y() * ds8f.y();
-#endif // GGML_SYCL_F16
+    float d5d8;
+    float m5s8;
+    if constexpr (use_fp16) {
+        const sycl::float2 tmp = (dm5 * ds8).convert<float, sycl::rounding_mode::automatic>();
+        d5d8 = tmp.x();
+        m5s8 = tmp.y();
+    } else {
+        const sycl::float2 dm5f = dm5.convert<float, sycl::rounding_mode::automatic>();
+        const sycl::float2 ds8f = ds8.convert<float, sycl::rounding_mode::automatic>();
+        d5d8 = dm5f.x() * ds8f.x();
+        m5s8 = dm5f.y() * ds8f.y();
+    }
 
     // scale second part of sum by QI5_1 / vdr to compensate for multiple threads adding it
     return sumi*d5d8 + m5s8 / (QI5_1 / vdr);
@@ -1050,7 +1065,7 @@ static __dpct_inline__ T vec_dot_q8_0_q8_1_impl(const int * v, const int * u, co
     return d8_0*d8_1 * ((T) sumi);
 }
 
-template <int vdr>
+template <bool use_fp16, int vdr>
 static __dpct_inline__ float vec_dot_q8_1_q8_1_impl(const int *v, const int *u,
                                                     const sycl::half2 &dm8,
                                                     const sycl::half2 &ds8) {
@@ -1063,19 +1078,18 @@ static __dpct_inline__ float vec_dot_q8_1_q8_1_impl(const int *v, const int *u,
         sumi = dpct::dp4a(v[i], u[i], sumi);
     }
 
-#ifdef GGML_SYCL_F16
-    const sycl::float2 tmp =
-        (dm8 * ds8).convert<float, sycl::rounding_mode::automatic>();
-    const float d8d8 = tmp.x();
-    const float m8s8 = tmp.y();
-#else
-    const sycl::float2 dm8f =
-        dm8.convert<float, sycl::rounding_mode::automatic>();
-    const sycl::float2 ds8f =
-        ds8.convert<float, sycl::rounding_mode::automatic>();
-    const float d8d8 = dm8f.x() * ds8f.x();
-    const float m8s8 = dm8f.y() * ds8f.y();
-#endif // GGML_SYCL_F16
+    float d8d8;
+    float m8s8;
+    if constexpr (use_fp16) {
+        const sycl::float2 tmp = (dm8 * ds8).convert<float, sycl::rounding_mode::automatic>();
+        d8d8 = tmp.x();
+        m8s8 = tmp.y();
+    } else {
+        const sycl::float2 dm8f = dm8.convert<float, sycl::rounding_mode::automatic>();
+        const sycl::float2 ds8f = ds8.convert<float, sycl::rounding_mode::automatic>();
+        d8d8 = dm8f.x() * ds8f.x();
+        m8s8 = dm8f.y() * ds8f.y();
+    }
 
     // scale second part of sum by QI8_1/ vdr to compensate for multiple threads adding it
     return sumi*d8d8 + m8s8 / (QI8_1 / vdr);
@@ -1135,6 +1149,7 @@ vec_dot_q2_0_q8_1(const void *__restrict__ vbq,
     return sum0 + sum1;
 }
 
+template <bool use_fp16>
 static __dpct_inline__ float
 vec_dot_q4_1_q8_1(const void *__restrict__ vbq,
                   const block_q8_1 *__restrict__ bq8_1, const int &iqs) {
@@ -1146,12 +1161,12 @@ vec_dot_q4_1_q8_1(const void *__restrict__ vbq,
 
 #pragma unroll
     for (int i = 0; i < VDR_Q4_1_Q8_1_MMVQ; ++i) {
-        v[i]    = get_int_from_uint8_aligned(bq4_1->qs, iqs + i);
+        v[i] = get_int_from_uint8_aligned(bq4_1->qs, iqs + i);
         u[2*i+0] = get_int_from_int8_aligned(bq8_1->qs, iqs + i);
         u[2*i+1] = get_int_from_int8_aligned(bq8_1->qs, iqs + i + QI4_1);
     }
 
-    return vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v, u, bq4_1->dm, bq8_1->ds);
+    return vec_dot_q4_1_q8_1_impl<use_fp16, VDR_Q4_1_Q8_1_MMVQ>(v, u, bq4_1->dm, bq8_1->ds);
 }
 
 #define VDR_MXFP4_Q8_1_MMVQ 2
@@ -1228,6 +1243,7 @@ vec_dot_q5_0_q8_1(const void *__restrict__ vbq,
     return vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ>(vl, vh, u, bq5_0->d, bq8_1->ds);
 }
 
+template <bool use_fp16>
 static __dpct_inline__ float
 vec_dot_q5_1_q8_1(const void *__restrict__ vbq,
                   const block_q8_1 *__restrict__ bq8_1, const int &iqs) {
@@ -1236,17 +1252,17 @@ vec_dot_q5_1_q8_1(const void *__restrict__ vbq,
 
     int vl[VDR_Q5_1_Q8_1_MMVQ];
     int vh[VDR_Q5_1_Q8_1_MMVQ];
-    int  u[2*VDR_Q5_1_Q8_1_MMVQ];
+    int u[2*VDR_Q5_1_Q8_1_MMVQ];
 
 #pragma unroll
     for (int i = 0; i < VDR_Q5_1_Q8_1_MMVQ; ++i) {
-        vl[i]   = get_int_from_uint8_aligned(bq5_1->qs, iqs + i);
-        vh[i]   = get_int_from_uint8_aligned(bq5_1->qh, 0) >> (4 * (iqs + i));
+        vl[i] = get_int_from_uint8_aligned(bq5_1->qs, iqs + i);
+        vh[i] = get_int_from_uint8_aligned(bq5_1->qh, 0) >> (4 * (iqs + i));
         u[2*i+0] = get_int_from_int8_aligned(bq8_1->qs, iqs + i);
         u[2*i+1] = get_int_from_int8_aligned(bq8_1->qs, iqs + i + QI5_1);
     }
 
-    return vec_dot_q5_1_q8_1_impl<VDR_Q5_1_Q8_1_MMVQ>(vl, vh, u, bq5_1->dm, bq8_1->ds);
+    return vec_dot_q5_1_q8_1_impl<use_fp16, VDR_Q5_1_Q8_1_MMVQ>(vl, vh, u, bq5_1->dm, bq8_1->ds);
 }
 
 static __dpct_inline__ float
@@ -1989,13 +2005,11 @@ vec_dot_iq4_nl_q8_1(const void *__restrict__ vbq,
     const uint16_t * q4 = (const uint16_t *)bq->qs + 2*iqs;
     const int32_t  * q8 = (const int32_t  *)bq8_1->qs + iqs;
 
-    const uint8_t * values = (const uint8_t *)kvalues_iq4nl;
-
     int v1, v2;
     int sumi1 = 0, sumi2 = 0;
     for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
         const uint32_t aux = q4[2*l] | (q4[2*l+1] << 16);
-        get_int_from_table_16(aux, values, v1, v2);
+        iq4nl_codes_to_int8(aux, v1, v2);
         sumi1 = dpct::dp4a(v1, q8[l + 0], sumi1);
         sumi2 = dpct::dp4a(v2, q8[l + 4], sumi2);
     }
@@ -2013,7 +2027,6 @@ vec_dot_iq4_xs_q8_1(const void *__restrict__ vbq,
 
 #if QK_K == 256
     const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq;
-    const uint8_t * values = (const uint8_t *)kvalues_iq4nl;
 
     // iqs is 0...7
     const int ib32 = iqs;
@@ -2024,7 +2037,7 @@ vec_dot_iq4_xs_q8_1(const void *__restrict__ vbq,
     int v1, v2;
     int sumi1 = 0, sumi2 = 0;
     for (int j = 0; j < 4; ++j) {
-        get_int_from_table_16(q4[j], values, v1, v2);
+        iq4nl_codes_to_int8(q4[j], v1, v2);
         sumi1 = dpct::dp4a(v1, q8[j + 0], sumi1);
         sumi2 = dpct::dp4a(v2, q8[j + 4], sumi2);
     }
@@ -2043,14 +2056,13 @@ struct reorder_vec_dot_iq4_32 {
     };
 
     static __dpct_inline__ weights decode(const uint8_t * qs, const float d) {
-        const sycl::int4 q4     = *reinterpret_cast<const sycl::int4 *>(qs);
-        const uint8_t *  values = (const uint8_t *) kvalues_iq4nl;
+        const sycl::int4 q4 = *reinterpret_cast<const sycl::int4 *>(qs);
 
         weights w;
-        get_int_from_table_16((uint32_t) q4.x(), values, w.v[0], w.v[4]);
-        get_int_from_table_16((uint32_t) q4.y(), values, w.v[1], w.v[5]);
-        get_int_from_table_16((uint32_t) q4.z(), values, w.v[2], w.v[6]);
-        get_int_from_table_16((uint32_t) q4.w(), values, w.v[3], w.v[7]);
+        iq4nl_codes_to_int8((uint32_t) q4.x(), w.v[0], w.v[4]);
+        iq4nl_codes_to_int8((uint32_t) q4.y(), w.v[1], w.v[5]);
+        iq4nl_codes_to_int8((uint32_t) q4.z(), w.v[2], w.v[6]);
+        iq4nl_codes_to_int8((uint32_t) q4.w(), w.v[3], w.v[7]);
         w.d = d;
         return w;
     }
