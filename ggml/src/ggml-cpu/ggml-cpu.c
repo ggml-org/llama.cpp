@@ -3269,6 +3269,73 @@ struct ggml_cplan ggml_graph_plan(
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+#define GGML_CPU_MAX_FUSED_ADDS 8
+
+static bool ggml_cpu_can_fuse_multi_add(
+        const struct ggml_cgraph * cgraph,
+        int node_n,
+        int n_adds) {
+
+    enum ggml_op fuse_ops[GGML_CPU_MAX_FUSED_ADDS];
+    for (int i = 0; i < n_adds; ++i) {
+        fuse_ops[i] = GGML_OP_ADD;
+    }
+
+    if (!ggml_can_fuse(cgraph, node_n, fuse_ops, n_adds)) {
+        return false;
+    }
+
+    for (int i = 0; i < n_adds; ++i) {
+        const struct ggml_tensor * node = cgraph->nodes[node_n + i];
+
+        if (node->type != GGML_TYPE_F32 || node->nb[0] != sizeof(float)) {
+            return false;
+        }
+
+        for (int s = 0; s < 2; ++s) {
+            const struct ggml_tensor * src = node->src[s];
+            if (src->type != GGML_TYPE_F32 || src->nb[0] != sizeof(float) || !ggml_are_same_shape(src, node)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+static int ggml_cpu_try_fuse_multi_add(
+        const struct ggml_cgraph * cgraph,
+        const int node_n,
+        const struct ggml_compute_params * params) {
+
+    if (cgraph->nodes[node_n]->op != GGML_OP_ADD) {
+        return 0;
+    }
+
+    int n_adds = 1;
+    while (node_n + n_adds < cgraph->n_nodes &&
+           cgraph->nodes[node_n + n_adds]->op == GGML_OP_ADD &&
+           n_adds < GGML_CPU_MAX_FUSED_ADDS) {
+        ++n_adds;
+    }
+
+    while (n_adds > 1 && !ggml_cpu_can_fuse_multi_add(cgraph, node_n, n_adds)) {
+        --n_adds;
+    }
+
+    if (n_adds <= 1) {
+        return 0;
+    }
+
+    struct ggml_tensor * add_nodes[GGML_CPU_MAX_FUSED_ADDS];
+    for (int i = 0; i < n_adds; ++i) {
+        add_nodes[i] = cgraph->nodes[node_n + i];
+    }
+
+    ggml_compute_forward_multi_add_fused(params, add_nodes, n_adds);
+    return n_adds - 1;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3280,6 +3347,11 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    const int n_fused_adds = ggml_cpu_try_fuse_multi_add(cgraph, node_n, params);
+    if (n_fused_adds > 0) {
+        return n_fused_adds;
+    }
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion

@@ -710,6 +710,69 @@ void ggml_compute_forward_add(
     }
 }
 
+void ggml_compute_forward_multi_add_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * const * add_nodes,
+        int n_adds) {
+
+    GGML_ASSERT(n_adds >= 2);
+
+    ggml_tensor * dst = add_nodes[n_adds - 1];
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->nb[0] == sizeof(float));
+
+    const int n_srcs = n_adds + 1;
+    const ggml_tensor * srcs[32];
+
+    GGML_ASSERT(n_srcs <= (int) (sizeof(srcs) / sizeof(srcs[0])));
+
+    srcs[0] = add_nodes[0]->src[0];
+    srcs[1] = add_nodes[0]->src[1];
+
+    for (int i = 1; i < n_adds; ++i) {
+        const ggml_tensor * prev = add_nodes[i - 1];
+        const ggml_tensor * node = add_nodes[i];
+
+        GGML_ASSERT(node->src[0] == prev || node->src[1] == prev);
+        srcs[i + 1] = node->src[0] == prev ? node->src[1] : node->src[0];
+    }
+
+    for (int i = 0; i < n_srcs; ++i) {
+        GGML_ASSERT(srcs[i]->type == GGML_TYPE_F32);
+        GGML_ASSERT(srcs[i]->nb[0] == sizeof(float));
+        GGML_ASSERT(ggml_are_same_shape(srcs[i], dst));
+    }
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne0 = dst->ne[0];
+    const int64_t ne1 = dst->ne[1];
+    const int64_t ne2 = dst->ne[2];
+
+    const int64_t nr = ggml_nrows(dst);
+    const int64_t dr = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i3 = ir/(ne2*ne1);
+        const int64_t i2 = (ir - i3*ne2*ne1)/ne1;
+        const int64_t i1 = ir - i3*ne2*ne1 - i2*ne1;
+
+        float * dst_row = (float *) ((char *) dst->data + i3*dst->nb[3] + i2*dst->nb[2] + i1*dst->nb[1]);
+        const float * src0_row = (const float *) ((const char *) srcs[0]->data + i3*srcs[0]->nb[3] + i2*srcs[0]->nb[2] + i1*srcs[0]->nb[1]);
+        const float * src1_row = (const float *) ((const char *) srcs[1]->data + i3*srcs[1]->nb[3] + i2*srcs[1]->nb[2] + i1*srcs[1]->nb[1]);
+
+        ggml_vec_add_f32(ne0, dst_row, src0_row, src1_row);
+
+        for (int i = 2; i < n_srcs; ++i) {
+            const float * src_row = (const float *) ((const char *) srcs[i]->data + i3*srcs[i]->nb[3] + i2*srcs[i]->nb[2] + i1*srcs[i]->nb[1]);
+            ggml_vec_acc_f32(ne0, dst_row, src_row);
+        }
+    }
+}
+
 // ggml_compute_forward_add_id
 
 static void ggml_compute_forward_add_id_f32(
