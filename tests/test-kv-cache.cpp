@@ -1,8 +1,13 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
+#include "llama-io.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstring>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -15,6 +20,225 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams.n_head_kv_arr.fill(1);
     std::iota(model.hparams.kv_source_impl.begin(), model.hparams.kv_source_impl.end(), 0);
     model.layers.resize(n_layer);
+}
+
+struct state_io : llama_io_write_i, llama_io_read_i {
+    std::vector<uint8_t> bytes;
+    std::vector<uint8_t> tensor_bytes;
+    size_t offset = 0;
+
+    void write(const void * src, size_t size) override {
+        const auto * begin = static_cast<const uint8_t *>(src);
+        bytes.insert(bytes.end(), begin, begin + size);
+        offset += size;
+    }
+
+    void read(void * dst, size_t size) override {
+        if (size > bytes.size() - offset) {
+            throw std::runtime_error("short state");
+        }
+        std::memcpy(dst, bytes.data() + offset, size);
+        offset += size;
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t start, size_t size) override {
+        const size_t old_size = bytes.size();
+        bytes.resize(old_size + size);
+        ggml_backend_tensor_get(tensor, bytes.data() + old_size, start, size);
+        tensor_bytes.insert(tensor_bytes.end(), bytes.begin() + old_size, bytes.end());
+        offset += size;
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t start, size_t size) override {
+        if (size > bytes.size() - offset) {
+            throw std::runtime_error("short tensor state");
+        }
+        ggml_backend_tensor_set(tensor, bytes.data() + offset, start, size);
+        offset += size;
+    }
+
+    size_t n_bytes() override { return offset; }
+};
+
+static void fill_tensors(llama_kv_cache & kv, uint8_t seed) {
+    ggml_init_params params = { 2 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    llama_kv_cache::slot_info sinfo;
+    sinfo.s0 = 0;
+    sinfo.s1 = kv.get_n_stream() - 1;
+    for (auto * tensor : { kv.get_k_storage(0), kv.get_v(ctx.get(), 0, kv.get_size(), sinfo) }) {
+        std::vector<uint8_t> data(ggml_nbytes(tensor));
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = seed + i % 251;
+        }
+        ggml_backend_tensor_set(tensor, data.data(), 0, data.size());
+        ++seed;
+    }
+}
+
+static void add_tokens(llama_kv_cache & kv, llama_seq_id seq_id, llama_pos p0, uint32_t n) {
+    llama_batch_allocr balloc(1);
+    llama_ubatch ubatch = balloc.ubatch_reserve(n, 1);
+    ubatch.seq_id_unq[0] = seq_id;
+    for (uint32_t i = 0; i < n; ++i) {
+        ubatch.token[i] = 1;
+        ubatch.pos[i] = p0 + i;
+        ubatch.n_seq_id[i] = 1;
+        ubatch.seq_id[i] = &seq_id;
+    }
+    const auto sinfo = kv.find_slot(ubatch, false);
+    GGML_ASSERT(!sinfo.empty());
+    kv.apply_ubatch(sinfo, ubatch);
+}
+
+static int test_state_restore() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 1);
+    int cases = 0;
+    int failures = 0;
+
+    for (bool unified : { false, true }) {
+        for (auto swa : { LLAMA_SWA_TYPE_NONE, LLAMA_SWA_TYPE_STANDARD, LLAMA_SWA_TYPE_CHUNKED }) {
+            llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, unified, 32, 3, 64, swa, nullptr, nullptr, nullptr, nullptr);
+            for (llama_state_seq_flags flags : { LLAMA_STATE_SEQ_FLAGS_NONE, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY }) {
+                const bool skipped = flags == LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY && swa == LLAMA_SWA_TYPE_NONE;
+                for (bool empty : { false, true }) {
+                    for (llama_seq_id src = 0; src < 3; ++src) {
+                        for (llama_seq_id dst = 0; dst < 3; ++dst) {
+                            kv.clear(true);
+                            if (!empty) {
+                                add_tokens(kv, src, 2, 3);
+                            }
+                            fill_tensors(kv, 17);
+                            state_io saved;
+                            kv.state_write(saved, src, flags);
+                            kv.clear(true);
+                            fill_tensors(kv, 101);
+                            state_io before[3];
+                            for (llama_seq_id seq = 0; seq < 3; ++seq) {
+                                add_tokens(kv, seq, 10 + seq * 5, 4);
+                                kv.state_write(before[seq], seq);
+                            }
+                            saved.offset = 0;
+                            kv.state_read(saved, dst, flags);
+                            bool ok = saved.offset == saved.bytes.size();
+                            for (llama_seq_id seq = 0; seq < 3; ++seq) {
+                                const bool replaced = seq == dst && !skipped;
+                                const llama_pos lo = replaced ? (empty ? -1 : 2) : 10 + seq * 5;
+                                const llama_pos hi = replaced ? (empty ? -1 : 4) : 13 + seq * 5;
+                                ok = ok && kv.seq_pos_min(seq) == lo && kv.seq_pos_max(seq) == hi;
+                                state_io after;
+                                kv.state_write(after, seq);
+                                if (replaced) {
+                                    ok = ok && after.tensor_bytes == saved.tensor_bytes;
+                                } else {
+                                    ok = ok && after.bytes == before[seq].bytes;
+                                }
+                            }
+                            ++cases;
+                            if (!ok) {
+                                ++failures;
+                                std::printf("RESTORE_FAIL unified=%d swa=%d flags=%u empty=%d src=%d dst=%d after=%d\n",
+                                        unified, swa, flags, empty, src, dst, kv.seq_pos_max(dst));
+                            }
+                        }
+                    }
+                }
+            }
+
+            const auto check = [&](bool ok, const char * name) {
+                ++cases;
+                if (!ok) {
+                    ++failures;
+                    std::printf("RESTORE_FAIL unified=%d swa=%d case=%s\n", unified, swa, name);
+                }
+            };
+
+            kv.clear(true);
+            state_io whole;
+            kv.state_write(whole, -1);
+            add_tokens(kv, 0, 0, 3);
+            add_tokens(kv, 1, 0, 3);
+            whole.offset = 0;
+            kv.state_read(whole, -1);
+            check(kv.seq_pos_max(0) == -1 && kv.seq_pos_max(1) == -1, "whole-empty");
+
+            state_io empty;
+            kv.state_write(empty, 2);
+            if (unified) {
+                add_tokens(kv, 0, 0, 3);
+                kv.seq_cp(0, 1, -1, -1);
+                empty.offset = 0;
+                kv.state_read(empty, 0);
+                check(kv.seq_pos_max(0) == -1 && kv.seq_pos_max(1) == 2, "shared-sibling");
+            }
+
+            llama_kv_cache mirror(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, unified, 32, 3, 64, swa, nullptr, nullptr, nullptr, nullptr);
+            add_tokens(kv, 2, 0, 3);
+            add_tokens(mirror, 2, 0, 3);
+            llama_kv_cache::slot_info_vec_t slots;
+            empty.offset = 0;
+            kv.state_read_sinfo(empty, 2, 0, &slots, nullptr);
+            empty.offset = 0;
+            mirror.state_read_sinfo(empty, 2, 0, nullptr, &slots);
+            check(kv.seq_pos_max(2) == -1 && mirror.seq_pos_max(2) == -1, "mirrored-empty");
+
+            add_tokens(kv, 2, 0, 3);
+            state_io invalid;
+            const uint32_t wrong_stream_count = 99;
+            invalid.write(&wrong_stream_count, sizeof(wrong_stream_count));
+            invalid.offset = 0;
+            bool rejected = false;
+            try {
+                kv.state_read(invalid, 2);
+            } catch (const std::runtime_error &) {
+                rejected = true;
+            }
+            check(rejected && kv.seq_pos_max(2) == 2, "invalid-header");
+
+            for (int malformed = 0; malformed < 3; ++malformed) {
+                kv.clear(true);
+                fill_tensors(kv, 43);
+                state_io before[3];
+                for (llama_seq_id seq = 0; seq < 3; ++seq) {
+                    add_tokens(kv, seq, 0, 3);
+                    kv.state_write(before[seq], seq);
+                }
+                state_io broken;
+                const uint32_t streams = kv.get_n_stream();
+                const uint32_t zero = 0;
+                const uint32_t oversized = kv.get_size() + 1;
+                broken.write(&streams, sizeof(streams));
+                if (malformed != 0) {
+                    for (uint32_t s = 0; s + 1 < streams; ++s) {
+                        broken.write(&zero, sizeof(zero));
+                    }
+                }
+                if (malformed == 2) {
+                    broken.write(&oversized, sizeof(oversized));
+                }
+                broken.offset = 0;
+                rejected = false;
+                try {
+                    kv.state_read(broken, 2);
+                } catch (const std::runtime_error &) {
+                    rejected = true;
+                }
+                bool ok = rejected;
+                for (llama_seq_id seq = 0; seq < 3; ++seq) {
+                    state_io after;
+                    kv.state_write(after, seq);
+                    // Oversized restores already clear the destination in state_clear().
+                    ok = ok && (malformed == 2 && seq == 2 ? kv.seq_pos_max(seq) == -1 : after.bytes == before[seq].bytes);
+                }
+                check(ok, malformed == 0 ? "truncated-first-stream" : malformed == 1 ? "truncated-last-stream" : "oversized-stream");
+            }
+        }
+    }
+    std::printf("RESTORE_MATRIX cases=%d failures=%d\n", cases, failures);
+    return failures == 0 ? 0 : 17;
 }
 
 int main() {
@@ -201,6 +425,7 @@ int main() {
         add(0, 5, 1);
         GGML_ASSERT(kv.seq_rm(0, 5, 6));
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
+
     }
 
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they
@@ -271,6 +496,7 @@ int main() {
         }
     }
 
+    const int result = test_state_restore();
     llama_backend_free();
-    return 0;
+    return result;
 }
