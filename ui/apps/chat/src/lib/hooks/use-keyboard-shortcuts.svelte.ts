@@ -1,7 +1,37 @@
+import { EditorView } from '@codemirror/view';
+import {
+	EDITING_HOST_SELECTOR,
+	MARKDOWN_EDITOR_SELECTOR,
+	MODIFIER_KEYS,
+	TEXT_INPUT_TYPES
+} from '#lib/constants/index.ts';
 import { KeyboardKey } from '#lib/enums/index.ts';
 import { conversationsStore, deviceStore, settingsStore, tabsStore } from '#lib/stores/index.ts';
-import { resolveTabTarget, resolveWindowCloseTab } from '#lib/utils/index.ts';
+import { isIMEComposing, resolveTabTarget, resolveWindowCloseTab } from '#lib/utils/index.ts';
 import { page } from '$app/state';
+
+/** Whether the key press comes from a text field that holds text, where Shift+arrows select. */
+function isInFieldWithText(target: EventTarget | null): boolean {
+	if (target instanceof HTMLTextAreaElement) return target.value !== '';
+
+	if (target instanceof HTMLInputElement) {
+		return TEXT_INPUT_TYPES.includes(target.type) && target.value !== '';
+	}
+
+	// a widget inside an editor (contenteditable="false"), such as a preview link, takes no text
+	if (!(target instanceof HTMLElement) || !target.isContentEditable) return false;
+
+	const host = target.closest(EDITING_HOST_SELECTOR);
+
+	if (!host) return false;
+
+	// the chat input is a CodeMirror editor, its DOM also holds the placeholder text
+	const editor = host.closest<HTMLElement>(MARKDOWN_EDITOR_SELECTOR);
+
+	if (editor) return (EditorView.findFromDOM(editor)?.state.doc.length ?? 0) > 0;
+
+	return host.textContent !== '';
+}
 
 interface KeyboardShortcutsCallbacks {
 	editActiveConversation?: () => void;
@@ -17,6 +47,9 @@ interface KeyboardShortcutsCallbacks {
 }
 
 export function useKeyboardShortcuts(callbacks: KeyboardShortcutsCallbacks) {
+	// set while the conversation shortcuts are cycling, so a draft restored on the way doesn't stop them
+	let isCyclingConversations = false;
+
 	function handleKeydown(event: KeyboardEvent) {
 		const isCmdOrCtrl = event.metaKey || event.ctrlKey;
 
@@ -109,14 +142,30 @@ export function useKeyboardShortcuts(callbacks: KeyboardShortcutsCallbacks) {
 			callbacks.deleteActiveConversation?.();
 		}
 
-		if (isCmdOrCtrl && event.shiftKey && event.key === KeyboardKey.ARROW_UP) {
-			event.preventDefault();
-			callbacks.navigateToPrevConversation?.();
+		const navigateToConversation =
+			event.key === KeyboardKey.ARROW_UP
+				? callbacks.navigateToPrevConversation
+				: event.key === KeyboardKey.ARROW_DOWN
+					? callbacks.navigateToNextConversation
+					: undefined;
+
+		const isConversationShortcut = !!navigateToConversation && isCmdOrCtrl && event.shiftKey;
+
+		// any other key press ends a run of switches; holding or pressing modifiers again doesn't
+		if (!isConversationShortcut && !MODIFIER_KEYS.includes(event.key)) {
+			isCyclingConversations = false;
 		}
 
-		if (isCmdOrCtrl && event.shiftKey && event.key === KeyboardKey.ARROW_DOWN) {
+		// in a field with text these keys extend the selection, unless the text is a draft the last
+		// switch restored, and during IME composition the IME owns them
+		if (
+			isConversationShortcut &&
+			!isIMEComposing(event) &&
+			(isCyclingConversations || !isInFieldWithText(event.target))
+		) {
 			event.preventDefault();
-			callbacks.navigateToNextConversation?.();
+			isCyclingConversations = true;
+			navigateToConversation();
 		}
 
 		if (isCmdOrCtrl && event.altKey && event.shiftKey && event.code === KeyboardKey.BRACKET_LEFT) {
