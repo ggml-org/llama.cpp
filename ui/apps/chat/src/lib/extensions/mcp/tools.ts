@@ -151,8 +151,9 @@ function listTools(): ToolProviderEntry[] {
 		}
 	}
 
-	// only while no server is connected: beside connected ones, a server that did not connect
-	// would offer the model tools without their schemas, which it could not run
+	// only while no server is connected: shown in the tools panel for display/toggling,
+	// marked previewOnly so disconnected health-check entries without schemas are never
+	// sent to the model (where calling them would fail with "Unknown tool")
 	for (const { serverId, serverName, tools } of connections.size === 0
 		? getToolsFromHealthChecks()
 		: []) {
@@ -167,7 +168,8 @@ function listTools(): ToolProviderEntry[] {
 					type: ToolCallType.FUNCTION
 				},
 				groupId: serverId,
-				groupLabel: serverName
+				groupLabel: serverName,
+				previewOnly: true
 			});
 		}
 	}

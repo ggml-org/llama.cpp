@@ -18,6 +18,7 @@ vi.mock('#lib/extensions/mcp/components/contributions/McpToolGroupIdentity.svelt
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { ToolSource } from '#lib/enums/index.ts';
 import type { ExtensionContext, FlowHook, ToolProvider } from '#lib/extensions/index.ts';
+import { extensions } from '#lib/extensions/index.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import {
 	contributeTools,
@@ -177,9 +178,57 @@ describe('MCP tool provider', () => {
 					type: 'function'
 				},
 				groupId: 'srv-1',
-				groupLabel: 'Docs'
+				groupLabel: 'Docs',
+				previewOnly: true
 			}
 		]);
+	});
+
+	it('does not offer disconnected health-check tools to the model', async () => {
+		const extId = 'mcp-health-preview-repro';
+
+		extensions.register({
+			id: extId,
+			load: async () => ({ default: { activate: contributeTools } })
+		});
+		await extensions.activate(extId);
+
+		try {
+			vi.spyOn(mcpStore, 'getHealthCheckState').mockImplementation((serverId) =>
+				serverId === 'srv-1'
+					? {
+							logs: [],
+							status: HealthCheckStatus.SUCCESS,
+							tools: [{ description: 'Search the docs', name: 'search' }]
+						}
+					: { status: HealthCheckStatus.IDLE }
+			);
+
+			expect(toolsStore.allTools.map((t) => t.definition.function.name)).toContain('search');
+			expect(
+				toolsStore.getEnabledToolsForLLM(new Set(), new Set()).map((def) => def.function.name)
+			).not.toContain('search');
+
+			// once a live connection exists, the same tool is offered with its real schema
+			mockConnections({
+				'srv-1': connection({
+					description: 'Search the docs',
+					inputSchema: { properties: { query: { type: 'string' } }, type: 'object' },
+					name: 'search'
+				})
+			});
+
+			expect(toolsStore.getEnabledToolsForLLM(new Set(), new Set())).toContainEqual({
+				function: {
+					description: 'Search the docs',
+					name: 'search',
+					parameters: { properties: { query: { type: 'string' } }, type: 'object' }
+				},
+				type: 'function'
+			});
+		} finally {
+			extensions.deactivate(extId);
+		}
 	});
 
 	it('runs a call through mcpStore and hands back its text', async () => {

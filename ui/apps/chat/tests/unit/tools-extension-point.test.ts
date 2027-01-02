@@ -154,6 +154,58 @@ describe('tools from an extension', () => {
 		expect(offered([], [ToolSource.MCP])).toContain('my_tool');
 	});
 
+	it('keeps previewOnly entries in the UI list but omits them from LLM tool definitions', async () => {
+		const runnableSearch: OpenAIToolDefinition = {
+			function: {
+				name: 'search',
+				parameters: { properties: { q: { type: 'string' } }, type: 'object' }
+			},
+			type: 'function'
+		};
+
+		await activateProvider(
+			makeProvider({
+				entries: () => [
+					{
+						definition: definition('search'),
+						groupId: 'srv-disconnected',
+						groupLabel: 'Disconnected',
+						previewOnly: true
+					},
+					{
+						definition: definition('only_preview'),
+						groupId: 'srv-disconnected',
+						groupLabel: 'Disconnected',
+						previewOnly: true
+					},
+					{
+						definition: runnableSearch,
+						groupId: 'srv-live',
+						groupLabel: 'Live'
+					}
+				]
+			})
+		);
+
+		expect(toolsStore.allTools.map((t) => t.definition.function.name)).toContain('only_preview');
+		expect(group('srv-disconnected').tools.map((t) => t.definition.function.name)).toEqual([
+			'search',
+			'only_preview'
+		]);
+
+		const forLlm = toolsStore.getEnabledToolsForLLM(new Set(), new Set());
+
+		expect(forLlm.map((def) => def.function.name)).not.toContain('only_preview');
+		// when another group provides a runnable tool of the same name, its schema is sent
+		expect(forLlm).toContainEqual(runnableSearch);
+		// disabling the runnable group must not leak its tool via the enabled previewOnly entry
+		expect(
+			toolsStore
+				.getEnabledToolsForLLM(new Set(['mcp:srv-live']), new Set())
+				.map((def) => def.function.name)
+		).not.toContain('search');
+	});
+
 	it('asks the provider for the icon of a group and of a tool call', async () => {
 		await activateProvider();
 

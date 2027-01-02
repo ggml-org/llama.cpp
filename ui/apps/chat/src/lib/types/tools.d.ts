@@ -24,6 +24,8 @@ export interface ToolEntry {
 	/** Stable selection identity: <source>:name, or <source>-<serverId>:name under a group */
 	key: string;
 	definition: OpenAIToolDefinition;
+	/** Listed for UI display/toggling only; not runnable and omitted from LLM requests */
+	previewOnly?: boolean;
 }
 
 export interface ToolGroup {
