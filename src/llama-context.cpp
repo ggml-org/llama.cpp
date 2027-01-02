@@ -938,7 +938,8 @@ void llama_context::resolve_act_type(const llama_memory_context_i * mctx, uint32
 
         // the prompt graph with all sequences and with one, and the token graph
         std::vector<std::pair<uint32_t, uint32_t>> shapes = { { n_tokens, n_seqs }, { n_seqs, n_seqs } };
-        if (n_seqs > 1) {
+        // the memory context spans the KV streams of all the sequences, so a graph with one sequence needs a unified cache
+        if (n_seqs > 1 && cparams.kv_unified) {
             shapes.push_back({ n_tokens, 1 });
         }
 
