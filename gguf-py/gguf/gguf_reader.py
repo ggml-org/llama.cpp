@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
+import struct
 import sys
 from collections import OrderedDict
 from typing import Any, Literal, NamedTuple, TypeVar, Union
@@ -208,11 +209,15 @@ class GGUFReader:
     def _get(
         self, offset: int, dtype: npt.DTypeLike, count: int = 1, override_order: None | Literal['I', 'S', '<'] = None,
     ) -> npt.NDArray[Any]:
+        # Slicing a plain ndarray view of the mapping is much cheaper than slicing the np.memmap itself
+        return self._view(self.data.view(np.ndarray), offset, dtype, count, override_order)
+
+    def _view(
+        self, buf: npt.NDArray[np.uint8], offset: int, dtype: npt.DTypeLike, count: int, override_order: None | Literal['I', 'S', '<'] = None,
+    ) -> npt.NDArray[Any]:
         count = int(count)
-        itemsize = int(np.empty([], dtype = dtype).itemsize)
-        end_offs = offset + itemsize * count
-        arr = self.data[offset:end_offs].view(dtype=dtype)[:count]
-        return arr.view(arr.dtype.newbyteorder(self.byte_order if override_order is None else override_order))
+        dt = np.dtype(dtype).newbyteorder(self.byte_order if override_order is None else override_order)
+        return buf[offset:offset + dt.itemsize * count].view(dt)[:count]
 
     def _push_field(self, field: ReaderField, skip_sum: bool = False) -> int:
         if field.name in self.fields:
@@ -232,6 +237,29 @@ class GGUFReader:
         if offset + 8 + int(slen[0]) > self.data.nbytes:
             raise ValueError(f'String length {int(slen[0])} exceeds remaining file size {self.data.nbytes - offset - 8}')
         return slen, self._get(offset + 8, np.uint8, slen[0])
+
+    # Fast path for an array of strings: same parts as calling _get_str() n_elems times.
+    def _get_str_array_parts(self, offs: int, n_elems: int) -> tuple[int, list[npt.NDArray[Any]]]:
+        buf = self.data.view(np.ndarray)
+        end = buf.nbytes
+        u64 = np.dtype(np.uint64).newbyteorder(self.byte_order)
+        read_len = struct.Struct('<Q' if self.endianess == GGUFEndian.LITTLE else '>Q').unpack_from
+        raw = memoryview(buf) # type: ignore
+        parts: list[npt.NDArray[Any]] = []
+        append = parts.append
+        for _ in range(n_elems):
+            start = offs + 8
+            if start > end:
+                raise ValueError(f'String array exceeds file size {end}')
+            slen, = read_len(raw, offs)
+            if slen > GGUF_MAX_STRING_LENGTH:
+                raise ValueError(f'String length {slen} exceeds maximum {GGUF_MAX_STRING_LENGTH}')
+            if start + slen > end:
+                raise ValueError(f'String length {slen} exceeds remaining file size {end - start}')
+            append(buf[offs:start].view(u64))
+            offs = start + slen
+            append(buf[start:offs])
+        return offs, parts
 
     def _get_field_parts(
         self, orig_offs: int, raw_type: int,
@@ -262,8 +290,24 @@ class GGUFReader:
             offs += int(alen.nbytes)
             aparts: list[npt.NDArray[Any]] = [raw_itype, alen]
             data_idxs: list[int] = []
+            gitype = GGUFValueType(itype)
+            nptype = self.gguf_scalar_to_np.get(gitype)
             if n_elems == 0:
-                types.append(GGUFValueType(itype))
+                types.append(gitype)
+            elif gitype == GGUFValueType.STRING:
+                types.append(gitype)
+                offs, str_parts = self._get_str_array_parts(offs, n_elems)
+                data_idxs = list(range(len(aparts) + 1, len(aparts) + len(str_parts), 2))
+                aparts += str_parts
+            elif nptype is not None:
+                types.append(gitype)
+                nbytes = np.dtype(nptype).itemsize * n_elems
+                if offs + nbytes > self.data.nbytes:
+                    raise ValueError(f'Array of {n_elems} elements exceeds remaining file size {self.data.nbytes - offs}')
+                data_idxs = list(range(len(aparts), len(aparts) + n_elems))
+                # one view of the whole array, split into the one-element parts callers expect
+                aparts.extend(self._get(offs, nptype, n_elems).reshape(-1, 1))
+                offs += nbytes
             else:
                 # FIXME: Handle multi-dimensional arrays properly instead of flattening
                 for idx in range(n_elems):
@@ -400,7 +444,7 @@ class GGUFReader:
                 n_elements = n_elems,
                 n_bytes = n_bytes,
                 data_offset = data_offs,
-                data = self._get(data_offs, item_type, item_count).reshape(np_dims),
+                data = self._view(self.data, data_offs, item_type, item_count).reshape(np_dims),
                 field = field,
             ))
         self.tensors = tensors
