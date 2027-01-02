@@ -4,7 +4,7 @@ import subprocess
 import numpy as np
 import pytest
 
-from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType, quantize, dequantize
+from gguf import GGUFEndian, GGUFReader, GGUFWriter, GGMLQuantizationType, quantize, dequantize
 
 
 @pytest.mark.parametrize("use_temp_file", [False, True])
@@ -45,6 +45,23 @@ def test_custom_alignment_in_split_files(tmp_path, alignment):
         reader = GGUFReader(shard)
         np.testing.assert_array_equal([t.data for t in reader.tensors], expected)
         assert reader.alignment == alignment
+
+
+@pytest.mark.parametrize("endian", [GGUFEndian.LITTLE, GGUFEndian.BIG])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_dequantize_float_tensor_byte_order(tmp_path, endian, dtype):
+    path = tmp_path / "float.gguf"
+    data = np.array([[1.0, -2.0], [3.5, 0.0]], dtype=dtype)
+    writer = GGUFWriter(path, "llama", endianess=endian)
+    writer.add_tensor("weight", data)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    tensor = GGUFReader(path).tensors[0]
+    decoded = dequantize(tensor.data, tensor.tensor_type)
+    np.testing.assert_array_equal(decoded, data.astype(np.float32), strict=True)
 
 
 @pytest.mark.parametrize("qtype", [GGMLQuantizationType.PTQ1_0, GGMLQuantizationType.TQ1_0])
