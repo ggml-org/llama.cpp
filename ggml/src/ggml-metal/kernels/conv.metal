@@ -1,13 +1,73 @@
 #include "common.h"
 
+static inline uint32_t im2col_fastdiv(uint32_t n, constant ggml_metal_fastdiv & fd) {
+    const uint32_t t = mulhi(n, fd.mp);
+    return (t + ((n - t) >> fd.sh1)) >> fd.sh2;
+}
+
 typedef void (im2col_t)(
         constant ggml_metal_kargs_im2col & args,
         device const float * x,
         device        char * dst,
         uint3 tgpig[[threadgroup_position_in_grid]],
-        uint3  tgpg[[threadgroups_per_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]);
+
+template <typename T, int32_t OW_TILE>
+static inline void im2col_run(
+        constant ggml_metal_kargs_im2col & args,
+        device const float * src,
+        device           T * pdst,
+        uint32_t ichw_start,
+        uint32_t ichw_end,
+        uint32_t tid,
+        uint32_t ntg,
+        int32_t  iow0,
+        int32_t  base_iiw,
+        int32_t  base_iih) {
+    const int32_t ow_n         = OW_TILE == 1 ? 1 : min(OW_TILE, args.OW - iow0);
+    const int32_t iiw_fast_max = OW_TILE == 1 ? 0 : (int32_t) max((int64_t) 0, (int64_t) args.IW - (int64_t) (OW_TILE - 1) * args.s0);
+    const int64_t chw64        = (int64_t) args.CHW;
+
+    for (uint32_t ichw = ichw_start + tid; ichw < ichw_end; ichw += ntg) {
+        const uint32_t iic = im2col_fastdiv(ichw, args.fd_KHW);
+        const uint32_t rem = ichw - iic * args.fd_KHW.d;
+        const uint32_t ikh = im2col_fastdiv(rem, args.fd_KW);
+        const uint32_t ikw = rem - ikh * args.fd_KW.d;
+
+        const int32_t iih = base_iih + (int32_t) ikh * args.d1;
+        int32_t       iiw = base_iiw + (int32_t) ikw * args.d0;
+
+        if (OW_TILE == 1) {
+            if (iih < 0 || iih >= args.IH || iiw < 0 || iiw >= args.IW) {
+                pdst[ichw] = T(0.0f);
+            } else {
+                pdst[ichw] = T(src[(uint64_t) iic * args.ofs1 + (uint64_t) iih * (uint64_t) args.IW + (uint64_t) iiw]);
+            }
+        } else {
+            device T * d = pdst + ichw;
+
+            if (iih < 0 || iih >= args.IH) {
+                for (int32_t t = 0; t < ow_n; ++t) {
+                    d[t * chw64] = T(0.0f);
+                }
+            } else {
+                device const float * srow = src + (uint64_t) iic * args.ofs1 + (uint64_t) iih * (uint64_t) args.IW;
+                if (ow_n == OW_TILE && iiw >= 0 && iiw < iiw_fast_max) {
+                    for (int32_t t = 0; t < OW_TILE; ++t) {
+                        d[t * chw64] = T(srow[iiw]);
+                        iiw += args.s0;
+                    }
+                } else {
+                    for (int32_t t = 0; t < ow_n; ++t) {
+                        d[t * chw64] = (iiw >= 0 && iiw < args.IW) ? T(srow[iiw]) : T(0.0f);
+                        iiw += args.s0;
+                    }
+                }
+            }
+        }
+    }
+}
 
 template <typename T>
 kernel void kernel_im2col(
@@ -15,49 +75,30 @@ kernel void kernel_im2col(
         device const float * x,
         device        char * dst,
         uint3 tgpig[[threadgroup_position_in_grid]],
-        uint3  tgpg[[threadgroups_per_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
-//    const int64_t IC = tgpg[0];
-    const int64_t OH = tgpg[1];
-    const int64_t OW = tgpg[2];
+    const int32_t  iow0 = (int32_t) tgpig[0] * args.ow_tile;
+    const uint32_t iz   = tgpig[1];
+    const int32_t  in   = (int32_t) im2col_fastdiv(iz, args.fd_OH);
+    const int32_t  ioh  = (int32_t) (iz - (uint32_t) in * args.fd_OH.d);
 
-    const int64_t KH = ntg[1];
-    const int64_t KW = ntg[2];
+    const uint32_t chunk      = (uint32_t) args.chunk;
+    const uint32_t ichw_start = tgpig[2] * chunk;
+    const uint32_t ichw_end   = min(ichw_start + chunk, (uint32_t) args.CHW);
 
-          int64_t in  = tpitg[0];
-    const int64_t ikh = tpitg[1];
-    const int64_t ikw = tpitg[2];
+    const int64_t  base_dst = (((int64_t) in * args.OH + ioh) * args.OW + iow0) * args.CHW;
+    const uint64_t base_src = (uint64_t) in * args.ofs0;
 
-    const int64_t iic = tgpig[0];
-    const int64_t ioh = tgpig[1];
-    const int64_t iow = tgpig[2];
+    device const float * src  = x + base_src;
+    device           T * pdst = (device T *) dst + base_dst;
 
-    const int64_t iiw = iow*args.s0 + ikw*args.d0 - args.p0;
-    const int64_t iih = ioh*args.s1 + ikh*args.d1 - args.p1;
+    const int32_t base_iiw = iow0 * args.s0 - args.p0;
+    const int32_t base_iih = ioh  * args.s1 - args.p1;
 
-    int64_t offset_dst = (in*OH*OW + ioh*OW + iow)*args.CHW + (iic*(KH*KW) + ikh*KW + ikw);
-
-    device T * pdst = (device T *) (dst);
-
-    if (iih < 0 || iih >= args.IH || iiw < 0 || iiw >= args.IW) {
-        while (in < args.N) {
-            pdst[offset_dst] = T(0.0f);
-            offset_dst += ntg[0]*args.CHW*OH*OW;
-
-            in += ntg[0];
-        }
+    if (args.ow_tile == 1) {
+        im2col_run<T, 1>(args, src, pdst, ichw_start, ichw_end, tpitg[0], ntg[0], iow0, base_iiw, base_iih);
     } else {
-        int64_t offset_src = in*args.ofs0 + iic*args.ofs1 + iih*args.IW + iiw;
-
-        while (in < args.N) {
-            pdst[offset_dst] = T(x[offset_src]);
-
-            offset_dst += ntg[0]*args.CHW*OH*OW;
-            offset_src += ntg[0]*args.ofs0;
-
-            in += ntg[0];
-        }
+        im2col_run<T, OP_IM2COL_OW_TILE>(args, src, pdst, ichw_start, ichw_end, tpitg[0], ntg[0], iow0, base_iiw, base_iih);
     }
 }
 
@@ -67,61 +108,83 @@ template [[host_name("kernel_im2col_f16")]] kernel im2col_t kernel_im2col<half>;
 template [[host_name("kernel_im2col_bf16")]] kernel im2col_t kernel_im2col<bfloat>;
 #endif
 
-// TODO: optimize
-typedef void (im2col_ext_t)(
+typedef void (im2col_flat_t)(
         constant ggml_metal_kargs_im2col & args,
         device const float * x,
         device        char * dst,
-        uint3 tgpig[[threadgroup_position_in_grid]],
-        uint3  tgpg[[threadgroups_per_grid]],
-        uint3 tpitg[[thread_position_in_threadgroup]],
-        uint3   ntg[[threads_per_threadgroup]]);
+        uint  tgpig[[threadgroup_position_in_grid]],
+        uint   tgpg[[threadgroups_per_grid]],
+        uint  tpitg[[thread_position_in_threadgroup]],
+        uint    ntg[[threads_per_threadgroup]]);
 
 template <typename T>
-kernel void kernel_im2col_ext(
+kernel void kernel_im2col_flat(
         constant ggml_metal_kargs_im2col & args,
         device const float * x,
         device        char * dst,
-        uint3 tgpig[[threadgroup_position_in_grid]],
-        uint3  tgpg[[threadgroups_per_grid]],      // tgpg[0] = D x IC x KH x KW, CHW = IC x KH x KW
-        uint3 tpitg[[thread_position_in_threadgroup]],
-        uint3   ntg[[threads_per_threadgroup]]) {  // [M, 1, 1]
-    const int64_t KHW = (int64_t)args.KHW;
+        uint  tgpig[[threadgroup_position_in_grid]],
+        uint   tgpg[[threadgroups_per_grid]],
+        uint  tpitg[[thread_position_in_threadgroup]],
+        uint    ntg[[threads_per_threadgroup]]) {
+    const uint64_t total  = (uint64_t) args.N * (uint64_t) args.OH * (uint64_t) args.OW * (uint64_t) args.CHW;
+    const uint64_t stride = (uint64_t) tgpg * (uint64_t) ntg;
 
-    const int64_t d   = tgpig[0] / args.CHW;
-    const int64_t chw = tgpig[0] % args.CHW;
-    const int64_t tgpig_0 = chw / KHW;  // 0 ~ (IC - 1)
-    const int64_t HW = tgpig[0] % KHW;
+    device T * pdst = (device T *) dst;
 
-    const int64_t tpitg_0 = (d * ntg[0]) + tpitg[0];
-    if (tpitg_0 >= args.N) {
+    if (args.OH == 1 && args.fd_KHW.d == args.fd_CHW.d && args.fd_KHW.d == args.fd_KW.d) {
+        const int64_t  iih     = -(int64_t) args.p1;
+        const bool     iih_oob = (iih < 0 || iih >= args.IH);
+        const uint64_t row_off = iih_oob ? 0 : (uint64_t) iih * (uint64_t) args.IW;
+
+        for (uint64_t idx64 = (uint64_t) tgpig * (uint64_t) ntg + (uint64_t) tpitg; idx64 < total; idx64 += stride) {
+            const uint32_t idx = (uint32_t) idx64;
+            const uint32_t pos = im2col_fastdiv(idx, args.fd_CHW);
+            const uint32_t ikw = idx - pos * args.fd_CHW.d;
+            const uint32_t in  = im2col_fastdiv(pos, args.fd_OW);
+            const int32_t  iow = (int32_t) (pos - in * args.fd_OW.d);
+
+            const int32_t  iiw = iow * args.s0 + (int32_t) ikw * args.d0 - args.p0;
+            if (iih_oob || iiw < 0 || iiw >= args.IW) {
+                pdst[idx] = T(0.0f);
+            } else {
+                pdst[idx] = T(x[(uint64_t) in * args.ofs0 + row_off + (uint64_t) iiw]);
+            }
+        }
         return;
     }
 
-    const int64_t tpitg_1 = HW / args.KW;
-    const int64_t tpitg_2 = HW % args.KW;
+    for (uint64_t idx64 = (uint64_t) tgpig * (uint64_t) ntg + (uint64_t) tpitg; idx64 < total; idx64 += stride) {
+        const uint32_t idx   = (uint32_t) idx64;
+        const uint32_t pos   = im2col_fastdiv(idx, args.fd_CHW);
+        const uint32_t ichw  = idx - pos * args.fd_CHW.d;
 
-    const int64_t iiw = tgpig[2] * args.s0 + tpitg_2 * args.d0 - args.p0;
-    const int64_t iih = tgpig[1] * args.s1 + tpitg_1 * args.d1 - args.p1;
+        const uint32_t in_oh = im2col_fastdiv(pos, args.fd_OW);
+        const int32_t  iow   = (int32_t) (pos - in_oh * args.fd_OW.d);
 
-    const int64_t offset_dst =
-        (tpitg_0 * tgpg[1] * tgpg[2] + tgpig[1] * tgpg[2] + tgpig[2]) * args.CHW +
-        (tgpig_0 * KHW + tpitg_1 * args.KW + tpitg_2);
+        const int32_t  in    = (int32_t) im2col_fastdiv(in_oh, args.fd_OH);
+        const int32_t  ioh   = (int32_t) (in_oh - (uint32_t) in * args.fd_OH.d);
 
-    device T * pdst = (device T *) (dst);
+        const uint32_t iic   = im2col_fastdiv(ichw, args.fd_KHW);
+        const uint32_t rem   = ichw - iic * args.fd_KHW.d;
 
-    if (iih < 0 || iih >= args.IH || iiw < 0 || iiw >= args.IW) {
-        pdst[offset_dst] = T(0.0f);
-    } else {
-        const int64_t offset_src = tpitg_0 * args.ofs0 + tgpig_0 * args.ofs1;
-        pdst[offset_dst] = T(x[offset_src + iih * args.IW + iiw]);
+        const uint32_t ikh   = im2col_fastdiv(rem, args.fd_KW);
+        const uint32_t ikw   = rem - ikh * args.fd_KW.d;
+
+        const int32_t iiw = iow * args.s0 + (int32_t) ikw * args.d0 - args.p0;
+        const int32_t iih = ioh * args.s1 + (int32_t) ikh * args.d1 - args.p1;
+
+        if (iih < 0 || iih >= args.IH || iiw < 0 || iiw >= args.IW) {
+            pdst[idx] = T(0.0f);
+        } else {
+            pdst[idx] = T(x[(uint64_t) in * args.ofs0 + (uint64_t) iic * args.ofs1 + (uint64_t) iih * (uint64_t) args.IW + (uint64_t) iiw]);
+        }
     }
 }
 
-template [[host_name("kernel_im2col_ext_f32")]] kernel im2col_ext_t kernel_im2col_ext<float>;
-template [[host_name("kernel_im2col_ext_f16")]] kernel im2col_ext_t kernel_im2col_ext<half>;
+template [[host_name("kernel_im2col_flat_f32")]] kernel im2col_flat_t kernel_im2col_flat<float>;
+template [[host_name("kernel_im2col_flat_f16")]] kernel im2col_flat_t kernel_im2col_flat<half>;
 #if defined(GGML_METAL_HAS_BF16)
-template [[host_name("kernel_im2col_ext_bf16")]] kernel im2col_ext_t kernel_im2col_ext<bfloat>;
+template [[host_name("kernel_im2col_flat_bf16")]] kernel im2col_flat_t kernel_im2col_flat<bfloat>;
 #endif
 
 template <typename T>
