@@ -1894,6 +1894,15 @@ class tinyBLAS_Q0_ARM {
 #endif // __ARM_FEATURE_DOTPROD
 
 #if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__)
+// PQ2_0 packs 128 weights per block while B-blocks cover 32: one A-block
+// serves 4 K-steps. These select block and quarter; identity for the rest.
+template <typename T> inline int64_t pq_ablk(const T *, int64_t l) { return l; }
+inline int64_t pq_ablk(const block_pq2_0 *, int64_t l) { return l >> 2; }
+template <typename T> inline int pq_absub(const T *, int64_t) { return 0; }
+inline int pq_absub(const block_pq2_0 *, int64_t l) { return (int)(l & 3); }
+template <typename T> struct pq_ksteps { static const int64_t v = 1; };
+template <> struct pq_ksteps<block_pq2_0> { static const int64_t v = 4; };
+
 template <typename TA, typename TB, typename TC>
 class tinyBLAS_Q0_AVX {
   public:
@@ -2079,14 +2088,16 @@ class tinyBLAS_Q0_AVX {
             int64_t ii = m0 + job / xtiles * 4;
             int64_t jj = n0 + job % xtiles * RN;
             __m256 Cv[RN][4] = {};
-            for (int64_t l = 0; l < k; ++l) {
-                uint64_t a_delta = ((uint64_t)A[lda * (ii + 3) + l].d << 48) | ((uint64_t)A[lda * (ii + 2) + l].d << 32) | ((uint64_t)A[lda * (ii + 1) + l].d << 16) | (A[lda * (ii + 0) + l].d);
+            for (int64_t l = 0; l < pq_ksteps<TA>::v * k; ++l) {
+                const int64_t la = pq_ablk(A, l);
+                const int ls = pq_absub(A, l);
+                uint64_t a_delta = ((uint64_t)A[lda * (ii + 3) + la].d << 48) | ((uint64_t)A[lda * (ii + 2) + la].d << 32) | ((uint64_t)A[lda * (ii + 1) + la].d << 16) | (A[lda * (ii + 0) + la].d);
                 // Convert delta values for four blocks to float values
                 __m128 da = _mm_cvtph_ps(_mm_set_epi64x(0, a_delta));
-                __m256i avec0 = load(A + lda * (ii + 0) + l);
-                __m256i avec1 = load(A + lda * (ii + 1) + l);
-                __m256i avec2 = load(A + lda * (ii + 2) + l);
-                __m256i avec3 = load(A + lda * (ii + 3) + l);
+                __m256i avec0 = load(A + lda * (ii + 0) + la, ls);
+                __m256i avec1 = load(A + lda * (ii + 1) + la, ls);
+                __m256i avec2 = load(A + lda * (ii + 2) + la, ls);
+                __m256i avec3 = load(A + lda * (ii + 3) + la, ls);
                 for (int64_t j = 0; j < RN; ++j) {
                         __m128 db = _mm_set1_ps(unhalf(B[ldb * (jj + j) + l].d));
                         // Computation of product of delta values for four blocks and replicate it across 256 bit lane
@@ -2133,7 +2144,7 @@ class tinyBLAS_Q0_AVX {
             int64_t ii = m0 + job / xtiles * RM;
             int64_t jj = n0 + job % xtiles * 4;
             __m256 Cv[4][RM] = {};
-            for (int64_t l = 0; l < k; ++l) {
+            for (int64_t l = 0; l < pq_ksteps<TA>::v * k; ++l) {
                 uint64_t b_delta = ((uint64_t)B[ldb * (jj + 3) + l].d << 48) | ((uint64_t)B[ldb * (jj + 2) + l].d << 32) | ((uint64_t)B[ldb * (jj + 1) + l].d << 16) | (B[ldb * (jj + 0) + l].d);
                 // Convert delta values for four blocks to float values
                 __m128 db = _mm_cvtph_ps(_mm_set_epi64x(0, b_delta));
@@ -2142,30 +2153,32 @@ class tinyBLAS_Q0_AVX {
                 __m256i bvec2 = load(B + ldb * (jj + 2) + l);
                 __m256i bvec3 = load(B + ldb * (jj + 3) + l);
                 for (int64_t i = 0; i < RM; ++i) {
-                    __m128 da = _mm_set1_ps(unhalf((A[lda * (ii + i) + l].d)));
+                    const int64_t la = pq_ablk(A, l);
+                    const int ls = pq_absub(A, l);
+                    __m128 da = _mm_set1_ps(unhalf((A[lda * (ii + i) + la].d)));
                     // Computation of product of delta values for four blocks and replicate it across 256 bit lane
                     __m256 dvec =  _mm256_castps128_ps256(_mm_mul_ps(da, db));
                     dvec = _mm256_permute2f128_ps(dvec ,dvec, 0);
                     // Computation of dot product and multiplication with appropriate delta value products
                     Cv[0][i] = madd(_mm256_shuffle_ps(dvec, dvec, 0),
-                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
-                                                            load(A + lda * (ii + i) + l)),
-                                            _mm256_sign_epi8(bvec0, load(A + lda * (ii + i) + l))),
+                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + la, ls),
+                                                            load(A + lda * (ii + i) + la, ls)),
+                                            _mm256_sign_epi8(bvec0, load(A + lda * (ii + i) + la, ls))),
                                     Cv[0][i]);
                     Cv[1][i] = madd(_mm256_shuffle_ps(dvec, dvec, 85),
-                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
-                                                            load(A + lda * (ii + i) + l)),
-                                            _mm256_sign_epi8(bvec1, load(A + lda * (ii + i) + l))),
+                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + la, ls),
+                                                            load(A + lda * (ii + i) + la, ls)),
+                                            _mm256_sign_epi8(bvec1, load(A + lda * (ii + i) + la, ls))),
                                     Cv[1][i]);
                     Cv[2][i] = madd(_mm256_shuffle_ps(dvec, dvec, 170),
-                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
-                                                            load(A + lda * (ii + i) + l)),
-                                            _mm256_sign_epi8(bvec2, load(A + lda * (ii + i) + l))),
+                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + la, ls),
+                                                            load(A + lda * (ii + i) + la, ls)),
+                                            _mm256_sign_epi8(bvec2, load(A + lda * (ii + i) + la, ls))),
                                     Cv[2][i]);
                     Cv[3][i] = madd(_mm256_shuffle_ps(dvec, dvec, 255),
-                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
-                                                            load(A + lda * (ii + i) + l)),
-                                            _mm256_sign_epi8(bvec3, load(A + lda * (ii + i) + l))),
+                                    updot(_mm256_sign_epi8(load(A + lda * (ii + i) + la, ls),
+                                                            load(A + lda * (ii + i) + la, ls)),
+                                            _mm256_sign_epi8(bvec3, load(A + lda * (ii + i) + la, ls))),
                                     Cv[3][i]);
                 }
             }
@@ -2190,17 +2203,19 @@ class tinyBLAS_Q0_AVX {
             int64_t ii = m0 + job / xtiles * RM;
             int64_t jj = n0 + job % xtiles * RN;
             __m256 Cv[RN][RM] = {};
-            for (int64_t l = 0; l < k; ++l)
+            for (int64_t l = 0; l < pq_ksteps<TA>::v * k; ++l)
                 for (int64_t j = 0; j < RN; ++j)
                     for (int64_t i = 0; i < RM; ++i) {
+                        const int64_t la = pq_ablk(A, l);
+                        const int ls = pq_absub(A, l);
 #if defined(__AVX2__)
-                        __m256 udTmp = updot(_mm256_sign_epi8(load(A + lda * (ii + i) + l),
-                                                              load(A + lda * (ii + i) + l)),
+                        __m256 udTmp = updot(_mm256_sign_epi8(load(A + lda * (ii + i) + la, ls),
+                                                              load(A + lda * (ii + i) + la, ls)),
                                              _mm256_sign_epi8(load(B + ldb * (jj + j) + l),
-                                                              load(A + lda * (ii + i) + l)));
+                                                              load(A + lda * (ii + i) + la, ls)));
 #else
-                        __m128i ali0 = load0(A + lda * (ii + i) + l);
-                        __m128i ali1 = load1(A + lda * (ii + i) + l);
+                        __m128i ali0 = load0(A + lda * (ii + i) + la, ls);
+                        __m128i ali1 = load1(A + lda * (ii + i) + la, ls);
                         __m128i blj0 = load0(B + ldb * (jj + j) + l);
                         __m128i blj1 = load1(B + ldb * (jj + j) + l);
 
@@ -2215,7 +2230,7 @@ class tinyBLAS_Q0_AVX {
                         __m128i mad1 = _mm_maddubs_epi16(sepAA1, sepBA1);
                         __m256 udTmp = _mm256_cvtepi32_ps(MM256_SET_M128I(_mm_madd_epi16(oneFill, mad1), _mm_madd_epi16(oneFill, mad0)));
 #endif
-                        Cv[j][i] = madd(_mm256_set1_ps(unhalf(A[lda * (ii + i) + l].d) *
+                        Cv[j][i] = madd(_mm256_set1_ps(unhalf(A[lda * (ii + i) + la].d) *
                                                        unhalf(B[ldb * (jj + j) + l].d)),
                                                        udTmp,
                                                        Cv[j][i]);
@@ -2285,6 +2300,40 @@ class tinyBLAS_Q0_AVX {
     inline __m256i load(const block_iq4_nl *b) {
         return MM256_SET_M128I(load1(b), load0(b));
     }
+
+    // PQ2_0: 128 weights per block, one fp16 scale. Kernels step K in 32-wide
+    // B-blocks, so one A-block serves 4 steps; `sub` selects the quarter.
+    inline __m128i pq2_load16(const uint8_t * GGML_RESTRICT p) {
+        static const int8_t t0b[16] = {0,1,2,3, 0,1,2,3, 0,1,2,3, 0,1,2,3};
+        static const int8_t t1b[16] = {0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3};
+        const __m128i t0 = _mm_loadu_si128((const __m128i *)t0b);
+        const __m128i t1 = _mm_loadu_si128((const __m128i *)t1b);
+        const __m128i m0f = _mm_set1_epi8(0x0F);
+        int32_t w;
+        memcpy(&w, p, sizeof(w));
+        const __m128i v = _mm_cvtsi32_si128(w);
+        const __m128i lo = _mm_and_si128(v, m0f);
+        const __m128i e01 = _mm_unpacklo_epi8(_mm_shuffle_epi8(t0, lo), _mm_shuffle_epi8(t1, lo));
+        const __m128i hi = _mm_and_si128(_mm_srli_epi32(v, 4), m0f);
+        const __m128i e23 = _mm_unpacklo_epi8(_mm_shuffle_epi8(t0, hi), _mm_shuffle_epi8(t1, hi));
+        return _mm_sub_epi8(_mm_unpacklo_epi16(e01, e23), _mm_set1_epi8(1));
+    }
+
+    inline __m256i load(const block_pq2_0 *b, int sub) {
+        return MM256_SET_M128I(pq2_load16(&b->qs[sub*8 + 4]), pq2_load16(&b->qs[sub*8 + 0]));
+    }
+
+    inline __m128i load0(const block_pq2_0 *b, int sub) {
+        return pq2_load16(&b->qs[sub*8 + 0]);
+    }
+
+    inline __m128i load1(const block_pq2_0 *b, int sub) {
+        return pq2_load16(&b->qs[sub*8 + 4]);
+    }
+
+    template <typename T> inline __m256i load(const T *b, int) { return load(b); }
+    template <typename T> inline __m128i load0(const T *b, int) { return load0(b); }
+    template <typename T> inline __m128i load1(const T *b, int) { return load1(b); }
 
     inline __m128i load0(const block_iq4_nl *b) {
         const __m128i x = _mm_loadu_si128((const __m128i *)(b->qs));
@@ -4879,6 +4928,22 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
 #if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__)
         tinyBLAS_Q0_AVX<block_iq4_nl, block_q8_0, float> tb{
             k, (const block_iq4_nl *)A, lda,
+            (const block_q8_0 *)B, ldb,
+            (float *)C, ldc,
+            params->ith, params->nth};
+        tb.matmul(m, n);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    case GGML_TYPE_PQ2_0: {
+        if (Btype != GGML_TYPE_Q8_0)
+            return false;
+#if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__)
+        tinyBLAS_Q0_AVX<block_pq2_0, block_q8_0, float> tb{
+            k, (const block_pq2_0 *)A, lda,
             (const block_q8_0 *)B, ldb,
             (float *)C, ldc,
             params->ith, params->nth};

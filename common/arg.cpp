@@ -2932,12 +2932,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-resident-mib"}, "N",
+        "pin up to N MiB of the hottest MoE experts in RAM (experimental residency target, not a guaranteed amount) and release the cold ones back to the OS (mmap only) (default: 0, disabled)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_resident_size = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_MOE_RESIDENT_MIB"));
+    add_opt(common_arg(
         {"--moe-cache-fit"},
         "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --moe-cache-host-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
         [](common_params & params) {
             params.moe_cache_fit = true;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_FIT"));
+    add_opt(common_arg(
+        {"--moe-resident-usage-file"}, "PATH",
+        "sidecar file to persist MoE expert usage counts so the next startup auto-pins the hottest experts (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.moe_resident_usage_file = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_RESIDENT_USAGE_FILE"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"

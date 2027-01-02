@@ -106,3 +106,48 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [jb55/sha256.c](https://github.com/jb55/sha256.c) - SHA-256 implementation in C, used by `llama-server`, multimodal subsystem and `llama-gguf-hash` - Public domain
 - [jb55/rotate-bits.h](https://github.com/jb55/rotate-bits.h) - Single-header bit rotation helpers, used by `sha256.c` - MIT License
 - [google/shaderc](https://github.com/google/shaderc) - Shader compilation library, used by Vulkan backend - Apache 2.0 License
+
+## Fork additions
+
+This fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) adds three low-bit quant types for small MoE models and a MoE expert residency sidecar. It is meant for CPU-only boxes with little RAM.
+
+### Quant types
+
+| Type | ID | bpw | Group | Description |
+|------|-----|-----|-------|-------------|
+| PQ2_0M | 144 | 2.13 | 128 | 2-bit per weight with per-block min offset |
+| PQ1_0 | 145 | 1.25 | 64 | Binary sign per weight |
+| PTQ1_G | 146 | 1.81 | 128 | Ternary per weight with per-16 gains and uint8 log scale |
+
+Use them with `llama-quantize`:
+
+```sh
+./llama-quantize model-f32.gguf model-quant.gguf PTQ1_G
+```
+
+Or by ftype:
+
+```sh
+./llama-quantize --pure model-f32.gguf model-quant.gguf 146
+```
+
+### MoE residency
+
+Keep hot MoE experts in RAM, move cold ones out. Use with `--moe-resident-mib` and `--moe-resident-usage-file`:
+
+```sh
+./llama-cli -m model.gguf --moe-resident-mib 256 --moe-resident-usage-file usage.json -p "hello"
+```
+
+The usage file is read at startup and written at exit. It records per-expert hit counts across runs. Experts above the RAM budget are pinned (mlock). Experts below it are marked cold (madvise DONTNEED).
+
+### Tested on
+
+- Intel Core i3-10105, 4 cores / 8 threads, AVX2, no dGPU
+- 7.6 GiB RAM
+- Build: Unix Makefiles, Release, GGML_CUDA=OFF
+
+### Upstream
+
+PR [#36355](https://github.com/ggml-org/llama.cpp/pull/36355) proposes these changes to ggml-org/llama.cpp.
+
