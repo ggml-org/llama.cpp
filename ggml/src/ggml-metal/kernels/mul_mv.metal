@@ -3703,10 +3703,13 @@ kernel void kernel_mul_mv_id(
     device char * dst_cur = dst + (i1*args.ne0 + i2*args.ne1*args.ne0)*sizeof(float);
 
     if (i02 == -1) {
-        device float * dst_f32 = (device float *) dst_cur;
-        const ushort nth = ntg.x*ntg.y*ntg.z;
-        for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {
-            dst_f32[i0] = 0.0f;
+        // only the first threadgroup of the slot zeroes the dst row
+        if (tgpig.x == 0 && tgpig.y == 0) {
+            device float * dst_f32 = (device float *) dst_cur;
+            const ushort nth = ntg.x*ntg.y*ntg.z;
+            for (int i0 = tiitg; i0 < args.ne0; i0 += nth) {
+                dst_f32[i0] = 0.0f;
+            }
         }
         return;
     }
