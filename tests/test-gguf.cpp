@@ -1483,6 +1483,119 @@ static std::pair<int, int> test_gguf_set_kv(ggml_backend_dev_t dev, const unsign
     return std::make_pair(npass, ntest);
 }
 
+static std::pair<int, int> test_reserialize_from_file(ggml_backend_dev_t dev, const unsigned int seed) {
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    printf("%s: device=%s, backend=%s\n", __func__, ggml_backend_dev_description(dev), ggml_backend_name(backend));
+
+    int npass = 0;
+    int ntest = 0;
+
+    struct random_gguf_context_result result = get_random_gguf_context(backend, seed);
+    struct gguf_context * gguf_ctx_0 = result.gguf_ctx;
+    struct ggml_context * ctx_0      = result.ctx;
+    ggml_backend_buffer_t bbuf       = result.buffer;
+
+    std::vector<int8_t> buf_0;
+    gguf_write_to_buf(gguf_ctx_0, buf_0, /*only_meta=*/false);
+
+    struct ggml_context * ctx_1 = nullptr;
+    struct gguf_init_params gguf_params = {
+        /*no_alloc =*/ false,
+        /*ctx      =*/ &ctx_1,
+    };
+    struct gguf_context * gguf_ctx_1 = gguf_init_from_buffer(buf_0.data(), buf_0.size(), gguf_params);
+
+    const int64_t n_tensors = gguf_get_n_tensors(gguf_ctx_1);
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * name = gguf_get_tensor_name(gguf_ctx_1, i);
+        struct ggml_tensor * t = ggml_get_tensor(ctx_1, name);
+        gguf_set_tensor_data(gguf_ctx_1, name, t->data);
+    }
+
+    std::vector<int8_t> buf_1;
+    gguf_write_to_buf(gguf_ctx_1, buf_1, /*only_meta=*/false);
+
+    printf("%s: reserialize_to_buf_matches: ", __func__);
+    if (buf_1 == buf_0) {
+        printf("\033[1;32mOK\033[0m\n");
+        npass++;
+    } else {
+        printf("\033[1;31mFAIL\033[0m\n");
+    }
+    ntest++;
+
+    FILE * file = tmpfile();
+#ifdef _WIN32
+    if (!file) {
+        printf("failed to create tmpfile(), needs elevated privileges on Windows");
+        printf("skipping file reserialization test");
+    } else
+#else
+    GGML_ASSERT(file);
+#endif
+    {
+        const bool write_ok = gguf_write_to_file_ptr(gguf_ctx_1, file, /*only_meta=*/false);
+        const std::vector<uint8_t> file_bytes = read_file_to_buffer(file);
+        const bool file_matches = write_ok
+            && file_bytes.size() == buf_0.size()
+            && std::equal(file_bytes.begin(), file_bytes.end(), reinterpret_cast<const uint8_t *>(buf_0.data()));
+
+        printf("%s: reserialize_to_file_matches: ", __func__);
+        if (file_matches) {
+            printf("\033[1;32mOK\033[0m\n");
+            npass++;
+        } else {
+            printf("\033[1;31mFAIL\033[0m\n");
+        }
+        ntest++;
+        fclose(file);
+    }
+
+    // Overwriting a backend-allocated tensor with host data must clear t.buffer.
+    if (n_tensors > 0) {
+        const char * name = gguf_get_tensor_name(gguf_ctx_0, 0);
+        const size_t nbytes = gguf_get_tensor_size(gguf_ctx_0, 0);
+        std::vector<uint8_t> override_bytes(nbytes, 0x5A);
+        gguf_set_tensor_data(gguf_ctx_0, name, override_bytes.data());
+
+        std::vector<int8_t> buf_override;
+        gguf_write_to_buf(gguf_ctx_0, buf_override, /*only_meta=*/false);
+
+        struct ggml_context * ctx_override = nullptr;
+        struct gguf_init_params override_params = {
+            /*no_alloc =*/ false,
+            /*ctx      =*/ &ctx_override,
+        };
+        struct gguf_context * gguf_override = gguf_init_from_buffer(buf_override.data(), buf_override.size(), override_params);
+        struct ggml_tensor * t_override = gguf_override ? ggml_get_tensor(ctx_override, name) : nullptr;
+        const bool override_ok = t_override != nullptr
+            && ggml_nbytes(t_override) == nbytes
+            && std::equal(override_bytes.begin(), override_bytes.end(), reinterpret_cast<const uint8_t *>(t_override->data));
+
+        printf("%s: set_tensor_data_host_override: ", __func__);
+        if (override_ok) {
+            printf("\033[1;32mOK\033[0m\n");
+            npass++;
+        } else {
+            printf("\033[1;31mFAIL\033[0m\n");
+        }
+        ntest++;
+
+        ggml_free(ctx_override);
+        gguf_free(gguf_override);
+    }
+
+    ggml_backend_buffer_free(bbuf);
+    ggml_free(ctx_0);
+    ggml_free(ctx_1);
+    gguf_free(gguf_ctx_0);
+    gguf_free(gguf_ctx_1);
+    ggml_backend_free(backend);
+
+    printf("\n");
+    return std::make_pair(npass, ntest);
+}
+
 static void print_usage() {
     printf("usage: test-gguf [seed]\n");
     printf("  if no seed is unspecified then a random seed is used\n");
@@ -1535,6 +1648,12 @@ int main(int argc, char ** argv) {
 
         {
             std::pair<int, int> result = test_gguf_set_kv(dev, seed);
+            npass += result.first;
+            ntest += result.second;
+        }
+
+        {
+            std::pair<int, int> result = test_reserialize_from_file(dev, seed);
             npass += result.first;
             ntest += result.second;
         }
