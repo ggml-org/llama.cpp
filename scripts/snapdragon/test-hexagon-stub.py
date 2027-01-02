@@ -346,6 +346,28 @@ def suite_cache(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
     return True, f"{cache_hits}/{n_computes} graph cache hits"
 
 
+def suite_mmap_fail(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
+    # v73 has no DMA64, so every buffer goes to the capped 32-bit window.
+    # The cap fits the model weights but not the compute buffers, so the mapping fails inside graph-compute.
+    arch_bin = str(bin_dir / "test-llama-archs")
+    cmd = [arch_bin, "-b", "HTP0", "-a", "^llama$"]
+    env = {"GGML_HEXAGON_ARCH": "v73", "GGML_HEXAGON_STUB_MAX_PINNED": str(12 * 1024 * 1024)}
+
+    rc, out = run_cmd(cmd, env_overrides=env)
+    if rc < 0:
+        return False, f"terminated by signal {-rc} on a buffer mapping failure\n{out[-2000:]}"
+    if "graph-compute failed" not in out:
+        return False, f"no mapping failure in graph-compute (rc {rc})\n{out[-2000:]}"
+
+    fatals = check_fatal_output(out)
+    if fatals:
+        return False, f"fatal log lines ({len(fatals)}): {fatals[0]}"
+
+    if verbose:
+        logger.info(out)
+    return True, f"mapping failure returned an error (rc {rc})"
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
@@ -353,7 +375,7 @@ def main() -> int:
     parser.add_argument("--bin-dir", help="Directory containing built test binaries")
     parser.add_argument(
         "--suite",
-        choices=["all", "support", "sweep", "archs", "fusion", "ops-fusion", "lowering", "cache"],
+        choices=["all", "support", "sweep", "archs", "fusion", "ops-fusion", "lowering", "cache", "mmap-fail"],
         default="all",
         help="Test suite to run (default: all)",
     )
@@ -370,6 +392,7 @@ def main() -> int:
         ("ops-fusion", lambda: suite_ops_fusion(bin_dir, args.verbose)),
         ("lowering", lambda: suite_lowering(bin_dir, args.verbose)),
         ("cache", lambda: suite_cache(bin_dir, args.verbose)),
+        ("mmap-fail", lambda: suite_mmap_fail(bin_dir, args.verbose)),
     ]
 
     if args.suite != "all":

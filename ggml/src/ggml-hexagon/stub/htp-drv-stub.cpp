@@ -48,6 +48,7 @@ size_t                                  g_pinned_bytes = 0;
 std::atomic<uint64_t> g_next_handle { 1 };
 std::atomic<uint64_t> g_next_queue_id { 1 };
 bool                  g_stub_zerofill = true;
+size_t                g_stub_max_pinned = STUB_MAX_PINNED_MEM;
 
 static domain g_stub_domains[] = {
     { 3, "cdsp"  },
@@ -236,6 +237,10 @@ int htpdrv_init(void) {
     if (!initialized) {
         const char * env_zerofill = getenv("GGML_HEXAGON_STUB_ZEROFILL");
         g_stub_zerofill = !env_zerofill || atoi(env_zerofill) != 0;
+        const char * env_max_pinned = getenv("GGML_HEXAGON_STUB_MAX_PINNED");
+        if (env_max_pinned) {
+            g_stub_max_pinned = strtoull(env_max_pinned, nullptr, 0);
+        }
         GGML_LOG_INFO("ggml-hex: running in stub mode (no Hexagon NPU/FastRPC, zerofill=%d)\n", (int) g_stub_zerofill);
         initialized = true;
     }
@@ -362,9 +367,10 @@ HTPDRV_API int fastrpc_mmap(int domain_id, int fd, void * addr, int offset, size
     GGML_UNUSED(addr);
     GGML_UNUSED(offset);
 
-    if (flags == FASTRPC_MAP_FD) {
+    // Pinned and delayed maps share the 32-bit IOVA window; extended maps use the 64-bit one
+    if (flags == FASTRPC_MAP_FD || flags == FASTRPC_MAP_FD_DELAYED) {
         std::lock_guard<std::mutex> lock(g_mmap_mtx);
-        if (length > STUB_MAX_PINNED_MEM || g_pinned_bytes + length > STUB_MAX_PINNED_MEM) {
+        if (length > g_stub_max_pinned || g_pinned_bytes + length > g_stub_max_pinned) {
             return AEE_EFAILED;
         }
         const uint64_t key = mmap_key(domain_id, fd);
