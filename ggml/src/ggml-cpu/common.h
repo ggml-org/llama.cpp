@@ -9,6 +9,40 @@
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
 
+// GQA-grouped split-KV decode: KV rows per tile, max query heads per KV head
+#define GGML_FA_GRP_T    32
+#define GGML_FA_GRP_GMAX 16
+#if !defined(__ARM_FEATURE_SVE) && (defined(__AVX512F__) || (defined(__AVX__) && defined(__FMA__)) || (defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_FMA) && defined(__ARM_FP16_FORMAT_IEEE)))
+#define GGML_FA_GRP_SIMD
+#endif
+
+static inline bool ggml_fa_split_kv(const struct ggml_tensor * dst) {
+    return !dst->src[5] && dst->src[0]->ne[1] == 1 && dst->src[0]->type == GGML_TYPE_F32 &&
+           dst->src[1]->type == dst->src[2]->type && dst->src[1]->ne[1] >= 512;
+}
+
+// Scores for up to eight heads at a time, plus one accumulator per head.
+static inline size_t ggml_fa_group_scratch(const struct ggml_tensor * dst) {
+#ifdef GGML_FA_GRP_SIMD
+    const struct ggml_tensor * q = dst->src[0];
+    const struct ggml_tensor * k = dst->src[1];
+    const struct ggml_tensor * v = dst->src[2];
+    if (ggml_fa_split_kv(dst) && k->type == GGML_TYPE_F16 && k->ne[2] == v->ne[2] &&
+        q->ne[2] > k->ne[2] && k->ne[2] > 0 && q->ne[2] % k->ne[2] == 0 && !dst->src[6]) {
+        const int64_t group = q->ne[2]/k->ne[2];
+        float max_bias, logit_softcap;
+        memcpy(&max_bias,      dst->op_params + 1, sizeof(float));
+        memcpy(&logit_softcap, dst->op_params + 2, sizeof(float));
+        if (group <= GGML_FA_GRP_GMAX && max_bias == 0.0f && logit_softcap == 0.0f) {
+            return MIN(group, 8)*GGML_FA_GRP_T + group*v->ne[0];
+        }
+    }
+#else
+    GGML_UNUSED(dst);
+#endif
+    return 0;
+}
+
 #ifdef __cplusplus
 
 #include <utility>
