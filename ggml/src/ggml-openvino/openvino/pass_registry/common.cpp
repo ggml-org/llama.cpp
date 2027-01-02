@@ -21,6 +21,7 @@ GraphTraits analyze_graph(const GgmlDecoder & decoder) {
     GraphTraits traits;
     traits.device = ggml_openvino_is_npu() ? Device::NPU : ggml_openvino_is_gpu() ? Device::GPU : Device::CPU;
     traits.is_static = decoder.is_static();
+    traits.is_prefill = decoder.is_prefill();
     traits.is_stateful = decoder.is_stateful();
     traits.kv_only_outputs = decoder.is_kv_only_outputs();
     if (traits.kv_only_outputs) {
