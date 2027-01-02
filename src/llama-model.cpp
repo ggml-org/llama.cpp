@@ -346,6 +346,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_lfm2moe(params);
         case LLM_ARCH_LFM3:
             return new llama_model_lfm3(params);
+        case LLM_ARCH_BORIS2:
+            return new llama_model_boris2(params);
         case LLM_ARCH_QUARK:
             return new llama_model_quark(params);
         case LLM_ARCH_ZAYA1:
@@ -1150,6 +1152,8 @@ const char * llm_type_name(llm_type type) {
         case LLM_TYPE_109M:          return "109M";
         case LLM_TYPE_137M:          return "137M";
         case LLM_TYPE_140M:          return "140M";
+        case LLM_TYPE_144M:          return "144M";
+        case LLM_TYPE_146M:          return "146M";
         case LLM_TYPE_149M:          return "149M";
         case LLM_TYPE_160M:          return "160M";
         case LLM_TYPE_190M:          return "190M";
@@ -3608,6 +3612,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_LFM2:
         case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_LFM3:
+        case LLM_ARCH_BORIS2:
         case LLM_ARCH_QUARK:
         case LLM_ARCH_ZAYA1:
         case LLM_ARCH_SMALLTHINKER:

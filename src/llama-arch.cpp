@@ -147,6 +147,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_LFM2,             "lfm2"             },
     { LLM_ARCH_LFM2MOE,          "lfm2moe"          },
     { LLM_ARCH_LFM3,             "lfm3"             },
+    { LLM_ARCH_BORIS2,           "boris2"           },
     { LLM_ARCH_QUARK,            "quark"            },
     { LLM_ARCH_ZAYA1,            "zaya1"            },
     { LLM_ARCH_DREAM,            "dream"            },
@@ -490,6 +491,14 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_LILICORR_LOGIT_SCALE,       "lilicorr.logit_scale"      },
     { LLM_KV_LILICORR_FACTOR_DIM,        "lilicorr.factor_dim"       },
     { LLM_KV_LILICORR_MLP_HIDDEN_SIZE,   "lilicorr.mlp_hidden_size"  },
+
+    { LLM_KV_NGRAM_INSERT_AFTER,                     "%s.ngram.insert_after" },
+    { LLM_KV_NGRAM_OOV_ROW,                          "%s.ngram.oov_row" },
+    { LLM_KV_NGRAM_RANK,                             "%s.ngram.rank" },
+    { LLM_KV_NGRAM_ROWS,                             "%s.ngram.rows" },
+    { LLM_KV_NGRAM_BIGRAM_ENTRIES,                   "%s.ngram.bigram_entries" },
+    { LLM_KV_NGRAM_TRIGRAM_ENTRIES,                  "%s.ngram.trigram_entries" },
+    { LLM_KV_EOS_RESETS_CONTEXT,                     "%s.eos_resets_context" },
 
     { LLM_KV_SHORTCONV_L_CACHE, "%s.shortconv.l_cache" },
     // sentence-transformers dense modules feature dims
@@ -921,6 +930,15 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_ATTN_VALUE_RES_LAMBDA,                  "blk.%d.attn_value_res_lambda" },
     { LLM_TENSOR_LOCAL_MIX,                              "blk.%d.local_mix" },
     { LLM_TENSOR_ATTN_SSMAX,                             "blk.%d.attn_ssmax" },
+    { LLM_TENSOR_NGRAM_TABLE,                            "ngram_table" },
+    { LLM_TENSOR_NGRAM_PROJ,                             "ngram_proj" },
+    { LLM_TENSOR_NGRAM_BIGRAM_KEYS,                      "ngram_bigram_keys" },
+    { LLM_TENSOR_NGRAM_BIGRAM_ROWS,                      "ngram_bigram_rows" },
+    { LLM_TENSOR_NGRAM_TRIGRAM_KEYS,                     "ngram_trigram_keys" },
+    { LLM_TENSOR_NGRAM_TRIGRAM_ROWS,                     "ngram_trigram_rows" },
+    { LLM_TENSOR_ATTN_VALUE_MIX,                         "blk.%d.attn_value_mix" },
+    { LLM_TENSOR_ATTN_QKV_CONV,                          "blk.%d.attn_qkv_conv" },
+
     { LLM_TENSOR_SHORTCONV_CONV,                         "blk.%d.shortconv.conv" },
     { LLM_TENSOR_SHORTCONV_INPROJ,                       "blk.%d.shortconv.in_proj" },
     { LLM_TENSOR_SHORTCONV_OUTPROJ,                      "blk.%d.shortconv.out_proj" },
@@ -1316,6 +1334,15 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_CONVNEXT_PW1,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CONVNEXT_PW2,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_CONVNEXT_GAMMA,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_NGRAM_TABLE,                {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_NGRAM_PROJ,                 {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_NGRAM_BIGRAM_KEYS,          {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_NGRAM_BIGRAM_ROWS,          {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_NGRAM_TRIGRAM_KEYS,         {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_NGRAM_TRIGRAM_ROWS,         {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
+    {LLM_TENSOR_ATTN_VALUE_MIX,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_ATTN_QKV_CONV,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+
     {LLM_TENSOR_SHORTCONV_CONV,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SSM_CONV}},
     {LLM_TENSOR_SHORTCONV_INPROJ,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_SHORTCONV_OUTPROJ,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
@@ -1575,6 +1602,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_LFM2:
         case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_LFM3:
+        case LLM_ARCH_BORIS2:
         case LLM_ARCH_QUARK:
         case LLM_ARCH_ZAYA1:
         case LLM_ARCH_NEMOTRON_H:
@@ -1665,6 +1693,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
 
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     switch (arch) {
+        case LLM_ARCH_BORIS2:
         case LLM_ARCH_QUARK:  // the value residual mixes all KV heads of layer 0 into the values of every layer
         case LLM_ARCH_APERTUS:
         case LLM_ARCH_CLOVER_MOE:

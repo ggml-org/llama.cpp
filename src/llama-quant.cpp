@@ -285,7 +285,8 @@ static void llama_tensor_dequantize_impl(ggml_type type,
 }
 
 // do we allow this tensor to be quantized?
-static bool tensor_allows_quantization(const llama_model_quantize_params * params, llm_arch arch, const ggml_tensor * tensor) {
+static bool tensor_allows_quantization(const llama_model_quantize_params * params, const llama_model & model, const ggml_tensor * tensor) {
+    const llm_arch arch = model.arch;
     if (params->only_copy) { return false; }
 
     // quantize only 2D+ tensors (matrices, experts, conv kernels)
@@ -323,6 +324,12 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
 
     // these are not too big so keep them as it is
     quantize &= name.find("per_layer_model_proj") == std::string::npos;
+
+    // Canon uses elementwise products. Keep one-scalar-per-head gates in F32.
+    quantize &= name.find("attn_qkv_conv.weight") == std::string::npos;
+    if (tensor->type == GGML_TYPE_F32 && name.find("attn_gate.weight") != std::string::npos) {
+        quantize &= tensor->ne[1] != model.hparams.n_head();
+    }
 
     // limite: very small gates and dense connection mixers
     if (arch == LLM_ARCH_LIMITE) {
@@ -819,7 +826,7 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
     const tensor_metadata & tm
 ) {
     if (params->target_bpw != -1.0f || params->target_size != -1) { return tensor->type; }
-    if (!tensor_allows_quantization(params, qs.model.arch, tensor)) { return tensor->type; }
+    if (!tensor_allows_quantization(params, qs.model, tensor)) { return tensor->type; }
     if (params->token_embedding_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_TOKEN_EMBD) {
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
@@ -1087,7 +1094,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     // Check if tensor can be quantized
     auto can_quantize = [&](const ggml_tensor * gt) -> bool {
         if (ggml_n_dims(gt) < 2 || ggml_n_dims(gt) > 3) { return false; } // skip 1D & 4D+ tensors
-        return tensor_allows_quantization(qs.params, qs.model.arch, gt);
+        return tensor_allows_quantization(qs.params, qs.model, gt);
     };
 
     // DJB2 hashing algorithm
@@ -3606,7 +3613,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (!ctx_outs[i_split]) { ctx_outs[i_split].reset(gguf_init_empty()); }
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
-        metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
+        metadata[i].allows_quantization = tensor_allows_quantization(params, *model, tensor);
 
         if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
         else { metadata[i].target_type = tensor->type; }
@@ -4051,7 +4058,7 @@ llama_model * llama_quant_model_from_metadata(const llama_quant_model_desc * des
 }
 
 bool llama_quant_tensor_allows_quantization(const quantize_state_impl * qs, const ggml_tensor * tensor) {
-    return tensor_allows_quantization(qs->params, qs->model.arch, tensor);
+    return tensor_allows_quantization(qs->params, qs->model, tensor);
 }
 
 ggml_type llama_quant_get_fallback_type(const ggml_tensor * tensor, ggml_type type) {

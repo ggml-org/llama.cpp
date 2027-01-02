@@ -106,6 +106,14 @@ struct llama_hparams {
     struct llama_hparams_posnet   posnet;
     struct llama_hparams_convnext convnext;
 
+    uint32_t ngram_insert_after     = 0;
+    uint32_t ngram_oov_row          = 0;
+    uint32_t ngram_rank             = 0;
+    uint32_t ngram_rows             = 0;
+    uint32_t ngram_bigram_entries   = 0;
+    uint32_t ngram_trigram_entries  = 0;
+    bool     eos_resets_context     = false;
+
     uint32_t n_shortconv_l_cache  = 0;
     uint32_t n_sconv_channels     = 0;
 
