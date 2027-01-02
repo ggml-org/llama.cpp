@@ -305,13 +305,16 @@ struct ggml_backend_cpu_device_context {
                     char * p = strchr(buf, ':');
                     if (p) {
                         p++;
-                        while (std::isspace(*p)) {
+                        while (*p && std::isspace(static_cast<unsigned char>(*p))) {
                             p++;
                         }
-                        while (std::isspace(p[strlen(p) - 1])) {
-                            p[strlen(p) - 1] = '\0';
+                        char * end = p + strlen(p);
+                        while (end > p && std::isspace(static_cast<unsigned char>(end[-1]))) {
+                            *--end = '\0';
                         }
-                        description = p;
+                        if (*p) {
+                            description = p;
+                        }
                         break;
                     }
                 }
