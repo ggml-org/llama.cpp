@@ -6840,10 +6840,13 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->transfer_queue = ggml_vk_create_queue(device, transfer_queue_family_index, transfer_queue_index, { vk::PipelineStageFlagBits::eTransfer }, true);
 
             device->async_use_transfer_queue = prefers_transfer_queue || (getenv("GGML_VK_ASYNC_USE_TRANSFER_QUEUE") != nullptr);
+            // On NVIDIA, copies to host memory reach higher speeds on the transfer queue
+            device->async_read_transfer_queue = device->vendor_id == VK_VENDOR_ID_NVIDIA && !device->uma;
         } else {
             device->transfer_queue = ggml_vk_create_aliased_queue(device, device->compute_queue);
 
             device->async_use_transfer_queue = false;
+            device->async_read_transfer_queue = false;
         }
 
         device->fence = device->device.createFence({});
@@ -7439,7 +7442,7 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
     ctx->almost_ready_fence = ctx->device->device.createFence({});
 
     ctx->compute_cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
-    if (ctx->device->async_use_transfer_queue) {
+    if (!ctx->device->single_queue) {
         vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
         vk::SemaphoreCreateInfo ci{};
         ci.setPNext(&tci);
@@ -7834,7 +7837,7 @@ vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
         ggml_vk_ctx_begin(ctx->device, result, ctx->active_capture_graph == nullptr);
     }
 
-    if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
+    if (ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
         result->s->wait_semaphores.push_back(ctx->transfer_semaphore);
         ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
     }
@@ -7857,7 +7860,7 @@ vk_context ggml_vk_get_transfer_ctx(ggml_backend_vk_context * ctx) {
 }
 
 bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx) {
-    if (!ctx->device->async_use_transfer_queue || ctx->transfer_ctx.expired()) {
+    if (ctx->transfer_ctx.expired()) {
         return false;
     }
 
@@ -17253,7 +17256,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
                 for (const auto & submission : seq) {
                     replayable = replayable && submission.signal_semaphores.empty();
                     for (const auto & sem : submission.wait_semaphores) {
-                        replayable = replayable && ctx->device->async_use_transfer_queue && sem.s == ctx->transfer_semaphore.s;
+                        replayable = replayable && sem.s == ctx->transfer_semaphore.s;
                     }
                     cap->resources.cmd_buffers.push_back(submission.buffer->buf);
                 }
@@ -17316,7 +17319,7 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
 
     ggml_vk_command_pool_cleanup(ctx->device, ctx->compute_cmd_pool);
-    if (ctx->device->async_use_transfer_queue) {
+    if (!ctx->device->single_queue) {
         ggml_vk_command_pool_cleanup(ctx->device, ctx->transfer_cmd_pool);
     }
 
@@ -17399,7 +17402,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->descriptor_set_bindings.clear();
 
     ctx->compute_cmd_pool.destroy(ctx->device->device);
-    if (ctx->device->async_use_transfer_queue) {
+    if (!ctx->device->single_queue) {
         ctx->device->device.destroySemaphore(ctx->transfer_semaphore.s);
 
         ctx->transfer_cmd_pool.destroy(ctx->device->device);
@@ -17741,6 +17744,8 @@ void ggml_backend_vk_free(ggml_backend_t backend) {
     delete backend;
 }
 
+static bool ggml_vk_graph_flush_pending(ggml_backend_vk_context * ctx);
+
 static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_backend_t backend) {
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
@@ -17810,6 +17815,44 @@ static void ggml_backend_vk_set_tensor_async(ggml_backend_t backend, ggml_tensor
     ggml_backend_vk_set_tensor_2d_async(backend, tensor, data, offset, size, 1, size, size);
 }
 
+// Read a large tensor into pinned host memory with the transfer queue.
+// The copy waits for all earlier compute work, and later compute work waits for the copy.
+// Returns false if the read should use the compute queue.
+static bool ggml_vk_read_transfer_queue_async(ggml_backend_vk_context * ctx, vk_buffer & src, size_t offset, void * dst,
+                                              size_t spitch, size_t dpitch, size_t width, size_t height) {
+    // for smaller reads, switching queues costs more than the faster copy saves
+    static constexpr size_t min_size = 2 * 1024 * 1024;
+    if (!ctx->device->async_read_transfer_queue || ctx->device->serialize_submissions || width * height < min_size) {
+        return false;
+    }
+
+    vk_buffer host_buf = nullptr;
+    size_t host_offset = 0;
+    ggml_vk_host_get(ctx->device, dst, host_buf, host_offset);
+    if (host_buf == nullptr) {
+        return false;
+    }
+
+    ggml_vk_submit_transfer_ctx(ctx);
+
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    if (!compute_ctx->out_memcpys.empty()) {
+        return false;
+    }
+    ctx->transfer_semaphore.value++;
+    ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+    compute_ctx->s->signal_semaphores.push_back(ctx->transfer_semaphore);
+    ggml_vk_graph_flush_pending(ctx);
+
+    vk_context transfer_ctx = ggml_vk_get_transfer_ctx(ctx);
+    transfer_ctx->s->wait_semaphores.push_back(ctx->transfer_semaphore);
+    bool ret = ggml_vk_buffer_read_2d_async(transfer_ctx, src, offset, dst, spitch, dpitch, width, height);
+    GGML_ASSERT(ret);
+    ggml_vk_submit_transfer_ctx(ctx);
+    ctx->submit_pending = true;
+    return true;
+}
+
 static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset,
                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     VK_LOG_DEBUG("ggml_backend_vk_get_tensor_2d_async(" << size << ", " << n_copies << ")");
@@ -17822,11 +17865,15 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
 
-    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
-
     vk_buffer buf = buf_ctx->dev_buffer;
 
     auto src_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
+
+    if (ggml_vk_read_transfer_queue_async(ctx, buf, src_offset, data, stride_tensor, stride_data, size, n_copies)) {
+        return;
+    }
+
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
     bool ret = ggml_vk_buffer_read_2d_async(compute_ctx, buf, src_offset, data, stride_tensor, stride_data, size, n_copies);
 
     if (!ret) {
@@ -17910,8 +17957,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         // If the backend is idle, use a CPU copy to avoid GPU synchronization overhead.
         static constexpr size_t max_cpu_copy_size = 128 * 1024;
         const bool src_backend_synchronous = backend_src->iface.synchronize == nullptr;
-        const bool transfer_idle = !ctx->device->async_use_transfer_queue ||
-                                   ctx->transfer_semaphore_last_submitted == ctx->transfer_semaphore.value;
+        const bool transfer_idle = ctx->transfer_semaphore_last_submitted == ctx->transfer_semaphore.value;
         const bool backend_idle = ctx->compute_ctx.expired() && ctx->transfer_ctx.expired() &&
                                   !ctx->submit_pending && !ctx->almost_ready_fence_pending && transfer_idle;
         const bool dst_host_coherent =
@@ -17979,7 +18025,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     if (ctx->submit_pending) {
         if (ctx->device->serialize_submissions) {
             ctx->submit_pending = false;
-        } else if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
+        } else if (ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
             vk::TimelineSemaphoreSubmitInfo tl_info{
                 1, &ctx->transfer_semaphore.value,
                 0, nullptr,
@@ -18698,7 +18744,7 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
         uint64_t wait_val = ctx->transfer_semaphore.value;
         vk::PipelineStageFlags wait_stage = ctx->device->compute_queue->stage_flags;
         // the first submit may need to wait for the transfer queue
-        const bool wait = i == 0 && ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < wait_val;
+        const bool wait = i == 0 && ctx->transfer_semaphore_last_submitted < wait_val;
         if (wait) {
             ctx->transfer_semaphore_last_submitted = wait_val;
         }
