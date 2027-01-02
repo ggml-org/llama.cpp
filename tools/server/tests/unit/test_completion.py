@@ -824,6 +824,42 @@ def test_completion_checkpoint_kept_after_restore():
         assert cache_n(prefix + suffix) == len(prefix) - 1
 
 
+# a prompt that grows in small steps must keep one checkpoint per min-step tokens, not only the oldest and the most recent ones
+@pytest.mark.fresh_server
+def test_completion_checkpoint_min_step_growing_prompt():
+    global server
+    server = ServerPreset.tinygemma3()
+    server.n_slots = 1
+    server.n_batch = 16
+    server.n_ubatch = 16
+    server.cache_ram = 0
+    server.checkpoint_min_step = 100
+    server.temperature = 0.0
+    server.start()
+
+    def cache_n(prompt):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": 1,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        return res.body["timings"]["cache_n"]
+
+    # every step is shorter than min-step
+    prompt = [1000 + i for i in range(400)]
+    for n in range(40, len(prompt) + 1, 40):
+        cache_n(prompt[:n])
+
+    # a side branch longer than min-step
+    branch = prompt + [5000 + i for i in range(240)]
+    for n in range(len(prompt) + 40, len(branch) + 1, 40):
+        cache_n(branch[:n])
+
+    # the original prompt goes on: the kept checkpoints are at most min-step plus one request apart
+    assert cache_n(prompt + [9000 + i for i in range(20)]) >= len(prompt) - 2 * server.checkpoint_min_step
+
+
 # hybrid model with SWA: a checkpoint or a state right before the new tokens must be reused, even if it is less than n_swa tokens away
 @pytest.mark.fresh_server
 def test_completion_checkpoint_hybrid_swa():

@@ -3036,30 +3036,30 @@ private:
         const int id_task = slot.task->id;
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
-        // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
+        // the others are kept only if they are at least min-step tokens after the previous kept checkpoint
         {
             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
 
-            int64_t next = n_tokens_new;
-            for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
-                --it;
+            int64_t prev = 0;
+            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 const auto & cur = **it;
 
                 const bool keep =
                     cur.id_task == id_task ||
                     it == slot.prompt.checkpoints.begin() ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
-                    cur.n_tokens + params_base.checkpoint_min_step <= next;
+                    cur.n_tokens >= prev + params_base.checkpoint_min_step;
 
                 if (!keep) {
-                    SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                    SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                             cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
                     it = slot.prompt.checkpoints.erase(it);
                     continue;
                 }
 
-                next = cur.n_tokens;
+                prev = cur.n_tokens;
+                ++it;
             }
         }
 
