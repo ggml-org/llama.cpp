@@ -136,7 +136,7 @@ def main() -> None:
 
     if args.chat_template:
         template = args.chat_template
-        if template.lstrip().startswith('['):
+        if template.startswith('['):
             try:
                 templates = json.loads(template)
             except json.JSONDecodeError:
