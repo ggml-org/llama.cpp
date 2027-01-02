@@ -145,6 +145,7 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    checkpoint_min_step: int | None = None
     cache_disk: str | None = None
     cache_disk_max_size: int | None = None
     cache_disk_min_tokens: int | None = None
@@ -355,6 +356,8 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.checkpoint_min_step is not None:
+            server_args.extend(["--checkpoint-min-step", self.checkpoint_min_step])
         if self.cache_disk is not None:
             server_args.extend(["--cache-disk", self.cache_disk])
         if self.cache_disk_max_size is not None:
@@ -888,6 +891,21 @@ class ServerPreset:
         server.n_batch = 512
         server.n_slots = 2
         server.n_predict = 4
+        server.seed = 42
+        return server
+
+    @staticmethod
+    def tinylfm2() -> ServerProcess:
+        # hybrid (recurrent + attention) memory: context checkpoints, and the KV cache can be shifted
+        server = ServerProcess()
+        server.offline = True # will be downloaded by load_all()
+        server.model_hf_file = None
+        server.model_hf_repo = "ggml-org-dev/LFM2-test-ci-80M"
+        server.model_alias = "tinylfm2"
+        server.n_ctx = 4096
+        server.n_batch = 512
+        server.n_slots = 1
+        server.n_predict = 16
         server.seed = 42
         return server
 
