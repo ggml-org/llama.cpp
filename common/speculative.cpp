@@ -5,6 +5,7 @@
 #include "ggml-cpp.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
+#include "json.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -2681,6 +2682,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
     // shared across all sequences
     common_ngram_mod mod;
+    const llama_vocab * vocab;
 
     // enable trace logging if LLAMA_TRACE is set
     const bool verbose;
@@ -2688,6 +2690,13 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     struct seq_info {
         // the last position in the prompt that was added to the ngram container
         size_t i_last = 0;
+
+        size_t n_prompt = 0;
+        size_t n_scanned = 0;
+        common_ngram_mod_json json;
+        std::unique_ptr<common_ngram_mod> shadow;
+        bool used_shadow = false;
+        int n_low_shadow = 0;
 
         // length of the last drafted n-gram (number of tokens returned by draft)
         size_t n_draft_last = 0;
@@ -2704,6 +2713,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_MOD, n_seq, params.ngram_mod.n_max)
         , params(params.ngram_mod)
         , mod(params.ngram_mod.n_match, 4*1024*1024)
+        , vocab(params.draft.ctx_tgt ? llama_model_get_vocab(llama_get_model(params.draft.ctx_tgt)) : nullptr)
         , verbose(std::getenv("LLAMA_TRACE") != nullptr) {
         static_assert(sizeof(llama_token) == sizeof(common_ngram_mod::entry_t));
 
@@ -2726,6 +2736,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         sinfo.i_last = 0;
         sinfo.n_draft_last = 0;
+        sinfo.n_prompt = sinfo.n_scanned = prompt.size();
+        sinfo.json = {};
+        sinfo.shadow.reset();
+        sinfo.n_low_shadow = 0;
 
         const size_t n = mod.get_n();
         if (prompt.size() < n) {
@@ -2741,12 +2755,47 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         const double f = (double)mod.get_used() / (double)mod.size();
         SPC_TRC("ngram_mod occupancy = %zu/%zu (%.2f)\n", mod.get_used(), mod.size(), f);
 
-        constexpr double f_thold = 0.25;
-        if (f > f_thold) {
-            SPC_WRN("ngram_mod occupancy %.2f exceeds threshold (%.2f) - resetting\n", f, f_thold);
-
-            mod.reset();
+        if (mod.reset_if_full()) {
+            SPC_WRN("ngram_mod occupancy %.2f exceeds threshold (%.2f) - resetting\n", f, common_ngram_mod::f_thold);
         }
+    }
+
+    const common_ngram_mod * get_shadow(
+            seq_info & sinfo, const llama_tokens & prompt, llama_token last, common_ngram_mod_json & json) {
+        if (!vocab || sinfo.n_prompt < mod.get_n() || prompt.size() < sinfo.n_prompt) {
+            return nullptr;
+        }
+
+        if (prompt.size() < sinfo.n_scanned) {
+            sinfo.json = {};
+            sinfo.n_scanned = sinfo.n_prompt;
+        }
+        while (sinfo.n_scanned < prompt.size()) {
+            sinfo.json.feed(common_token_to_piece(vocab, prompt[sinfo.n_scanned++], false));
+        }
+
+        // The last sample is not part of the committed prefix yet.
+        json = sinfo.json;
+        json.feed(common_token_to_piece(vocab, last, false));
+        if (!json.active()) {
+            return nullptr;
+        }
+
+        // Retokenize once per request, only after an escaped string misses the literal table.
+        if (!sinfo.shadow) {
+            const llama_tokens input(prompt.begin(), prompt.begin() + sinfo.n_prompt);
+            const auto text = common_json(common_detokenize(vocab, input, false)).dump_safe();
+            const auto tokens = common_tokenize(vocab, text.substr(1, text.size() - 2), false);
+            const size_t n = std::min<size_t>(mod.get_n(), 12);
+            // A single collision can break a long draft. Cap each lazy table at the literal table size.
+            const size_t size = std::min(mod.size(), 64 * tokens.size() + 1);
+            sinfo.shadow = std::make_unique<common_ngram_mod>(n, size);
+            for (size_t i = 0; i + n < tokens.size(); ++i) {
+                sinfo.shadow->add(tokens.data() + i);
+            }
+            sinfo.shadow->reset_if_full();
+        }
+        return sinfo.shadow.get();
     }
 
     void draft_one(
@@ -2758,6 +2807,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         const auto & prompt = *dparams.prompt;
 
         sinfo.n_draft_last = 0;
+        sinfo.used_shadow = false;
 
         const size_t cur_len = prompt.size();
         if (cur_len < mod.get_n()) {
@@ -2781,8 +2831,22 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
         result[n - 1] = dparams.id_last;
 
+        common_ngram_mod_json json;
+        const common_ngram_mod * shadow = nullptr;
         for (int i = 0; i < params.n_max; ++i) {
-            const llama_token token = mod.get(result.data() + i);
+            llama_token token = mod.get(result.data() + i);
+            if (token == common_ngram_mod::EMPTY) {
+                if (!shadow) {
+                    shadow = get_shadow(sinfo, prompt, dparams.id_last, json);
+                    for (int j = 0; shadow && j < i; ++j) {
+                        json.feed(common_token_to_piece(vocab, result[n + j], false));
+                    }
+                }
+                if (shadow && json.active()) {
+                    token = shadow->get(result.data() + i + n - shadow->get_n());
+                    sinfo.used_shadow |= token != common_ngram_mod::EMPTY;
+                }
+            }
             if (token == common_ngram_mod::EMPTY) {
                 if (i < params.n_min) {
                     result.clear();
@@ -2793,6 +2857,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
                 break;
             }
             result[n + i] = token;
+            if (shadow) {
+                json.feed(common_token_to_piece(vocab, token, false));
+            }
         }
 
         // only return the m tokens that were drafted
@@ -2830,22 +2897,26 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         auto & sinfo = sinfos[seq_id];
 
-        // compute acceptance fraction if we have a recorded draft length
+        // A bad shadow prediction must not evict literal entries shared by other sequences.
         if (sinfo.n_draft_last > 0) {
             const double f_acc = (double)n_accepted / (double)sinfo.n_draft_last;
+            int & n_low = sinfo.used_shadow ? sinfo.n_low_shadow : sinfo.n_low;
             if (f_acc < 0.25) {
-                sinfo.n_low++;
-                if (sinfo.n_low >= 5) {
+                if (++n_low >= 5) {
                     if (verbose) {
-                        SPC_TRC("low acceptance streak (%d) - resetting ngram_mod\n", sinfo.n_low);
+                        SPC_TRC("low acceptance streak (%d) - resetting ngram_mod\n", n_low);
                     }
 
-                    mod.reset();
-                    sinfo.n_low = 0;
-                    sinfo.i_last = 0;
+                    if (sinfo.used_shadow) {
+                        sinfo.shadow->reset();
+                    } else {
+                        mod.reset();
+                        sinfo.i_last = 0;
+                    }
+                    n_low = 0;
                 }
             } else {
-                sinfo.n_low = 0;
+                n_low = 0;
             }
         }
     }
