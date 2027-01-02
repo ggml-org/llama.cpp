@@ -1613,6 +1613,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, m, 33, k, {2, 3}, {2, 1}));
         }
     }
+    // K up to 16 and many rows, also with a batch, a broadcast and rows of B that are not contiguous
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3}) {
+        for (int64_t k : {5, 8, 12, 13, 16, 17}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1025, 24, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 129, 24, k, {4, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 129, 24, k, {2, 3}, {2, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 129, 24, k, {2, 3}, {1, 1}, {0, 2, 1, 3}));
+        }
+    }
     // K up to 8 and M up to 16, and 9 and 17, just past the Vulkan small-K limits
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3}) {
         for (int64_t k : {1, 3, 4, 7, 8, 9}) {

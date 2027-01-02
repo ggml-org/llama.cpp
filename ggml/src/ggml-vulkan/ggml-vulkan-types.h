@@ -630,6 +630,7 @@ static constexpr uint32_t vk_top_k_rows_max_top = 2048;
 
 // small-K mul_mat: A is read once per column of D, so it only beats the tiled paths for a few rows of A
 static constexpr int64_t mul_mat_small_k_max_k = 8;
+static constexpr int64_t mul_mat_small_k_vec4_max_k = 16;
 static constexpr int64_t mul_mat_small_k_max_m = 16;
 // GCN is faster on the mat-vec and matmul paths for more than 8 rows of A
 static constexpr int64_t mul_mat_small_k_max_m_gcn = 8;
@@ -1101,6 +1102,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_mat_vec_input_pipelines pipeline_mul_mat_small_k[GGML_TYPE_COUNT];
+    vk_mat_vec_input_pipelines pipeline_mul_mat_small_k_vec4[GGML_TYPE_COUNT];
     // [n][src 0=fp32,1=fp16,2=bf16][dst 0=fp32,1=bf16]
     vk_pipeline pipeline_fwht[num_fwht_pipelines][3][2];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};

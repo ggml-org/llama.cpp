@@ -1632,7 +1632,7 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
     } else if (path == VK_MUL_MAT_VEC_NC) {
         anchor = ggml_vk_mat_vec_nc_pipeline(ctx, node);
     } else if (path == VK_MUL_MAT_SMALL_K) {
-        anchor = ctx->device->pipeline_mul_mat_small_k[node->src[0]->type][node->src[1]->type == GGML_TYPE_BF16][node->type == GGML_TYPE_BF16];
+        anchor = ggml_vk_mul_mat_small_k_pipeline(ctx->device, node);
     } else if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
         bool quantize_y;
         anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);

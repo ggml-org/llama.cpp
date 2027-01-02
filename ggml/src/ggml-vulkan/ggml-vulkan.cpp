@@ -5035,7 +5035,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         for (uint32_t b : {0, 1}) {
             for (uint32_t d : {0, 1}) {
                 const act_shader & s = small_k.shaders[b][d];
-                ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[small_k.type][b][d], s.name, s.len, s.data, "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k }, 1, true);
+                ggml_vk_create_pipeline(device, device->pipeline_mul_mat_small_k[small_k.type][b][d], s.name, s.len, s.data, "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_max_k, 0 }, 1, true);
+                if (small_k.type != GGML_TYPE_F8_E4M3) {
+                    ggml_vk_create_pipeline2(device, device->pipeline_mul_mat_small_k_vec4[small_k.type][b][d], std::string(s.name) + "_vec4", s.len, s.data, "main", 3, sizeof(vk_op_mul_mat_small_k_push_constants), {1, 1, 1}, { (uint32_t)mul_mat_small_k_vec4_max_k, 1 }, 1, true);
+                }
             }
         }
     }
@@ -9760,20 +9763,44 @@ static int64_t ggml_vk_mul_mat_small_k_max_m(const vk_device & device) {
     return device->architecture == AMD_GCN ? mul_mat_small_k_max_m_gcn : mul_mat_small_k_max_m;
 }
 
+// Rows that are contiguous and a multiple of 4 values long can be read as vec4s.
+static bool ggml_vk_small_k_rows_vec4(const vk_device & device, const ggml_tensor * t) {
+    const size_t vec4_size = 4 * ggml_type_size(t->type);
+    // The offset of the tensor in its binding, which starts at a multiple of the required alignment.
+    const size_t binding_offset = t->view_offs % device->properties.limits.minStorageBufferOffsetAlignment;
+    return t->ne[0] % 4 == 0 && t->nb[0] == ggml_type_size(t->type) && binding_offset % vec4_size == 0 &&
+        t->nb[1] % vec4_size == 0 && t->nb[2] % vec4_size == 0 && t->nb[3] % vec4_size == 0;
+}
+
+vk_pipeline ggml_vk_mul_mat_small_k_pipeline(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const bool b_bf16 = dst->src[1]->type == GGML_TYPE_BF16;
+    const bool d_bf16 = dst->type == GGML_TYPE_BF16;
+    const auto & vec4 = device->pipeline_mul_mat_small_k_vec4[src0->type][b_bf16][d_bf16];
+    if (vec4 && ggml_vk_small_k_rows_vec4(device, src0) && ggml_vk_small_k_rows_vec4(device, dst->src[1])) {
+        return vec4;
+    }
+    return src0->ne[0] <= mul_mat_small_k_max_k ? device->pipeline_mul_mat_small_k[src0->type][b_bf16][d_bf16] : nullptr;
+}
+
 // With K this small, the mat-vec and matmul shaders leave most lanes idle.
 bool ggml_vk_can_use_mul_mat_small_k(const vk_device & device, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
-    return src0->ne[0] <= mul_mat_small_k_max_k && src0->ne[1] <= ggml_vk_mul_mat_small_k_max_m(device) &&
+    const bool few_rows = src0->ne[0] <= mul_mat_small_k_max_k && src0->ne[1] <= ggml_vk_mul_mat_small_k_max_m(device);
+    // With many rows of A, this shader still beats the matmul for up to about 4 workgroups (of 256 outputs) per core.
+    const bool few_outputs = src0->ne[0] <= mul_mat_small_k_vec4_max_k &&
+        ggml_nelements(dst) <= 4 * 256 * (int64_t)device->shader_core_count;
+    return (few_rows || few_outputs) &&
         // Keep the mat-vec path for narrow B.
         src1->ne[1] > mul_mat_vec_max_cols &&
-        device->pipeline_mul_mat_small_k[src0->type][0][0] != nullptr &&
         (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && ggml_vk_special_mul_mat_dst_ok(dst) &&
+        ggml_vk_mul_mat_small_k_pipeline(device, dst) != nullptr &&
         ggml_is_contiguous(dst) && ggml_nelements(dst) <= INT32_MAX;
 }
 
 static void ggml_vk_mul_mat_small_k(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    vk_pipeline pipeline = ctx->device->pipeline_mul_mat_small_k[src0->type][src1->type == GGML_TYPE_BF16][dst->type == GGML_TYPE_BF16];
+    vk_pipeline pipeline = ggml_vk_mul_mat_small_k_pipeline(ctx->device, dst);
     if (ctx->epilogue) {
         GGML_ASSERT(ctx->epilogue->anchor_pipeline == pipeline.get());
         pipeline = ctx->epilogue->pipeline;
