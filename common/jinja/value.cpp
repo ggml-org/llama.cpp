@@ -806,6 +806,8 @@ value apply_filter_by_name(context & ctx, std::string filter_id, value input, co
         filter_id = "escape";
     } else if (filter_id == "trim") {
         filter_id = "strip";
+    } else if (filter_id == "title") {
+        filter_id = "title_filter";
     }
 
     // TODO: Refactor filters so this coercion can be done automatically
@@ -814,7 +816,7 @@ value apply_filter_by_name(context & ctx, std::string filter_id, value input, co
         filter_id == "lower" ||
         filter_id == "replace" ||
         filter_id == "strip" ||
-        filter_id == "title" ||
+        filter_id == "title_filter" ||
         filter_id == "upper" ||
         filter_id == "wordcount"
     )) {
@@ -949,7 +951,16 @@ const func_builtins & value_string_t::get_builtins() const {
             args.ensure_kwargs();
             args.ensure_count(1, 1);
             args.ensure_vals<value_string>();
-            jinja::string str = args.get_pos(0)->as_string().titlecase();
+            jinja::string str = args.get_pos(0)->as_string().title();
+            return mk_val<value_string>(str);
+        }},
+        // Jinja2's title filter is not Python's str.title(): it only starts a new word after
+        // [- \s ( { [ <  so "they're 1st" becomes "They're 1st", not "They'Re 1St"
+        {"title_filter", [](const func_args & args) -> value {
+            args.ensure_kwargs();
+            args.ensure_count(1, 1);
+            args.ensure_vals<value_string>();
+            jinja::string str = args.get_pos(0)->as_string().title_filter();
             return mk_val<value_string>(str);
         }},
         {"capitalize", [](const func_args & args) -> value {
@@ -1759,6 +1770,7 @@ const func_builtins & value_undefined_t::get_builtins() const {
         }},
         {"sum", empty_value_fn<value_int>},
         {"title", empty_value_no_args_fn<value_string>},
+        {"title_filter", empty_value_no_args_fn<value_string>},
         {"truncate", empty_value_fn<value_string>},
         {"unique", empty_value_fn<value_array>},
         {"upper", empty_value_no_args_fn<value_string>},

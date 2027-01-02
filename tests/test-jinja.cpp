@@ -1191,6 +1191,18 @@ static void test_filters(testing & t) {
         "Hello World|Hello World|Abc"
     );
 
+    test_template(t, "title after non-space separator",
+        "{{ 'a-b'|title }}|{{ 'a-b-c'|title }}|{{ 'a\tb'|title }}|{{ '(a b)'|title }}",
+        json::object(),
+        "A-B|A-B-C|A\tB|(A B)"
+    );
+
+    test_template(t, "title filter splits words like Jinja2, not like str.title()",
+        "{{ \"they're 1st\"|title }}|{{ '2nd place'|title }}|{{ 'a_b'|title }}",
+        json::object(),
+        "They're 1st|2nd Place|A_b"
+    );
+
     test_template(t, "trim",
         "{{ '  \r\n\thello\t\n\r  '|trim }}",
         json::object(),
@@ -2734,6 +2746,24 @@ static void test_string_methods(testing & t) {
         "{{ s.title() }}",
         {{"s", "hello world"}},
         "Hello World"
+    );
+
+    test_template(t, "string.title() after non-space separators",
+        "{{ s.title() }}",
+        {{"s", "a-b"}},
+        "A-B"
+    );
+
+    test_template(t, "string.title() after apostrophe and digit",
+        "{{ s.title() }}",
+        {{"s", "they're 1st"}},
+        "They'Re 1St"
+    );
+
+    test_template(t, "string.title() leaves non-ASCII text alone",
+        "{{ s.title() }}",
+        {{"s", "caf\xc3\xa9 au lait"}},
+        "Caf\xc3\xa9 Au Lait"
     );
 
     test_template(t, "string.capitalize()",
