@@ -1,5 +1,8 @@
 import shutil
 import threading
+from contextlib import closing
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from utils import *
 
@@ -62,6 +65,125 @@ def test_router_chat_completion_stream(model: str, success: bool):
     else:
         assert ex is not None
         assert content == ""
+
+
+def test_router_connection_reuse():
+    server.start()
+    payload = {
+        "model": "ggml-org-dev/test-model-stories260K:F32",
+        "prompt": "Once upon a time",
+        "n_predict": 4,
+    }
+    with closing(HTTPConnection(server.server_host, server.server_port, timeout=30)) as client:
+        client.connect()
+        connection = client.sock
+        for stream in (False, True, False):
+            client.request("POST", "/completion", body=json.dumps({**payload, "stream": stream}),
+                           headers={"Content-Type": "application/json"})
+            response = client.getresponse()
+            assert response.status == 200, response.read()
+            if stream:
+                assert response.getheader("Content-Type") == "text/event-stream"
+                events = [json.loads(line[6:]) for line in response if line.startswith(b"data: ")]
+                assert len(events) > 1
+                assert events[-1]["stop"] is True
+                assert any(event.get("content") for event in events)
+            else:
+                assert json.loads(response.read())["content"]
+            assert response.getheader("Connection") is None
+            assert client.sock is connection
+
+        client.request("POST", "/completion", body=json.dumps(payload),
+                       headers={"Content-Type": "application/json", "Connection": "close"})
+        response = client.getresponse()
+        assert response.status == 200
+        response.read()
+        assert response.getheader("Connection") == "close"
+        assert client.sock is None
+        client.request("GET", "/props")
+        response = client.getresponse()
+        assert response.status == 200
+        response.read()
+        assert client.sock is not None and client.sock is not connection
+
+
+@pytest.fixture
+def proxy_response_target():
+    release_stream = threading.Event()
+
+    class ResponseHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            self.send_response(204 if self.path == "/empty" else 200)
+            self.send_header("Connection", "close, X-First")
+            self.send_header("cOnNeCtIoN", "X-Second,,\t X-ThIrD \t,")
+            self.send_header("Keep-Alive", "timeout=99")
+            for name in ("X-First", "x-second", "X-Third", "Proxy-Connection", "TE", "Upgrade"):
+                self.send_header(name, "private")
+            self.send_header("X-First-Suffix", "preserved")
+            self.send_header("X-End-To-End", "preserved")
+            self.send_header("Content-Type", "text/event-stream" if self.path == "/stream" else "text/plain")
+            if self.path == "/plain":
+                self.send_header("Content-Length", "8")
+            self.end_headers()
+            self.close_connection = True
+            if self.path == "/stream":
+                self.wfile.write(b"data: first\n\n")
+                self.wfile.flush()
+                if release_stream.wait(timeout=30):
+                    self.wfile.write(b"data: second\n\n")
+            elif self.path != "/empty":
+                self.wfile.write(b"response")
+
+        def log_message(self, format, *args):
+            pass
+
+    target = ThreadingHTTPServer(("127.0.0.1", 0), ResponseHandler)
+    thread = threading.Thread(target=target.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield target, release_stream
+    finally:
+        release_stream.set()
+        target.shutdown()
+        target.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("path", ["/plain", "/stream", "/empty"])
+def test_router_proxy_response_headers(proxy_response_target, path):
+    target, release_stream = proxy_response_target
+    server.ui_mcp_proxy = True
+    server.ui_mcp_proxy_allow_private_urls = True
+    server.start()
+    # The CORS proxy uses the same response forwarding as model children.
+    url = f"/cors-proxy?url=http://127.0.0.1:{target.server_port}{path}"
+    with closing(HTTPConnection(server.server_host, server.server_port, timeout=30)) as client:
+        client.connect()
+        connection = client.sock
+        client.request("GET", url)
+        response = client.getresponse()
+        assert response.status == (204 if path == "/empty" else 200)
+        assert response.getheader("Content-Type") == ("text/event-stream" if path == "/stream" else "text/plain")
+        if path == "/stream":
+            assert response.readline() == b"data: first\n"
+            assert response.readline() == b"\n"
+            release_stream.set()
+            assert response.read() == b"data: second\n\n"
+        else:
+            assert response.read() == (b"" if path == "/empty" else b"response")
+        for name in ("Connection", "X-First", "X-Second", "X-Third", "Proxy-Connection", "TE", "Upgrade"):
+            assert response.getheader(name) is None, name
+        assert response.getheader("Keep-Alive") != "timeout=99"
+        assert response.getheader("X-First-Suffix") == "preserved"
+        assert response.getheader("X-End-To-End") == "preserved"
+        assert client.sock is connection
+        client.request("GET", "/props")
+        response = client.getresponse()
+        assert response.status == 200
+        response.read()
+        assert client.sock is connection
 
 
 def _get_model_ids(is_reload: bool, headers: dict | None = None) -> set[str]:
