@@ -21,6 +21,7 @@ void llama_model_nanbeige::load_arch_hparams(llama_model_loader & ml) {
         for (int j = 1; j < n_loops; ++j) {
             for (int i = 0; i < n_layer_phys; ++i) {
                 const int dst = i + j * n_layer_phys;
+                layer_reuse.push_back(i);
                 hparams.n_head_arr[dst]    = hparams.n_head_arr[i];
                 hparams.n_head_kv_arr[dst] = hparams.n_head_kv_arr[i];
                 hparams.n_ff_arr[dst]      = hparams.n_ff_arr[i];
@@ -61,15 +62,6 @@ void llama_model_nanbeige::load_arch_tensors(llama_model_loader &) {
         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
-    }
-
-    // Share physical weights across loops; each slot still has its own KV index.
-    if (n_loops > 1) {
-        for (int j = 1; j < n_loops; ++j) {
-            for (int i = 0; i < n_phys; ++i) {
-                layers[i + j * n_phys] = layers[i];
-            }
-        }
     }
 }
 
