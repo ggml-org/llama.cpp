@@ -124,6 +124,26 @@ if (CUDAToolkit_FOUND)
     ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
+    # [scheduling workaround, sm_89 only] ptxas 12.9.86 -O3 mis-schedules the
+    # LDSM.16.MT88.4 (ldmatrix x4 trans) of flash_attn_ext_f16<128,128,8,8,...>
+    # (decode-time instance, fattn-mma-f16-instance-f16-f16-ncols1_8-ncols2_8.cu):
+    # the LDSM reads its address register before the final link of the address
+    # chain is visible; the stale value is the generic shared-window base
+    # (0x45000000-class, lanes 8-15) -> "Warp Out-of-range Address" -> driver reset.
+    # -Xptxas -O1 on this ONE template-instance TU compresses the conversion->LDSM
+    # distance and changes the LDSM control word: the race window is avoided, not
+    # moved. Outputs stay bit-identical (greedy parity, max |dlogprob| = 0). Measured
+    # cost on this kernel: ~0 (prefill -0.2..-1.9 %, decode >= 0, 1 and 2 slots).
+    # Other instantiations (prefill-time ncols2_16/32 etc.) stay at -O3: applying
+    # -O1 to the whole fattn-mma TU family costs -8..-14 % prefill instead.
+    if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)(89|sm_89)(;|$)")
+        foreach(SRC IN LISTS SRCS)
+            if(SRC MATCHES "ncols1_8-ncols2_8")
+                set_source_files_properties(${SRC} PROPERTIES COMPILE_OPTIONS "-Xptxas;-O1")
+            endif()
+        endforeach()
+    endif()
+
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}
