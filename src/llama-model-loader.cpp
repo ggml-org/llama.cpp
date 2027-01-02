@@ -1283,6 +1283,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             const size_t nbytes = ggml_nbytes(t_meta);
             LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
 
+            n_skipped++;
+            if (tn.str().find(".nextn.") != std::string::npos) {
+                n_skipped_nextn++;
+            }
+
             size_data -= nbytes;
             n_created++;
 
