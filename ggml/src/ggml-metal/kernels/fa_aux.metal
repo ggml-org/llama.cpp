@@ -52,7 +52,7 @@ template [[host_name("kernel_flash_attn_ext_kv_q8_0_f16")]] kernel kernel_flash_
 // - one threadgroup per (row, stream); the attention is then run as a standard dense op over the
 //   gathered rows, which avoids the per-tile K/V gather in the main kernels
 // - negative rows are padding: filled with zeros, their mask entries are -INF so they contribute nothing
-// - T is the K/V cache type, or F16 for the dequantized scratch
+// - T is the K/V cache type
 template <typename T>
 kernel void kernel_flash_attn_ext_rows(
         constant ggml_metal_kargs_flash_attn_ext_rows & args,
@@ -133,6 +133,106 @@ template [[host_name("kernel_flash_attn_ext_rows_f16")]]  kernel kernel_flash_at
 template [[host_name("kernel_flash_attn_ext_rows_bf16")]] kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<bfloat>;
 #endif
 template [[host_name("kernel_flash_attn_ext_rows_f8_e4m3")]] kernel kernel_flash_attn_ext_rows_t kernel_flash_attn_ext_rows<uint8_t>;
+
+// gather and dequantize the quantized K/V cache rows referenced by the kv_rows lists directly to contiguous F16 buffers
+// - one threadgroup per (row, stream); each thread dequantizes one half-block of 16 elements (4 half4 = 32 bytes)
+// - negative rows are padding: filled with zeros, their mask entries are -INF so they contribute nothing
+template <
+    typename block_t,
+    short QK,
+    void (*deq_t4x4)(device const block_t *, short, thread float4x4 &)>
+kernel void kernel_flash_attn_ext_rows_q(
+        constant ggml_metal_kargs_flash_attn_ext_rows & args,
+        device const char * k_src,
+        device const char * v_src,
+        device const int  * rows,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr int64_t n_hb = QK/16;
+
+    const int64_t i1 = tgpig[0]; // row index
+    const int64_t i3 = tgpig[1]; // stream
+
+    const int64_t row = rows[i1 + i3*args.ne11];
+
+    // gathered layout: [DK, n_rows, n_head_kv, n_streams] and [DV, n_rows, n_head_kv, n_streams] in F16
+    device half4 * k_dst = (device half4 *) (dst + i3*args.ne_12_2*args.ne11*args.ne10*sizeof(half));
+    device half4 * v_dst = (device half4 *) (dst + args.v_off + i3*args.ne_12_2*args.ne11*args.ne20*sizeof(half));
+
+    // K: all heads of this row
+    {
+        const int64_t per_head = args.ne10/16;
+
+        for (int64_t i = tiitg; i < args.ne_12_2*per_head; i += ntg.x) {
+            const int64_t i2 = i/per_head;
+            const int64_t ih = i%per_head;
+
+            device half4 * dst4 = k_dst + ((i2*args.ne11 + i1)*per_head + ih)*4;
+
+            if (row >= 0) {
+                const int64_t ib = ih/n_hb;
+                const short   il = (short) (ih%n_hb);
+
+                device const block_t * src = (device const block_t *) (k_src + row*args.nb11 + i2*args.nb12) + ib;
+
+                float4x4 reg;
+                deq_t4x4(src, il, reg);
+
+                dst4[0] = (half4) reg[0];
+                dst4[1] = (half4) reg[1];
+                dst4[2] = (half4) reg[2];
+                dst4[3] = (half4) reg[3];
+            } else {
+                dst4[0] = half4(0.0h);
+                dst4[1] = half4(0.0h);
+                dst4[2] = half4(0.0h);
+                dst4[3] = half4(0.0h);
+            }
+        }
+    }
+
+    // V: all heads of this row (skipped when V is a view of K, where args.ne20 == 0)
+    {
+        const int64_t per_head = args.ne20/16;
+
+        for (int64_t i = tiitg; i < args.ne_12_2*per_head; i += ntg.x) {
+            const int64_t i2 = i/per_head;
+            const int64_t ih = i%per_head;
+
+            device half4 * dst4 = v_dst + ((i2*args.ne11 + i1)*per_head + ih)*4;
+
+            if (row >= 0) {
+                const int64_t ib = ih/n_hb;
+                const short   il = (short) (ih%n_hb);
+
+                device const block_t * src = (device const block_t *) (v_src + row*args.nb21 + i2*args.nb22) + ib;
+
+                float4x4 reg;
+                deq_t4x4(src, il, reg);
+
+                dst4[0] = (half4) reg[0];
+                dst4[1] = (half4) reg[1];
+                dst4[2] = (half4) reg[2];
+                dst4[3] = (half4) reg[3];
+            } else {
+                dst4[0] = half4(0.0h);
+                dst4[1] = half4(0.0h);
+                dst4[2] = half4(0.0h);
+                dst4[3] = half4(0.0h);
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_rows_q<block_q8_0, 32, dequantize_q8_0>) kernel_flash_attn_ext_rows_q_t;
+
+template [[host_name("kernel_flash_attn_ext_rows_q4_0")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q4_0, 32, dequantize_q4_0>;
+template [[host_name("kernel_flash_attn_ext_rows_q4_1")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q4_1, 32, dequantize_q4_1>;
+template [[host_name("kernel_flash_attn_ext_rows_q5_0")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q5_0, 32, dequantize_q5_0>;
+template [[host_name("kernel_flash_attn_ext_rows_q5_1")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q5_1, 32, dequantize_q5_1>;
+template [[host_name("kernel_flash_attn_ext_rows_q8_0")]] kernel kernel_flash_attn_ext_rows_q_t kernel_flash_attn_ext_rows_q<block_q8_0, 32, dequantize_q8_0>;
 
 constant bool FC_flash_attn_ext_pad_has_mask [[function_constant(FC_FLASH_ATTN_EXT_PAD + 0)]];
 constant bool FC_flash_attn_ext_pad_has_rows [[function_constant(FC_FLASH_ATTN_EXT_PAD + 1)]];
