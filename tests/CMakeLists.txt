@@ -385,6 +385,15 @@ llama_build(test-backend-ops/main.cpp
 # every test case must be registered from the file of its group
 llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
 unset(LLAMA_TEST_NAME)
+
+if (GGML_METAL)
+    llama_build(test-backend-ops-metal.cpp
+                test-backend-ops/common.cpp
+                LINK ggml Threads::Threads)
+    llama_test(test-backend-ops-metal LABEL "main behavior backend")
+    set_tests_properties(test-backend-ops-metal PROPERTIES TIMEOUT 3600)
+endif()
+
 llama_build(test-backend-allreduce.cpp LINK ggml)
 
 # MoE cache internal ops and compute buffer borrowing

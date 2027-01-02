@@ -488,9 +488,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
             ran_any = false;
         }
 
-        const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter, params_filter, test_file_path);
-
-        return n_ok == tests_run && slice_ok && ran_any;
+        return n_ok == tests_run && ran_any;
     }
 
     if (mode == MODE_GRAD) {
