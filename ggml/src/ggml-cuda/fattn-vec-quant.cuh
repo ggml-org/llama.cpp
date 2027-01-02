@@ -99,184 +99,84 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
     return sum;
 }
 
-template<int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_0(
+template <ggml_type type_K, int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
 
-    const block_q4_0 * K_q4_0 = (const block_q4_0 *) K_c;
     GGML_UNUSED(Q_v);
+
+    constexpr int n_i32 = (D / sizeof(int)) / nthreads;
+    constexpr int b_i32 = n_i32 < QI8_1 ? n_i32 : QI8_1;
+    constexpr int n_blk = n_i32 / b_i32;
+    constexpr int vdr   = b_i32 / 2;
+    static_assert(b_i32 >= 2 && QI8_1 % b_i32 == 0, "bad nthreads");
+
+    const int lane      = threadIdx.x % nthreads;
+    const int ib0       = (lane * n_i32) / QI8_1;
+    const int iqs       = ((lane * n_i32) % QI8_1) / 2;
+    const float2 * Q_ds = (const float2 *) Q_ds_v;
 
     float sum = 0.0f;
 
 #pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
-        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+    for (int b = 0; b < n_blk; ++b) {
+        const int ib   = ib0 + b;
+        const int * q8 = Q_q8 + b * b_i32;
+        int sumi = 0;
+        float sum_b;
 
-        const int ib    = k_KQ /  QI8_1;
-        const int iqs4  = k_KQ %  QI4_0;
-        const int shift = k_KQ & (QI8_1/2);
-
-        int v;
-        ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_q4_0[ib].qs + sizeof(int)*iqs4);
-        v = (v >> shift) & 0x0F0F0F0F;
-        const int u = Q_q8[k_KQ_0/nthreads];
-
-        const int sumi = ggml_cuda_dp4a(v, u, 0);
-
-        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
-        sum += __half2float(K_q4_0[ib].d) * (sumi*Q_ds.x - (8/QI8_1)*Q_ds.y);
-    }
-
-    return sum;
-}
-
-template<int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_1(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const block_q4_1 * K_q4_1 = (const block_q4_1 *) K_c;
-    GGML_UNUSED(Q_v);
-
-    float sum = 0.0f;
-
+        if constexpr (type_K == GGML_TYPE_Q8_0) {
+            const block_q8_0 * K = (const block_q8_0 *) K_c;
 #pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
-        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
-
-        const int ib    = k_KQ /  QI8_1;
-        const int iqs4  = k_KQ %  QI4_1;
-        const int shift = k_KQ & (QI8_1/2);
-
-        int v;
-        ggml_cuda_memcpy_1<sizeof(int)>(&v, K_q4_1[ib].qs + sizeof(int)*iqs4);
-        v = (v >> shift) & 0x0F0F0F0F;
-        const int u = Q_q8[k_KQ_0/nthreads];
-
-        const int sumi = ggml_cuda_dp4a(v, u, 0);
-
-        const float2 K_dm = __half22float2(K_q4_1[ib].dm);
-        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
-
-        sum += K_dm.x*Q_ds.x*sumi + K_dm.y*Q_ds.y/QI8_1;
-    }
-
-    return sum;
-}
-
-template<int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_0(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const block_q5_0 * K_q5_0 = (const block_q5_0 *) K_c;
-    GGML_UNUSED(Q_v);
-
-    float sum = 0.0f;
-
+            for (int k = 0; k < 2; ++k) {
 #pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
-        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+                for (int l = 0; l < vdr; ++l) {
+                    int v;
+                    ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K[ib].qs + 4*(iqs + 4*k + l));
+                    sumi = ggml_cuda_dp4a(v, q8[k*vdr + l], sumi);
+                }
+            }
+            sum_b = __half2float(K[ib].d) * Q_ds[b].x * sumi;
+        } else {
+            using block_t = std::conditional_t<type_K == GGML_TYPE_Q4_0, block_q4_0,
+                            std::conditional_t<type_K == GGML_TYPE_Q4_1, block_q4_1,
+                            std::conditional_t<type_K == GGML_TYPE_Q5_0, block_q5_0, block_q5_1>>>;
+            constexpr bool has_qh = type_K == GGML_TYPE_Q5_0 || type_K == GGML_TYPE_Q5_1;
+            constexpr bool has_dm = type_K == GGML_TYPE_Q4_1 || type_K == GGML_TYPE_Q5_1;
+            // q4_0/q5_0 blocks are 2-byte aligned (half d), q4_1/q5_1 are 4-byte aligned (half2 dm)
+            constexpr int  align  = has_dm ? 4 : 2;
 
-        const int ib    = k_KQ /  QI8_1;
-        const int iqs4  = k_KQ %  QI5_0;
-        const int iqs8  = k_KQ %  QI8_1;
-        const int shift = k_KQ & (QI8_1/2);
-
-        int v;
-        ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_q5_0[ib].qs + sizeof(int)*iqs4);
-        v = (v >> shift) & 0x0F0F0F0F;
-
-        {
-            int vh;
-            ggml_cuda_memcpy_1<sizeof(int), 2>(&vh, K_q5_0[ib].qh);
-            vh >>= iqs8 * QI5_0;
-
-            v |= (vh <<  4) & 0x00000010; // 0 ->  4
-            v |= (vh << 11) & 0x00001000; // 1 -> 12
-            v |= (vh << 18) & 0x00100000; // 2 -> 20
-            v |= (vh << 25) & 0x10000000; // 3 -> 28
+            const block_t * K = (const block_t *) K_c;
+            uint32_t vh = 0;
+            if constexpr (has_qh) {
+                ggml_cuda_memcpy_1<sizeof(vh), align>(&vh, K[ib].qh);
+            }
+#pragma unroll
+            for (int l = 0; l < vdr; ++l) {
+                int v;
+                ggml_cuda_memcpy_1<sizeof(int), align>(&v, K[ib].qs + 4*(iqs + l));
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    int vi = (v >> (4*k)) & 0x0F0F0F0F;
+                    if constexpr (has_qh) {
+                        const uint32_t vhr = vh >> (4*(iqs + l) + 16*k);
+                        vi |= (vhr <<  4) & 0x00000010;
+                        vi |= (vhr << 11) & 0x00001000;
+                        vi |= (vhr << 18) & 0x00100000;
+                        vi |= (vhr << 25) & 0x10000000;
+                    }
+                    sumi = ggml_cuda_dp4a(vi, q8[k*vdr + l], sumi);
+                }
+            }
+            if constexpr (has_dm) {
+                const float2 dm = __half22float2(K[ib].dm);
+                sum_b = dm.x * Q_ds[b].x * sumi + dm.y * Q_ds[b].y * (vdr / 4.0f);
+            } else {
+                constexpr float zp = has_qh ? 16.0f : 8.0f;
+                sum_b = __half2float(K[ib].d) * (sumi * Q_ds[b].x - (zp * (vdr / 4.0f)) * Q_ds[b].y);
+            }
         }
-
-        const int u = Q_q8[k_KQ_0/nthreads];
-
-        const int sumi = ggml_cuda_dp4a(v, u, 0);
-
-        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
-
-        sum += __half2float(K_q5_0[ib].d) * (sumi*Q_ds.x - (16/QI8_1)*Q_ds.y);
-    }
-
-    return sum;
-}
-
-template<int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_1(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const block_q5_1 * K_q5_1 = (const block_q5_1 *) K_c;
-    GGML_UNUSED(Q_v);
-
-    float sum = 0.0f;
-
-#pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
-        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
-
-        const int ib    = k_KQ /  QI8_1;
-        const int iqs4  = k_KQ %  QI5_1;
-        const int iqs8  = k_KQ %  QI8_1;
-        const int shift = k_KQ & (QI8_1/2);
-
-        int v;
-        ggml_cuda_memcpy_1<sizeof(int)>(&v, K_q5_1[ib].qs + sizeof(int)*iqs4);
-        v = (v >> shift) & 0x0F0F0F0F;
-
-        {
-            int vh;
-            ggml_cuda_memcpy_1<sizeof(int)>(&vh, K_q5_1[ib].qh);
-            vh >>= iqs8 * QI5_0;
-
-            v |= (vh <<  4) & 0x00000010; // 0 ->  4
-            v |= (vh << 11) & 0x00001000; // 1 -> 12
-            v |= (vh << 18) & 0x00100000; // 2 -> 20
-            v |= (vh << 25) & 0x10000000; // 3 -> 28
-        }
-
-        const int u = Q_q8[k_KQ_0/nthreads];
-
-        const int sumi = ggml_cuda_dp4a(v, u, 0);
-
-        const float2 K_dm = __half22float2(K_q5_1[ib].dm);
-        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
-
-        sum += K_dm.x*Q_ds.x*sumi + K_dm.y*Q_ds.y/QI8_1;
-    }
-
-    return sum;
-}
-
-template <int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const block_q8_0 * K_q8_0 = (const block_q8_0 *) K_c;
-    GGML_UNUSED(Q_v);
-
-    float sum = 0.0f;
-
-#pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
-        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
-
-        const int ib  = k_KQ / QI8_0;
-        const int iqs = k_KQ % QI8_0;
-
-        int v;
-        ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
-
-        const float2 * Q_ds = (const float2 *) Q_ds_v;
-        const float Q_d = Q_ds[k_KQ_0/nthreads].x;
-
-        sum += vec_dot_q8_0_q8_1_impl<float, 1>(&v, &Q_q8[k_KQ_0/nthreads], K_q8_0[ib].d, Q_d);
+        sum = b == 0 ? sum_b : sum + sum_b;
     }
 
     return sum;
@@ -517,16 +417,10 @@ template <ggml_type type_K, int D, int nthreads>
 constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     if constexpr (type_K == GGML_TYPE_F16) {
         return vec_dot_fattn_vec_KQ_f16<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q4_0) {
-        return vec_dot_fattn_vec_KQ_q4_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q4_1) {
-        return vec_dot_fattn_vec_KQ_q4_1<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q5_0) {
-        return vec_dot_fattn_vec_KQ_q5_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q5_1) {
-        return vec_dot_fattn_vec_KQ_q5_1<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q8_0) {
-        return vec_dot_fattn_vec_KQ_q8_0<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1 ||
+                         type_K == GGML_TYPE_Q5_0 || type_K == GGML_TYPE_Q5_1 ||
+                         type_K == GGML_TYPE_Q8_0) {
+        return vec_dot_fattn_vec_KQ_q<type_K, D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_BF16) {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
