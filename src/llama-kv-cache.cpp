@@ -4,6 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-ext.h"
 
 #include <algorithm>
 #include <cassert>
@@ -12,7 +13,9 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -67,6 +70,26 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 //
 // llama_kv_cache
 //
+
+// buffer types of the --kv-offload-dir memory: the CPU_Mapped file, or the pinned memory the GPU reads (a KV cache uses them for nothing else)
+static std::mutex file_bufts_mutex;
+static std::unordered_set<ggml_backend_buffer_type_t> file_bufts_cpu;
+static std::unordered_set<ggml_backend_buffer_type_t> file_bufts_pinned;
+
+static void file_bufts_add(ggml_backend_buffer_type_t buft, bool pinned) {
+    std::lock_guard<std::mutex> lock(file_bufts_mutex);
+    (pinned ? file_bufts_pinned : file_bufts_cpu).insert(buft);
+}
+
+static bool file_bufts_has(ggml_backend_buffer_type_t buft, bool pinned_only = false) {
+    std::lock_guard<std::mutex> lock(file_bufts_mutex);
+    return file_bufts_pinned.count(buft) > 0 || (!pinned_only && file_bufts_cpu.count(buft) > 0);
+}
+
+static ggml_backend_buffer_t cpu_probe_buf() {
+    static ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(nullptr, 0);
+    return buf;
+}
 
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
@@ -250,6 +273,9 @@ llama_kv_cache::llama_kv_cache(
             }
             ctx = ctx_file.get();
             kv_file_layers.insert(il);
+            if (offload && file_dev == nullptr) {
+                file_dev = model.dev_layer(il);
+            }
         } else {
             ctx = ctx_for_buft(buft);
         }
@@ -303,9 +329,64 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // pinned memory instead of the file: the stores and the row gather run on the GPU of the layers, but pinned
+    // pages cannot be paged out, so as with the host weights it takes the RAM to hold them and 4 GiB more:
+    // - the backend of the layers must offer the mapped buffer (CUDA), and pinned memory not be turned off
+    //   (--no-host, GGML_CUDA_NO_PINNED, GGML_CUDA_REGISTER_HOST=0)
+    // - LLAMA_KV_OFFLOAD_PINNED=0 keeps the file, =1 pins without the RAM check
+    size_t file_size = 0;
+    for (ggml_tensor * t = ctx_file ? ggml_get_first_tensor(ctx_file.get()) : nullptr; t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+        if (t->view_src == nullptr) {
+            file_size += GGML_PAD(ggml_nbytes(t), 4096);
+        }
+    }
+    const bool want_pinned = [&]() {
+        if (file_dev == nullptr || model.no_host()) {
+            return false;
+        }
+        const char * env = getenv("LLAMA_KV_OFFLOAD_PINNED");
+        if (env != nullptr) {
+            return atoi(env) != 0;
+        }
+        size_t avail = llama_get_memory_available();
+        if (no_alloc) {
+            // measuring: the pinned host weights are not allocated yet, but will be
+            for (const auto & [buft, size] : model.memory_breakdown()) {
+                if (ggml_backend_buft_is_host(buft) && buft != ggml_backend_cpu_buffer_type()) {
+                    avail = avail > size ? avail - size : 0;
+                }
+            }
+        }
+        const size_t margin = (size_t) 4 << 30;
+        const bool fits = avail > 0 && file_size + margin <= avail;
+        if (!fits && !no_alloc) {
+            LLAMA_LOG_INFO("llama_kv_cache: K/V of %.0f MiB + 4 GiB do not fit in the %.0f MiB of available RAM: keeping it in the file\n",
+                    file_size/1024.0/1024.0, avail/1024.0/1024.0);
+        }
+        return fits;
+    }();
+    auto mapped_buffer = [&](void * ptr, size_t size) -> ggml_backend_buffer_t {
+        if (!want_pinned) {
+            return nullptr;
+        }
+        auto * fn = (ggml_backend_dev_mapped_buffer_from_ptr_t)
+            ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(file_dev), "ggml_backend_dev_mapped_buffer_from_ptr");
+        return fn ? fn(file_dev, ptr, size) : nullptr;
+    };
+#ifndef __linux__
+    GGML_UNUSED(mapped_buffer);
+#endif
+
     if (ctx_file && no_alloc) {
         // no file: an empty buffer of the file's type, so the breakdown counts host memory and the graphs gather as in a real load
-        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(nullptr, 0);
+        ggml_backend_buffer_t buf = nullptr;
+#ifdef __linux__
+        buf = mapped_buffer(nullptr, 0);
+#endif
+        if (buf == nullptr) {
+            buf = ggml_backend_cpu_buffer_from_ptr(nullptr, 0);
+        }
+        file_bufts_add(ggml_backend_buffer_get_type(buf), ggml_backend_buffer_get_type(buf) != ggml_backend_buffer_get_type(cpu_probe_buf()));
         for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
             t->buffer = buf;
         }
@@ -323,29 +404,50 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
-        std::string path = std::string(file_dir) + "/llama-kv-XXXXXX";
         kv_file = std::make_unique<kv_file_map>();
-        kv_file->fd = mkstemp(path.data());
-        if (kv_file->fd < 0) {
-            throw std::runtime_error("kv_offload_dir: cannot create " + path);
-        }
-        unlink(path.c_str());
-
-        // sparse file: reads as zeros, uses no disk space until written
-        if (ftruncate(kv_file->fd, size) != 0) {
-            throw std::runtime_error("kv_offload_dir: ftruncate failed");
-        }
-        kv_file->addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, kv_file->fd, 0);
-        if (kv_file->addr == MAP_FAILED) {
-            kv_file->addr = nullptr;
-            throw std::runtime_error("kv_offload_dir: mmap failed");
-        }
         kv_file->size = size;
 
-        // decode reads few rows per layer: no readahead
-        madvise(kv_file->addr, size, MADV_RANDOM);
+        ggml_backend_buffer_t buf = nullptr;
+#ifdef __linux__
+        if (want_pinned) {
+            // pinned pages never go back to a file: plain anonymous memory
+            void * addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (addr != MAP_FAILED) {
+                buf = mapped_buffer(addr, size);
+                if (buf != nullptr) {
+                    kv_file->addr   = addr;
+                    kv_file->pinned = true;
+                } else {
+                    munmap(addr, size);
+                    LLAMA_LOG_INFO("%s: no pinned memory for %s (turned off or not supported): keeping the K/V in the file\n", __func__, ggml_backend_dev_name(file_dev));
+                }
+            }
+        }
+#endif
+        if (buf == nullptr) {
+            std::string path = std::string(file_dir) + "/llama-kv-XXXXXX";
+            kv_file->fd = mkstemp(path.data());
+            if (kv_file->fd < 0) {
+                throw std::runtime_error("kv_offload_dir: cannot create " + path);
+            }
+            unlink(path.c_str());
 
-        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(kv_file->addr, size);
+            // sparse file: reads as zeros, uses no disk space until written
+            if (ftruncate(kv_file->fd, size) != 0) {
+                throw std::runtime_error("kv_offload_dir: ftruncate failed");
+            }
+            kv_file->addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, kv_file->fd, 0);
+            if (kv_file->addr == MAP_FAILED) {
+                kv_file->addr = nullptr;
+                throw std::runtime_error("kv_offload_dir: mmap failed");
+            }
+
+            // decode reads few rows per layer: no readahead
+            madvise(kv_file->addr, size, MADV_RANDOM);
+
+            buf = ggml_backend_cpu_buffer_from_ptr(kv_file->addr, size);
+        }
+        file_bufts_add(ggml_backend_buffer_get_type(buf), kv_file->pinned);
 
         size_t offs = 0;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
@@ -360,8 +462,13 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
-        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu layers, file-backed in %s)\n", __func__,
-                "mmap", size/1024.0/1024.0, kv_file_layers.size(), file_dir);
+        if (kv_file->pinned) {
+            LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu layers, pinned host memory read by %s)\n", __func__,
+                    ggml_backend_buffer_name(buf), size/1024.0/1024.0, kv_file_layers.size(), ggml_backend_dev_name(file_dev));
+        } else {
+            LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu layers, file-backed in %s)\n", __func__,
+                    "mmap", size/1024.0/1024.0, kv_file_layers.size(), file_dir);
+        }
 
         ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
 #endif
@@ -526,7 +633,7 @@ void llama_kv_cache::clear(bool data) {
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
 #if defined(__linux__) || defined(__APPLE__)
-            if (kv_file && ggml_backend_buffer_get_base(buf.get()) == kv_file->addr) {
+            if (kv_file && !kv_file->pinned && ggml_backend_buffer_get_base(buf.get()) == kv_file->addr) {
                 // drop the pages: the file reads as zeros again and stays sparse, the mapping stays valid
                 const bool ok = ftruncate(kv_file->fd, 0) == 0 && ftruncate(kv_file->fd, kv_file->size) == 0;
                 GGML_ASSERT(ok && "kv_offload_dir: ftruncate failed");
@@ -542,20 +649,14 @@ uint32_t llama_kv_cache::n_layers_in_file() const {
     return kv_file_layers.size();
 }
 
-// the file is a CPU_Mapped buffer, which a KV cache uses for nothing else
-static ggml_backend_buffer_type_t kv_file_buft() {
-    static ggml_backend_buffer_type_t buft = [] {
-        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(nullptr, 0);
-        ggml_backend_buffer_type_t res = ggml_backend_buffer_get_type(buf);
-        ggml_backend_buffer_free(buf);
-        return res;
-    }();
-    return buft;
-}
-
 bool llama_kv_cache::tensor_in_file(const ggml_tensor * t) {
     const ggml_tensor * base = t->view_src ? t->view_src : t;
-    return base->buffer != nullptr && ggml_backend_buffer_get_type(base->buffer) == kv_file_buft();
+    return base->buffer != nullptr && file_bufts_has(ggml_backend_buffer_get_type(base->buffer));
+}
+
+bool llama_kv_cache::tensor_in_pinned_file(const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    return base->buffer != nullptr && file_bufts_has(ggml_backend_buffer_get_type(base->buffer), true);
 }
 
 llama_kv_cache::kv_file_map::~kv_file_map() {
@@ -1629,6 +1730,32 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
     return layers[ikv].v_scale;
 }
 
+// a [ne0, ne1] f32 view of the bytes of t, whose rows are ne0 floats
+static ggml_tensor * view_as_f32(ggml_context * ctx, ggml_tensor * t, int64_t ne0, int64_t ne1) {
+    ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+    GGML_ASSERT(r->nb[1] == t->nb[1]);
+    r->view_src  = t->view_src ? t->view_src : t;
+    r->view_offs = t->view_src ? t->view_offs : 0;
+    r->op        = GGML_OP_VIEW;
+    r->src[0]    = t;
+    return r;
+}
+
+// store rows of cur into dst; dst in the pinned memory that the GPU writes over the bus: convert the rows on
+// the device first and write them as whole f32 words, not one small quantized block per thread
+static ggml_tensor * store_rows(ggml_context * ctx, ggml_tensor * dst, ggml_tensor * cur, ggml_tensor * idxs) {
+    const size_t row = ggml_row_size(dst->type, dst->ne[0]);
+    if (!llama_kv_cache::tensor_in_pinned_file(dst) || dst->type == GGML_TYPE_F32 || row % sizeof(float) != 0 ||
+            (size_t) dst->nb[1] != row || idxs->ne[1] != 1 || ggml_nrows(cur) != idxs->ne[0]) {
+        return ggml_set_rows(ctx, dst, cur, idxs);
+    }
+
+    ggml_tensor * conv = ggml_cpy(ctx, cur, ggml_new_tensor_2d(ctx, dst->type, dst->ne[0], ggml_nrows(cur)));
+
+    return ggml_set_rows(ctx, view_as_f32(ctx, dst, row/sizeof(float), dst->ne[1]),
+                              view_as_f32(ctx, conv, row/sizeof(float), conv->ne[1]), idxs);
+}
+
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
@@ -1661,7 +1788,7 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     }
 
     // store the current K values into the cache
-    return ggml_set_rows(ctx, k, k_cur, k_idxs);
+    return store_rows(ctx, k, k_cur, k_idxs);
 }
 
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
@@ -1696,7 +1823,7 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
             v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
         }
 
-        return ggml_set_rows(ctx, v, v_cur, v_idxs);
+        return store_rows(ctx, v, v_cur, v_idxs);
     }
 
     if (ggml_row_size(v_cur->type, n_embd_gqa) == v_cur->nb[2]) {
