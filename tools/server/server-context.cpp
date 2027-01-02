@@ -2151,8 +2151,11 @@ private:
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
                 if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                    metrics.n_err_state_restore++;
                     slot.prompt_clear();
                 }
+            } else {
+                metrics.n_err_state_restore++;
             }
         }
 
@@ -2605,12 +2608,18 @@ private:
         send_error(task.id, error, type);
     }
 
-    void send_error(const server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
-        send_error(slot.task->id, error, type, slot.task->n_tokens(), slot.n_ctx);
+    void send_error(const server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER, const bool count_other = true) {
+        send_error(slot.task->id, error, type, slot.task->n_tokens(), slot.n_ctx, count_other);
     }
 
-    void send_error(const int id_task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER, const int32_t n_prompt_tokens = 0, const int32_t n_ctx = 0) {
+    void send_error(const int id_task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER, const int32_t n_prompt_tokens = 0, const int32_t n_ctx = 0, const bool count_other = true) {
         SRV_ERR("task id = %d, error: %s\n", id_task, error.c_str());
+
+        // a counted send_error is an 'other' event; callers that count the incident
+        // themselves (per-slot fan-out, counters at the origin) pass count_other=false
+        if (count_other) {
+            metrics.n_err_other++;
+        }
 
         if (type == ERROR_TYPE_EXCEED_CONTEXT_SIZE) {
             GGML_ASSERT(n_ctx > 0 && n_prompt_tokens > 0);
@@ -3786,7 +3795,7 @@ private:
     void abort_all_slots(const std::string & reason) {
         for (auto & slot : slots) {
             if (slot.is_processing()) {
-                send_error(slot, reason, ERROR_TYPE_SERVER);
+                send_error(slot, reason, ERROR_TYPE_SERVER, false); // the caller counts the incident once
                 slot.release();
 
                 // the failed batch may not have reached the memory, so the cached prompt cannot be trusted
@@ -3934,6 +3943,7 @@ private:
             pre_decode();
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
+            metrics.n_err_other++;
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
 
             // the batch is half-built and not rendered, skip now to avoid UB
@@ -3945,6 +3955,7 @@ private:
             process_tts_slots();
         } catch (const std::exception & e) {
             SRV_ERR("process_tts_slots() failed: %s\n", e.what());
+            metrics.n_err_other++;
             abort_all_slots("process_tts_slots() failed: " + std::string(e.what()));
         }
 
@@ -3953,6 +3964,7 @@ private:
             process_realtime_slots();
         } catch (const std::exception & e) {
             SRV_ERR("process_realtime_slots() failed: %s\n", e.what());
+            metrics.n_err_other++;
             abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
         }
 
@@ -4003,6 +4015,7 @@ private:
                 }
             } catch (const std::exception & e) {
                 SRV_ERR("decode() failed: %s\n", e.what());
+                // no count here: all decode() errors are counted at the source
                 abort_all_slots("decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
@@ -4012,6 +4025,7 @@ private:
                 post_decode(n_tokens, off);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
+                metrics.n_err_other++;
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
@@ -4458,22 +4472,24 @@ private:
                             }
 
                             if (slot.task->n_tokens() > slot.n_ctx) {
+                                metrics.n_err_prompt_too_large++;
                                 send_error(
                                     slot,
                                     string_format(
                                         "input (%d tokens) is larger than the max context size (%d tokens). skipping",
                                         slot.task->n_tokens(), slot.n_ctx),
-                                    ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                                    ERROR_TYPE_EXCEED_CONTEXT_SIZE, false);
                                 slot.release();
                                 return;
                             }
                         } else {
                             if (slot.task->n_tokens() >= slot.n_ctx) {
+                                metrics.n_err_prompt_too_large++;
                                 send_error(slot,
                                            string_format("request (%d tokens) exceeds the available context size (%d "
                                                          "tokens), try increasing it",
                                                          slot.task->n_tokens(), slot.n_ctx),
-                                           ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                                           ERROR_TYPE_EXCEED_CONTEXT_SIZE, false);
                                 slot.release();
                                 return;
                             }
@@ -5133,6 +5149,7 @@ private:
         if (spec && batch.has_embd()) {
             if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
+                metrics.n_err_other++;
                 throw std::runtime_error("unsupported batch.has_embd + spec case");
             }
         }
@@ -5186,11 +5203,20 @@ private:
                 // TODO: handle ret == 2 (abort) when we start aborting
 
                 if (!err.empty()) {
+                    // count once per failed decode, not per affected slot
+                    if (ret == 1) {
+                        metrics.n_err_ctx_full++;
+                    } else if (ret == -1) {
+                        metrics.n_err_invalid_batch++;
+                    } else {
+                        metrics.n_err_compute++;
+                    }
+
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
 
                     for (auto & slot : slots) {
                         if (slot.is_processing()) {
-                            send_error(slot, err);
+                            send_error(slot, err, ERROR_TYPE_SERVER, false); // counted above
                             slot.release();
 
                             // note: it's complicated to keep track of how much of the current batch has been
@@ -5230,6 +5256,7 @@ private:
                 SRV_ERR("%s", "failed to process speculative batch\n");
 
                 // TODO: handle error
+                metrics.n_err_compute++;
                 throw std::runtime_error("failed to process speculative batch");
             }
         }
