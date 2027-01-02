@@ -149,15 +149,23 @@ float wscale(const bool up, const int expert, const uint row) {
 #define dequantize1 dequantize1_up
 #define dequantize dequantize_up
 #define dequantize4 dequantize4_up
+#define dequantize4_unscaled dequantize4_unscaled_up
+#define dequantize_q6_k_scale dequantize_q6_k_scale_up
+#define dequantize_q6_k_bits dequantize_q6_k_bits_up
 #define dequantize4_aligned dequantize4_aligned_up
 #define get_dm get_dm_up
+#define get_subblock_dm get_subblock_dm_up
 #define rows_dot_generic rows_dot_generic_up
 #define rows_dot rows_dot_up
 #include "mul_mat_vec_moe_dot.glsl"
 #undef rows_dot
 #undef rows_dot_generic
+#undef get_subblock_dm
 #undef get_dm
 #undef dequantize4_aligned
+#undef dequantize_q6_k_bits
+#undef dequantize_q6_k_scale
+#undef dequantize4_unscaled
 #undef dequantize4
 #undef dequantize
 #undef dequantize1

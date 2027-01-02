@@ -54,6 +54,35 @@ struct vk_mat_mat_stream_k_fixup_push_constants {
 
 static_assert(sizeof(vk_mat_mat_push_constants) <= 128);
 
+struct vk_adreno_transpose_b_push_constants {
+    uint32_t K;
+    uint32_t N;
+    uint32_t N_pad4;
+    uint32_t stride_b4;
+    uint32_t stride_b2_4;
+    uint32_t stride_b3_4;
+    uint32_t ne12;
+    uint32_t base_z;
+};
+
+struct vk_adreno_mm_push_constants {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t N_pad4;
+    uint32_t stride_d;
+    uint32_t batch_stride_d;
+    uint32_t base_z;
+    uint32_t ne02;
+    uint32_t ne12;
+    uint32_t broadcast2;
+    uint32_t broadcast3;
+    uint32_t num_blocks_row;
+};
+
+static_assert(sizeof(vk_adreno_transpose_b_push_constants) <= 128);
+static_assert(sizeof(vk_adreno_mm_push_constants) <= 128);
+
 struct vk_matmul_reduce_push_constants {
     uint32_t ne;
     uint32_t k_num;
