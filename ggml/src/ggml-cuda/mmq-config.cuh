@@ -101,7 +101,7 @@ struct ggml_cuda_mmq_config {
         type(type), nthreads(nthreads), occupancy(occupancy), I(I), J(J), sram_layout(sram_layout), K_vram(K_vram), stream_k(stream_k), fallback(fallback),
         nstages(nstages) {}
 
-    constexpr __device__ int rows_per_warp() const {
+    constexpr __host__ __device__ int rows_per_warp() const {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         return 16;
 #else
