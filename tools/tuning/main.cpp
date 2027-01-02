@@ -48,7 +48,10 @@ static void usage(const char * argv0) {
     printf("    %s fa-vec > rows.txt 2> sweep.log\n", argv0);
 }
 
-int main(int argc, char ** argv) {
+// satisfies -Wmissing-declarations and -Wmissing-prototypes
+int metal_tuning_main(int argc, char ** argv);
+
+int metal_tuning_main(int argc, char ** argv) {
     const char * tuner = nullptr;
     const char * bname = nullptr;
     const char * table = nullptr;
@@ -172,3 +175,9 @@ int main(int argc, char ** argv) {
 
     return ok ? 0 : 1;
 }
+
+#ifndef GGML_METAL_TUNING_IOS
+int main(int argc, char ** argv) {
+    return metal_tuning_main(argc, argv);
+}
+#endif
