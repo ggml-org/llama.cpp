@@ -82,9 +82,14 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
-    [[unroll]] for (uint c = 0; c < NUM_COLS; c += COL_CHUNK)
+    if (COL_CHUNK >= NUM_COLS) {
         [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
-            calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows, c);
+            calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows, 0);
+    } else {
+        [[unroll]] for (uint c = 0; c < NUM_COLS; c += COL_CHUNK)
+            [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
+                calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows, c);
+    }
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
