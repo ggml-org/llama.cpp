@@ -530,7 +530,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         // no heads on the first layer, the head size comes from the metadata
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
-    } else if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
+    } else if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_PLM) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head/2);
@@ -1486,9 +1486,6 @@ static bool arch_supported(const llm_arch arch) {
     }
     if (arch == LLM_ARCH_KOKORO || arch == LLM_ARCH_TINY_VOCA) {
         return false; // TODO encoder without memory, a sequence must fit in one ubatch
-    }
-    if (arch == LLM_ARCH_PLM) {
-        return false; // TODO tensor shapes
     }
     if (arch == LLM_ARCH_CLEF || arch == LLM_ARCH_CLEF_OMNI || arch == LLM_ARCH_CLEF2 || arch == LLM_ARCH_VLLM_DECISION2) {
         return false; // TODO decision head tensors
