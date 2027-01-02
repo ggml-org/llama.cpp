@@ -884,6 +884,23 @@ struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_param
     );
 }
 
+bool llama_sampler_backend_can_reuse_graphs(const llama_sampler * sampler) {
+    GGML_ASSERT(sampler->iface == &llama_sampler_chain_i);
+    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+
+    // Only the backend prefix builds graph nodes. Samplers with inputs keep pointers into the last graph built.
+    for (const auto & entry : chain->samplers) {
+        if (!entry.is_backend) {
+            break;
+        }
+        const auto * iface = entry.ptr->iface;
+        if (iface->backend_set_input || iface->backend_reset || iface->backend_accept) {
+            return false;
+        }
+    }
+    return true;
+}
+
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {
     GGML_ASSERT(sampler != nullptr);
     GGML_ASSERT(sampler->iface == &llama_sampler_chain_i);
