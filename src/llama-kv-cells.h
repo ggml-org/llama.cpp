@@ -334,11 +334,13 @@ public:
         assert(i < pos.size());
 
         if (seq[i].test(seq_id)) {
-            seq_pos_rm(i);
-            seq[i].reset();
-
+            // Exclude the retained sequence from seq_pos_rm so its index stays intact.
+            seq[i].reset(seq_id);
+            if (seq[i].any()) {
+                seq_pos_rm(i);
+                seq[i].reset();
+            }
             seq[i].set(seq_id);
-            seq_pos_inc(seq_id, i);
 
             return false;
         }
