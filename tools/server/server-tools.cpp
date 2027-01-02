@@ -1499,6 +1499,8 @@ struct server_tool_file_glob_search : server_tool {
 //
 
 static constexpr size_t SERVER_TOOL_GREP_SEARCH_MAX_RESULTS = 100;
+// std::regex can use one stack frame or more per character, long lines overflow the stack
+static constexpr size_t SERVER_TOOL_GREP_SEARCH_MAX_REGEX_LINE = 2048;
 
 struct server_tool_grep_search : server_tool {
     server_tool_grep_search() {
@@ -1550,26 +1552,32 @@ struct server_tool_grep_search : server_tool {
         int         ctx_lines   = std::max(0, json_value(params, "context_lines", 0));
         uint64_t    offset      = std::max<int64_t>(0, json_value(params, "offset", int64_t{0}));
 
-        std::string pattern_src = pat_str;
-        if (literal) {
-            static const std::string specials = "\\^$.|?*+()[]{}";
-            std::string escaped;
-            escaped.reserve(pat_str.size() * 2);
-            for (char c : pat_str) {
-                if (specials.find(c) != std::string::npos) escaped += '\\';
-                escaped += c;
+        // a literal search does not use std::regex, so it has no line length limit
+        std::regex pattern;
+        if (!literal) {
+            try {
+                auto flags = std::regex::ECMAScript;
+                if (ignore_case) flags |= std::regex::icase;
+                pattern = std::regex(pat_str, flags);
+            } catch (const std::regex_error & e) {
+                return {{"error", std::string("invalid regex: ") + e.what()}};
             }
-            pattern_src = escaped;
         }
 
-        std::regex pattern;
-        try {
-            auto flags = std::regex::ECMAScript;
-            if (ignore_case) flags |= std::regex::icase;
-            pattern = std::regex(pattern_src, flags);
-        } catch (const std::regex_error & e) {
-            return {{"error", std::string("invalid regex: ") + e.what()}};
-        }
+        const auto same_char = [ignore_case](unsigned char a, unsigned char b) {
+            return ignore_case ? std::tolower(a) == std::tolower(b) : a == b;
+        };
+        size_t n_long_lines = 0;
+        const auto line_matches = [&](const std::string & line) {
+            if (literal) {
+                return pat_str.empty() || std::search(line.begin(), line.end(), pat_str.begin(), pat_str.end(), same_char) != line.end();
+            }
+            if (line.size() > SERVER_TOOL_GREP_SEARCH_MAX_REGEX_LINE) {
+                n_long_lines++;
+                return false;
+            }
+            return std::regex_search(line, pattern);
+        };
 
         auto io = make_tools_io(params);
 
@@ -1619,7 +1627,7 @@ struct server_tool_grep_search : server_tool {
             }
 
             for (size_t i = 0; i < lines.size(); i++) {
-                if (!std::regex_search(lines[i], pattern)) continue;
+                if (!line_matches(lines[i])) continue;
                 if (skipped < offset) {
                     skipped++;
                     continue;
@@ -1653,6 +1661,9 @@ struct server_tool_grep_search : server_tool {
         }
         if (listing_truncated) {
             output_text << "[results truncated: time budget or unreadable directory]\n";
+        }
+        if (n_long_lines > 0) {
+            output_text << "[skipped " << n_long_lines << " lines longer than " << SERVER_TOOL_GREP_SEARCH_MAX_REGEX_LINE << " characters, use literal=true to search them]\n";
         }
 
         return {{"plain_text_response", output_text.str()}};

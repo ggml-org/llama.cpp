@@ -67,6 +67,21 @@ def test_tools_builtin_grep_search():
     assert "Total matches: 1" in text
 
 
+def test_tools_builtin_grep_search_long_line(tmp_path):
+    global server
+    server.start()
+
+    path = tmp_path / "minified.js"
+    path.write_text("a" * 100_000 + "Needle\nshort needle\n")
+
+    text = call_tool("grep_search", {"path": str(path), "pattern": "a.*needle|short"})["plain_text_response"]
+    assert "Total matches: 1" in text
+    assert "[skipped 1 lines longer than 2048 characters" in text
+
+    text = call_tool("grep_search", {"path": str(path), "pattern": "needle", "literal": True, "ignore_case": True})["plain_text_response"]
+    assert "Total matches: 2" in text
+
+
 def _grep_matches(text: str) -> list[tuple[str, int, str]]:
     matches = []
     for line in text.splitlines():
