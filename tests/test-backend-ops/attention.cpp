@@ -533,6 +533,24 @@ struct test_flash_attn_ext_q8_signed_values : public test_flash_attn_ext {
 };
 
 // large Q values, so the online softmax has to rescale the partial results
+// issue #33276: flat attention + large V so the unnormalized P*V sum exceeds the f16 range
+struct test_flash_attn_ext_large_v : public test_flash_attn_ext {
+    static constexpr int v_min = 1000;
+    static constexpr int v_max = 1200;
+
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",v_range=[" + std::to_string(v_min) + "," + std::to_string(v_max) + "]";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "q"), -0.05f, 0.05f);
+        init_tensor_uniform(ggml_get_tensor(ctx, "v"), (float) v_min, (float) v_max);
+    }
+};
+
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
 
@@ -2182,6 +2200,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {4, 1}, 512, 3, true, true, 8, 10, GGML_PREC_F32,
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
+
+    // issue #33276: flat attention and large V values, so the unnormalized P*V sum
+    // exceeds the f16 range on the Vulkan scalar/coopmat1 paths
+    for (int nb : { 1, 32, 64 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_large_v(64, 64, 32, {1, 1}, 2048, nb, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, false));
+    }
 
     // FLASH_ATTN_EXT: large logits
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
