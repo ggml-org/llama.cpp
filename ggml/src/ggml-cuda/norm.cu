@@ -5,6 +5,7 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
+#include "unary.cuh"
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
@@ -122,9 +123,16 @@ struct rms_norm_convert_dst {
     int64_t     stride_sample  = 0;
 };
 
+// output gate of RMS_NORM -> MUL -> MUL(UNARY(gate)), same math as unary_gated_op_kernel
+static __device__ __forceinline__ float rms_norm_gate(const float g, const bool sigmoid) {
+    return sigmoid ? ggml_cuda_op_sigmoid_single(g) : ggml_cuda_op_silu_single(g);
+}
+
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
-template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void>
+// do_gate: dst = gate_op(gate) * T(x*mul) with gate_op SIGMOID if gate_sigmoid else SILU, gate has the type and shape of x
+template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void,
+          bool do_gate = false>
 static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *     x,
                                     T *           dst,
                                     const int     ncols,
@@ -151,7 +159,12 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                                     const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
                                     const float   scale_out            = 1.0f,
-                                    const rms_norm_convert_dst<T_convert> convert = {}) {
+                                    const rms_norm_convert_dst<T_convert> convert = {},
+                                    const T *     gate                 = nullptr,
+                                    const int64_t gate_stride_row      = 0,
+                                    const int64_t gate_stride_channel  = 0,
+                                    const int64_t gate_stride_sample   = 0,
+                                    const bool    gate_sigmoid         = false) {
     constexpr bool do_convert = !std::is_void_v<T_convert>;
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
@@ -162,6 +175,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
     static_assert(!do_convert || std::is_same_v<T_convert, block_q8_1>, "only q8_1 conversion is supported");
     static_assert(!do_convert || (do_vec && block_size % 8 == 0), "q8_1 output needs the vec path, 8 lanes per block");
+    static_assert(!do_gate || (do_multiply && !do_add && !do_scale && !do_convert), "the gate is only supported after a multiply");
 
     extern __shared__ float s_sum[];
 
@@ -187,6 +201,11 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                 const int add_channel = fastmodulo(channel, add_nchannels_packed);
                 const int add_sample  = fastmodulo(sample, add_nsamples_packed);
                 addc = add + add_sample * add_stride_sample + add_channel * add_stride_channel + add_row * add_stride_row;
+            }
+
+            [[maybe_unused]] const T * gatec = nullptr;
+            if constexpr (do_gate) {
+                gatec = gate + sample*gate_stride_sample + channel*gate_stride_channel + row*gate_stride_row;
             }
 
             if constexpr (do_vec) {
@@ -231,6 +250,13 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                             r.y *= scale_out;
                             r.z *= scale_out;
                             r.w *= scale_out;
+                        }
+                        if constexpr (do_gate) {
+                            // the gate is not always 16-byte aligned, load it per value
+                            r.x = rms_norm_gate(ggml_cuda_cast<float>(gatec[4*i + 0]), gate_sigmoid) * ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.x));
+                            r.y = rms_norm_gate(ggml_cuda_cast<float>(gatec[4*i + 1]), gate_sigmoid) * ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.y));
+                            r.z = rms_norm_gate(ggml_cuda_cast<float>(gatec[4*i + 2]), gate_sigmoid) * ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.z));
+                            r.w = rms_norm_gate(ggml_cuda_cast<float>(gatec[4*i + 3]), gate_sigmoid) * ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.w));
                         }
                         rms_norm_store4(dstc, i, r);
                         if constexpr (do_convert) {
@@ -307,6 +333,10 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                         const int mul_col = fastmodulo(col, mul_ncols_packed);
                         const int add_col = fastmodulo(col, add_ncols_packed);
                         dstc[col]         = ggml_cuda_cast<T>(scale * xi * mulc[mul_col] + ggml_cuda_cast<float>(addc[add_col]));
+                    } else if constexpr (do_gate) {
+                        const int   mul_col = fastmodulo(col, mul_ncols_packed);
+                        const float r       = ggml_cuda_cast<float>(ggml_cuda_cast<T>(scale * xi * mulc[mul_col]));
+                        dstc[col]           = ggml_cuda_cast<T>(rms_norm_gate(ggml_cuda_cast<float>(gatec[col]), gate_sigmoid) * r);
                     } else if constexpr (do_multiply) {
                         const int mul_col = fastmodulo(col, mul_ncols_packed);
                         dstc[col]         = ggml_cuda_cast<T>(scale * xi * mulc[mul_col]);
@@ -549,16 +579,17 @@ static void group_norm_f32_cuda(
     do { \
         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
         const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
-        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, T_convert>, launch_params, \
+        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, T_convert, do_gate>, launch_params, \
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, \
             mul, mul_stride_row, mul_stride_channel, mul_stride_sample, \
             mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, \
             add, add_stride_row, add_stride_channel, add_stride_sample, \
-            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, convert); \
+            add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, scale_out, convert, \
+            gate, gate_stride_row, gate_stride_channel, gate_stride_sample, gate_sigmoid); \
     } while (0)
 
 // returns false (and launches nothing) only with T_convert when the row does not take the vec path
-template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, typename T>
+template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, typename T_convert = void, bool do_gate = false, typename T>
 static bool rms_norm_f32_dispatch(
         const dim3     blocks_num,
         const ggml_tensor * x_t,   T * dst,       const int ncols, const int nchannels, const int nsamples,
@@ -567,7 +598,9 @@ static bool rms_norm_f32_dispatch(
         const uint3    mul_ncols_packed, const uint3 mul_nrows_packed, const uint3 mul_nchannels_packed, const uint3 mul_nsamples_packed,
         const ggml_tensor * add_t, const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
         const uint3    add_ncols_packed, const uint3 add_nrows_packed, const uint3 add_nchannels_packed, const uint3 add_nsamples_packed,
-        cudaStream_t   stream, const float scale_out = 1.0f, const rms_norm_convert_dst<T_convert> convert = {}) {
+        cudaStream_t   stream, const float scale_out = 1.0f, const rms_norm_convert_dst<T_convert> convert = {},
+        const T * gate = nullptr, const int64_t gate_stride_row = 0, const int64_t gate_stride_channel = 0, const int64_t gate_stride_sample = 0,
+        const bool gate_sigmoid = false) {
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
 
@@ -1023,6 +1056,50 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                               0, 0, 0, 0,
                               eps, stream);
     });
+}
+
+void ggml_cuda_op_rms_norm_fused_gate(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, ggml_tensor * unary_tensor, ggml_tensor * gate_mul_tensor) {
+    const ggml_tensor * rms_norm_src = dst->src[0];
+    const ggml_tensor * mul_src      = mul_tensor->src[0] == dst ? mul_tensor->src[1] : mul_tensor->src[0];
+    const ggml_tensor * gate_src     = unary_tensor->src[0];
+    const float eps = ggml_get_op_params_f32(dst, 0);
+
+    GGML_ASSERT(rms_norm_src->type == GGML_TYPE_F32 || rms_norm_src->type == GGML_TYPE_BF16);
+    GGML_ASSERT(mul_src->type == GGML_TYPE_F32);
+    GGML_ASSERT(gate_src->type == rms_norm_src->type && gate_mul_tensor->type == rms_norm_src->type);
+    GGML_ASSERT(ggml_are_same_shape(gate_src, rms_norm_src) && ggml_are_same_shape(gate_mul_tensor, rms_norm_src));
+    GGML_ASSERT(ggml_is_contiguous(gate_mul_tensor));
+
+    const int64_t ne00 = rms_norm_src->ne[0];
+    const int64_t ne01 = rms_norm_src->ne[1];
+    const int64_t ne02 = rms_norm_src->ne[2];
+    const int64_t ne03 = rms_norm_src->ne[3];
+
+    const size_t ts0 = ggml_type_size(rms_norm_src->type);
+    GGML_ASSERT(rms_norm_src->nb[0] == ts0 && gate_src->nb[0] == ts0);
+
+    const size_t ts_mul = ggml_type_size(mul_src->type);
+    GGML_ASSERT(mul_src->nb[0] == ts_mul);
+
+    const dim3 blocks_num(ne01, MIN(ne02, UINT16_MAX), MIN(ne03, UINT16_MAX));
+    const uint3 zero_packed = make_uint3(0, 0, 0);
+
+    const ggml_unary_op op = ggml_get_unary_op(unary_tensor);
+    GGML_ASSERT(op == GGML_UNARY_OP_SILU || op == GGML_UNARY_OP_SIGMOID);
+
+    auto launch = [&](auto * dst_d) {
+        using T = std::remove_pointer_t<decltype(dst_d)>;
+        rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, void, /*do_gate*/true>(
+            blocks_num, rms_norm_src, dst_d, ne00, ne02, ne03,
+            rms_norm_src->nb[1] / ts0, rms_norm_src->nb[2] / ts0, rms_norm_src->nb[3] / ts0, eps,
+            mul_src, mul_src->nb[1] / ts_mul, mul_src->nb[2] / ts_mul, mul_src->nb[3] / ts_mul,
+            init_fastdiv_values(mul_src->ne[0]), init_fastdiv_values(mul_src->ne[1]),
+            init_fastdiv_values(mul_src->ne[2]), init_fastdiv_values(mul_src->ne[3]),
+            nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, ctx.stream(), 1.0f, {},
+            (const T *) gate_src->data, gate_src->nb[1] / ts0, gate_src->nb[2] / ts0, gate_src->nb[3] / ts0,
+            op == GGML_UNARY_OP_SIGMOID);
+    };
+    rms_norm_launch_typed(gate_mul_tensor, launch);
 }
 
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
