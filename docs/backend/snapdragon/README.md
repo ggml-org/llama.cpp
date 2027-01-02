@@ -240,6 +240,8 @@ Each virtual session acts as an independent backend device from llama.cpp's pers
 Because layers are permanently distributed across sessions, each session's allocated weights remain within its private 3.5GB
 address space window, eliminating runtime buffer re-mapping overhead.
 
+On Android Hexagon v73 devices, multi-session requires FastRPC driver support for `FASTRPC_RESERVE_NEW_SESSION`; older drivers that reject it will fail during session allocation.
+
 Here is an example of running the GPT-OSS-20B model on a Snapdragon device using 4 virtual sessions on a single NPU:
 
 ```bash
