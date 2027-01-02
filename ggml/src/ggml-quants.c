@@ -135,8 +135,10 @@ void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_REST
             const float x0 = x[i*qk + 0    + j]*id;
             const float x1 = x[i*qk + qk/2 + j]*id;
 
-            const uint8_t xi0 = MIN(15, (int8_t)(x0 + 8.5f));
-            const uint8_t xi1 = MIN(15, (int8_t)(x1 + 8.5f));
+            const float s0 = x0 + 8.5f;
+            const float s1 = x1 + 8.5f;
+            const uint8_t xi0 = (s0 >= 0.0f && s0 <= 15.0f) ? (uint8_t)s0 : (s0 > 15.0f ? 15 : 0);
+            const uint8_t xi1 = (s1 >= 0.0f && s1 <= 15.0f) ? (uint8_t)s1 : (s1 > 15.0f ? 15 : 0);
 
             y[i].qs[j]  = xi0;
             y[i].qs[j] |= xi1 << 4;
@@ -172,8 +174,10 @@ void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_REST
             const float x0 = (x[i*qk + 0    + j] - min)*id;
             const float x1 = (x[i*qk + qk/2 + j] - min)*id;
 
-            const uint8_t xi0 = MIN(15, (int8_t)(x0 + 0.5f));
-            const uint8_t xi1 = MIN(15, (int8_t)(x1 + 0.5f));
+            const float s0 = x0 + 0.5f;
+            const float s1 = x1 + 0.5f;
+            const uint8_t xi0 = (s0 >= 0.0f && s0 <= 15.0f) ? (uint8_t)s0 : (s0 > 15.0f ? 15 : 0);
+            const uint8_t xi1 = (s1 >= 0.0f && s1 <= 15.0f) ? (uint8_t)s1 : (s1 > 15.0f ? 15 : 0);
 
             y[i].qs[j]  = xi0;
             y[i].qs[j] |= xi1 << 4;
@@ -211,8 +215,10 @@ void quantize_row_q5_0_ref(const float * GGML_RESTRICT x, block_q5_0 * GGML_REST
             const float x0 = x[i*qk + 0    + j]*id;
             const float x1 = x[i*qk + qk/2 + j]*id;
 
-            const uint8_t xi0 = MIN(31, (int8_t)(x0 + 16.5f));
-            const uint8_t xi1 = MIN(31, (int8_t)(x1 + 16.5f));
+            const float s0 = x0 + 16.5f;
+            const float s1 = x1 + 16.5f;
+            const uint8_t xi0 = (s0 >= 0.0f && s0 <= 31.0f) ? (uint8_t)s0 : (s0 > 31.0f ? 31 : 0);
+            const uint8_t xi1 = (s1 >= 0.0f && s1 <= 31.0f) ? (uint8_t)s1 : (s1 > 31.0f ? 31 : 0);
 
             y[i].qs[j] = (xi0 & 0x0F) | ((xi1 & 0x0F) << 4);
 
@@ -255,8 +261,10 @@ void quantize_row_q5_1_ref(const float * GGML_RESTRICT x, block_q5_1 * GGML_REST
             const float x0 = (x[i*qk + 0    + j] - min)*id;
             const float x1 = (x[i*qk + qk/2 + j] - min)*id;
 
-            const uint8_t xi0 = (uint8_t)(x0 + 0.5f);
-            const uint8_t xi1 = (uint8_t)(x1 + 0.5f);
+            const float s0 = x0 + 0.5f;
+            const float s1 = x1 + 0.5f;
+            const uint8_t xi0 = (s0 >= 0.0f && s0 <= 31.0f) ? (uint8_t)s0 : (s0 > 31.0f ? 31 : 0);
+            const uint8_t xi1 = (s1 >= 0.0f && s1 <= 31.0f) ? (uint8_t)s1 : (s1 > 31.0f ? 31 : 0);
 
             y[i].qs[j] = (xi0 & 0x0F) | ((xi1 & 0x0F) << 4);
 
@@ -2351,7 +2359,8 @@ void quantize_row_tq1_0_ref(const float * GGML_RESTRICT x, block_tq1_0 * GGML_RE
             for (size_t m = 0; m < 32; ++m) {
                 uint8_t q = 0;
                 for (size_t n = 0; n < 5; ++n) {
-                    int xi = lroundf(x[m + n*32] * id) + 1; // -1, 0, 1 -> 0, 1, 2
+                    const float v32 = x[m + n*32] * id;
+                    int xi = ((v32 >= -1.5f && v32 <= 1.5f) ? (int)lroundf(v32) : 0) + 1; // -1, 0, 1 -> 0, 1, 2
                     q *= 3;
                     q += xi;
                 }
@@ -2366,7 +2375,8 @@ void quantize_row_tq1_0_ref(const float * GGML_RESTRICT x, block_tq1_0 * GGML_RE
             for (size_t m = 0; m < 16; ++m) {
                 uint8_t q = 0;
                 for (size_t n = 0; n < 5; ++n) {
-                    int xi = lroundf(x[m + n*16] * id) + 1; // -1, 0, 1 -> 0, 1, 2
+                    const float v16 = x[m + n*16] * id;
+                    int xi = ((v16 >= -1.5f && v16 <= 1.5f) ? (int)lroundf(v16) : 0) + 1; // -1, 0, 1 -> 0, 1, 2
                     q *= 3;
                     q += xi;
                 }
@@ -2381,7 +2391,8 @@ void quantize_row_tq1_0_ref(const float * GGML_RESTRICT x, block_tq1_0 * GGML_RE
             uint8_t q = 0;
             for (size_t m = 0; m < 4; ++m) {
                 // -1, 0, 1 -> 0, 1, 2
-                int xi = lroundf(x[j + m*sizeof(y->qh)] * id) + 1;
+                const float vh = x[j + m*sizeof(y->qh)] * id;
+                int xi = ((vh >= -1.5f && vh <= 1.5f) ? (int)lroundf(vh) : 0) + 1;
                 q *= 3;
                 q += xi;
             }
