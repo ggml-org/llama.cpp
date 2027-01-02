@@ -1263,12 +1263,23 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
         ? (2u * HTP_MM_HMX_TILE_N_COLS)
         : HTP_MM_HMX_TILE_N_COLS;
 
-    size_t best_mblocks   = SIZE_MAX;
-    size_t best_ncost     = SIZE_MAX;
-    int    best_act_hvx   = 0;
-    size_t best_mc        = 0;
-    size_t best_nc        = 0;
-    size_t best_vtcm_size = 0;
+    size_t   best_mblocks   = SIZE_MAX;
+    size_t   best_ncost     = SIZE_MAX;
+    uint64_t best_ddr_cost  = UINT64_MAX;
+    int      best_act_hvx   = 0;
+    size_t   best_mc        = 0;
+    size_t   best_nc        = 0;
+    size_t   best_vtcm_size = 0;
+
+    // Model W8A8 pipelined DDR traffic: weight passes and penalty for short strided output bursts
+    const uint64_t w_row_bytes   = (uint64_t) htp_tensor_get_row_size(wtype, k);
+    const bool     use_w8a8_cost = is_w8a8 && pipeline && w_row_bytes > 0u;
+    const size_t   out_es        = (res_out_elem_size > 0u) ? res_out_elem_size : sizeof(float);
+    const size_t   io_es         = out_es + res_in_elem_size;
+    const uint64_t w_pass_bytes  = (uint64_t) (is_glu ? 2u : 1u) * (uint64_t) n_total * w_row_bytes;
+    const uint64_t dst_row_bytes = (uint64_t) n_total * (uint64_t) io_es;
+    const uint64_t burst_cap     = 512u;
+    const uint64_t burst_pen_max = 96u * (uint64_t) out_es;
 
     for (int act_hvx = n_hvx; act_hvx >= 1; act_hvx = (act_hvx == 1) ? 0 : (act_hvx / 2)) {
         const uint32_t layout_act_hvx = (uint32_t) act_hvx;
@@ -1276,6 +1287,11 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
         for (size_t nc = nc_hi; nc >= HTP_MM_HMX_TILE_N_COLS; nc -= HTP_MM_HMX_TILE_N_COLS) {
             if (nc < min_nc_pref && best_act_hvx > 0) {
                 break;
+            }
+            // Skip odd 32-col chunks (unpaired 64C HMX pass, unaligned NT stores, GLU tail); keep nc=96 only for small non-GLU spans
+            if (use_w8a8_cost && (nc & (2u * HTP_MM_HMX_TILE_N_COLS - 1u)) != 0u && nc != n_total &&
+                (nc >= 4u * HTP_MM_HMX_TILE_N_COLS || (is_glu && nc >= 2u * HTP_MM_HMX_TILE_N_COLS))) {
+                continue;
             }
             size_t n_fixed = 0, ncmn = 0, mc_denom = 0;
             if (hex_mul_overflow(nc, per_n_approx, &n_fixed) || n_fixed >= usable) {
@@ -1316,13 +1332,40 @@ static inline bool htp_mm_hmx_solve_2d_params_core(
                     const size_t pipe_tail  = pipeline ? ((nblocks == 1u) ? (2u * eff_nc) : eff_nc) : 0u;
                     const size_t ncost      = nblocks * eff_nc + pipe_tail + nblocks * HTP_MM_HMX_TILE_N_COLS;
 
-                    const bool better =
-                        (mblocks < best_mblocks) ||
-                        (mblocks == best_mblocks && ncost < best_ncost) ||
-                        (mblocks == best_mblocks && ncost == best_ncost && act_hvx > best_act_hvx) ||
-                        (mblocks == best_mblocks && ncost == best_ncost && act_hvx == best_act_hvx && nc < best_nc);
+                    bool     better   = false;
+                    uint64_t ddr_cost = 0u;
+                    if (use_w8a8_cost) {
+                        const uint64_t m_span = (uint64_t) hex_smin(mc, m_rows);
+                        const uint64_t span   = m_span * dst_row_bytes;
+                        if (nc < 2u * HTP_MM_HMX_TILE_N_COLS ||
+                            (nc & (2u * HTP_MM_HMX_TILE_N_COLS - 1u)) == 0u ||
+                            nc == n_total || span < (4ull << 20)) {
+                            const uint64_t w_bytes = (uint64_t) mblocks * w_pass_bytes;
+                            uint64_t       o_bytes = 0u;
+                            if (nblocks > 1u) {
+                                const uint64_t cbytes = (uint64_t) nc * (uint64_t) out_es;
+                                if (cbytes < burst_cap && span > (4ull << 20)) {
+                                    const uint64_t row_pen = (burst_pen_max * (burst_cap - cbytes)) / burst_cap;
+                                    o_bytes = (uint64_t) m_rows * (uint64_t) nblocks * row_pen;
+                                }
+                            }
+                            ddr_cost = w_bytes + o_bytes;
+                            better =
+                                (ddr_cost < best_ddr_cost) ||
+                                (ddr_cost == best_ddr_cost && ncost < best_ncost) ||
+                                (ddr_cost == best_ddr_cost && ncost == best_ncost && act_hvx > best_act_hvx) ||
+                                (ddr_cost == best_ddr_cost && ncost == best_ncost && act_hvx == best_act_hvx && nc < best_nc);
+                        }
+                    } else {
+                        better =
+                            (mblocks < best_mblocks) ||
+                            (mblocks == best_mblocks && ncost < best_ncost) ||
+                            (mblocks == best_mblocks && ncost == best_ncost && act_hvx > best_act_hvx) ||
+                            (mblocks == best_mblocks && ncost == best_ncost && act_hvx == best_act_hvx && nc < best_nc);
+                    }
 
                     if (better) {
+                        best_ddr_cost  = ddr_cost;
                         best_mblocks   = mblocks;
                         best_ncost     = ncost;
                         best_act_hvx   = act_hvx;
