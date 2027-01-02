@@ -4551,6 +4551,25 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
 };
 
+template <int64_t INTER_SIZE>
+static inline void pack_q8_0x4_from_4_rows(block_q8_0x4 * GGML_RESTRICT dst,
+                                           const block_q8_0 * const     src_rows[4],
+                                           int64_t                      nb) {
+    static_assert(QK8_0 % INTER_SIZE == 0, "QK8_0 must be divisible by INTER_SIZE");
+    constexpr int n_chunks = QK8_0 / INTER_SIZE;
+
+    for (int64_t b = 0; b < nb; ++b) {
+        for (int r = 0; r < 4; ++r) {
+            dst[b].d[r] = src_rows[r][b].d;
+        }
+        for (int c = 0; c < n_chunks; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                memcpy(&dst[b].qs[(c * 4 + r) * INTER_SIZE], &src_rows[r][b].qs[c * INTER_SIZE], INTER_SIZE);
+            }
+        }
+    }
+}
+
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
@@ -4869,6 +4888,46 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         ggml_barrier(params->threadpool);
 
+        int64_t src0_cur_start = (ith * ne01) / nth;
+        int64_t src0_cur_end   = ((ith + 1) * ne01) / nth;
+
+        // Align boundaries to NB_COLS - round up to ensure all data is included
+        src0_cur_start =
+            (src0_cur_start % NB_COLS) ? src0_cur_start + NB_COLS - (src0_cur_start % NB_COLS) : src0_cur_start;
+        src0_cur_end = (src0_cur_end % NB_COLS) ? src0_cur_end + NB_COLS - (src0_cur_end % NB_COLS) : src0_cur_end;
+        if (src0_cur_end > ne01) {
+            src0_cur_end = ne01;
+        }
+
+        if (src0_cur_start >= src0_cur_end) {
+            return;
+        }
+
+        const int64_t ncols = src0_cur_end - src0_cur_start;
+
+        constexpr bool use_gemm_batch =
+            std::is_same_v<BLOC_TYPE, block_mxfp4> && INTER_SIZE == 8 && NB_COLS == 8 && PARAM_TYPE == GGML_TYPE_Q8_0;
+
+        int64_t                   batch_cap = 0;
+        int64_t                   nb        = 0;
+        std::vector<block_q8_0x4> packed_q8;
+        std::vector<float>        tmp_out;
+
+        if constexpr (use_gemm_batch) {
+            int64_t max_nr1 = 0;
+            for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                if (matrix_row_counts[cur_a] > max_nr1) {
+                    max_nr1 = matrix_row_counts[cur_a];
+                }
+            }
+            if (max_nr1 >= 4) {
+                batch_cap = MIN((int64_t) 16, max_nr1 - (max_nr1 % 4));
+                nb        = ne00 / QK8_0;
+                packed_q8.resize((size_t) (batch_cap / 4) * (size_t) nb);
+                tmp_out.resize((size_t) batch_cap * (size_t) ncols);
+            }
+        }
+
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
             const int64_t cne1 = matrix_row_counts[cur_a];
@@ -4877,41 +4936,58 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 continue;
             }
 
-            const auto * src0_cur = (const char *) src0->data + cur_a*nb02;
+            const auto *  src0_cur   = (const char *) src0->data + cur_a * nb02;
+            const auto *  src0_slice = src0_cur + src0_cur_start * nb01;
+            const int64_t nr1        = cne1;  // src1 rows
 
-            //const int64_t nr0 = ne01; // src0 rows
-            const int64_t nr1 = cne1; // src1 rows
+            int64_t ir1 = 0;
 
-            int64_t src0_cur_start = (ith * ne01) / nth;
-            int64_t src0_cur_end   = ((ith + 1) * ne01) / nth;
+            if constexpr (use_gemm_batch) {
+                if (batch_cap > 0 && nr1 >= 4) {
+                    const int64_t nr1_batched = nr1 - (nr1 % 4);
+                    while (ir1 < nr1_batched) {
+                        const int64_t batch_rows = MIN(nr1_batched - ir1, batch_cap);
+                        const int64_t n_groups   = batch_rows / 4;
 
-            // Align boundaries to NB_COLS - round up to ensure all data is included
-            src0_cur_start = (src0_cur_start % NB_COLS) ? src0_cur_start + NB_COLS - (src0_cur_start % NB_COLS) : src0_cur_start;
-            src0_cur_end   = (src0_cur_end   % NB_COLS) ? src0_cur_end   + NB_COLS - (src0_cur_end   % NB_COLS) : src0_cur_end;
-            if (src0_cur_end > ne01) {
-                src0_cur_end = ne01;
+                        for (int64_t g = 0; g < n_groups; ++g) {
+                            const block_q8_0 * src_rows[4];
+                            for (int r = 0; r < 4; ++r) {
+                                struct mmid_row_mapping rm  = MMID_MATRIX_ROW(cur_a, ir1 + g * 4 + r);
+                                const int64_t           i11 = rm.i1 % ne11;
+                                const int64_t           i12 = rm.i2;
+                                src_rows[r]                 = (const block_q8_0 *) (wdata + (i11 * nbw1 + i12 * nbw2));
+                            }
+                            pack_q8_0x4_from_4_rows<INTER_SIZE>(packed_q8.data() + g * nb, src_rows, nb);
+                        }
+
+                        gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, tmp_out.data(), (size_t) ncols,
+                                                                         src0_slice, packed_q8.data(), (int) batch_rows,
+                                                                         (int) ncols);
+
+                        for (int64_t r = 0; r < batch_rows; ++r) {
+                            struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1 + r);
+                            float *                 dst_row =
+                                (float *) ((char *) dst->data + (rm.i1 * nb1 + rm.i2 * nb2)) + src0_cur_start;
+                            memcpy(dst_row, tmp_out.data() + r * ncols, (size_t) ncols * sizeof(float));
+                        }
+
+                        ir1 += batch_rows;
+                    }
+                }
             }
 
-            if (src0_cur_start >= src0_cur_end) {
-                return;
-            }
-
-            for (int ir1 = 0; ir1 < nr1; ir1++) {
+            for (; ir1 < nr1; ++ir1) {
                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
 
-                const int id = row_mapping.i1;  // selected expert index
-
+                const int     id  = row_mapping.i1;  // selected expert index
                 const int64_t i11 = id % ne11;
                 const int64_t i12 = row_mapping.i2;  // row index in src1
-
-                const int64_t i1 = id;               // selected expert index
-                const int64_t i2 = i12;              // row
 
                 const auto * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
 
                 gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
-                    ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
-                    src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
+                    ne00, (float *) ((char *) dst->data + (id * nb1 + i12 * nb2)) + src0_cur_start, ne01, src0_slice,
+                    src1_col, 1, ncols);
             }
         }
 #undef MMID_MATRIX_ROW
