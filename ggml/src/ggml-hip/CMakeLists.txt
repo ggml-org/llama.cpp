@@ -108,7 +108,10 @@ if (GGML_HIP_RCCL)
 endif()
 
 if (GGML_HIP_EXPORT_METRICS)
-    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Rpass-analysis=kernel-resource-usage --save-temps")
+    # The ROCm sources compile as HIP on some platforms and as CXX on others
+    # (hipcc, and the Windows clang builds), so CMAKE_HIP_FLAGS alone never
+    # reaches every compilation. Target options cover both languages.
+    target_compile_options(ggml-hip PRIVATE "-Rpass-analysis=kernel-resource-usage" "--save-temps")
 endif()
 
 if (NOT GGML_CUDA_FA)
