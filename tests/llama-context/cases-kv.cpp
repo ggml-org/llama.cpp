@@ -852,6 +852,51 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+// the context creation builds its graphs on a memory context that spans the KV streams of all the sequences
+struct case_act_type_streams : ctx_test {
+    const char * name() const override { return "act_type_streams"; }
+
+    const char * description() const override {
+        return "BF16 activations with one KV stream per sequence and an ubatch that does not split evenly";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        return arch_reserves_single_seq(mr.model) ? "reserves the pp graph with a single sequence" : "";
+    }
+
+    case_result run(model_run & mr) const override {
+        constexpr int32_t n_seq    = 3;
+        constexpr int32_t n_prompt = 8;
+
+        ctx_opts opts;
+        opts.n_ctx      = 256*n_seq;
+        opts.n_batch    = 32;
+        opts.n_ubatch   = 32; // not a multiple of n_seq
+        opts.n_seq_max  = n_seq;
+        opts.kv_unified = 0;
+        opts.type_act   = GGML_TYPE_BF16;
+
+        auto ctx = mr.ctx(opts);
+        CTX_REQUIRE(ctx, "failed to create the context");
+
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        // a full ubatch of one sequence must fit in the reserved buffers
+        CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 0, 0, opts.n_ubatch), "one-sequence decode failed");
+        CTX_REQUIRE(seq_rm(ctx.get(), 0), "failed to remove the sequence");
+
+        common_batch batch(ctx.get());
+        for (int32_t s = 0; s < n_seq; ++s) {
+            for (llama_pos pos = 0; pos < n_prompt; ++pos) {
+                batch.add(gen_token(n_vocab, s, pos), pos, s, pos == n_prompt - 1);
+            }
+        }
+        CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -869,6 +914,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
+    cases.push_back(std::make_unique<case_act_type_streams>());
 
     return cases;
 }
