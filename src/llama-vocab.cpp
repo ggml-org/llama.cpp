@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "gguf.h"
+#include "llama-grammar.h"
 #include "llama-impl.h"
 #include "llama-model-loader.h"
 
@@ -19,6 +20,7 @@
 #include <forward_list>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <set>
 #include <string_view>
@@ -2485,6 +2487,10 @@ struct llama_vocab::impl {
 
     std::vector<llama_token> cache_special_tokens;
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
+
+    mutable std::once_flag grammar_cache_once;
+    mutable std::unique_ptr<llama_grammar_vocab_cache, void (*)(llama_grammar_vocab_cache *)>
+        cache_grammar{nullptr, llama_grammar_vocab_cache_free};
     using bpe_rank_key = std::pair<std::string_view, std::string_view>;
     struct pair_hash {
         size_t operator()(const bpe_rank_key & p) const {
@@ -4994,6 +5000,13 @@ std::vector<llama_token> llama_vocab::tokenize(
 
 const std::string & llama_vocab::token_to_piece(llama_token token) const {
     return pimpl->token_to_piece(token);
+}
+
+const llama_grammar_vocab_cache & llama_vocab::grammar_cache() const {
+    std::call_once(pimpl->grammar_cache_once, [this]() {
+        pimpl->cache_grammar.reset(llama_grammar_vocab_cache_init(*this));
+    });
+    return *pimpl->cache_grammar;
 }
 
 int32_t llama_vocab::token_to_piece(llama_token token, char * buf, int32_t length, int32_t lstrip, bool special) const {

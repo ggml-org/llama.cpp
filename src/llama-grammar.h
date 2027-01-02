@@ -9,6 +9,10 @@
 #include <vector>
 
 struct llama_vocab;
+struct llama_grammar_vocab_cache;
+
+struct llama_grammar_vocab_cache * llama_grammar_vocab_cache_init(const struct llama_vocab & vocab);
+void                               llama_grammar_vocab_cache_free(struct llama_grammar_vocab_cache * cache);
 
 // grammar element type
 enum llama_gretype {
