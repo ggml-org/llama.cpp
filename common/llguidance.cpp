@@ -250,11 +250,24 @@ llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * g
         /* .ctx   = */ ctx);
 }
 
+bool llama_sampler_llg_is_active(const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_llg_i) {
+        return false;
+    }
+
+    const auto * ctx = static_cast<const llama_sampler_llg *>(smpl->ctx);
+    return ctx->grammar != nullptr;
+}
+
 #else
 
 llama_sampler * llama_sampler_init_llg(const llama_vocab *, const char *, const char *) {
     LOG_WRN("llguidance (cmake -DLLAMA_LLGUIDANCE=ON) is not enabled");
     return nullptr;
+}
+
+bool llama_sampler_llg_is_active(const llama_sampler *) {
+    return false;
 }
 
 #endif  // LLAMA_USE_LLGUIDANCE
