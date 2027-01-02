@@ -527,8 +527,7 @@ struct case_shared_seq_reserve : ctx_test {
     const share_mode mode;
 };
 
-// decode, clear the memory without wiping it and decode again: the first ubatch after the clear reads zeroed states, the
-// next ones read the states in place. Compared token by token against a fresh context.
+// decode, clear one or all sequences without wiping the buffers, and verify that replay matches fresh single-sequence decodes
 struct case_clear : ctx_test {
     test_group group() const override { return TEST_GROUP_RS; }
 
@@ -541,34 +540,123 @@ struct case_clear : ctx_test {
     case_result run(model_run & mr) const override {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
 
+        constexpr int n_steps = 4;
+
         ctx_opts opts;
         opts.n_ctx     = 64;
         opts.n_batch   = 32;
+        opts.n_ubatch  = 32;
         opts.n_seq_max = 1;
 
-        llama_context_ptr ctx     = mr.ctx(opts);
-        llama_context_ptr ctx_ref = mr.ctx(opts);
-        if (!ctx || !ctx_ref) {
-            return case_result::fail();
+        std::vector<std::vector<float>> logits_ref0(n_steps);
+        {
+            llama_context_ptr ctx     = mr.ctx(opts);
+            llama_context_ptr ctx_ref = mr.ctx(opts);
+            if (!ctx || !ctx_ref) {
+                return case_result::fail();
+            }
+
+            CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 0, 0, 16), "the prompt decode failed");
+
+            llama_memory_clear(llama_get_memory(ctx.get()), false);
+
+            for (llama_pos pos = 0; pos < n_steps; ++pos) {
+                const llama_token tok = gen_token(n_vocab, 0, pos);
+
+                std::vector<float> logits;
+                CTX_REQUIRE(decode_one(ctx.get(), tok, pos) && decode_one(ctx_ref.get(), tok, pos) &&
+                            get_current_logits(ctx.get(), logits) && get_current_logits(ctx_ref.get(), logits_ref0[pos]),
+                        "the replay decode failed at pos " + std::to_string(pos));
+
+                const logits_diff diff = compare_logits(logits.data(), logits_ref0[pos].data(), logits.size());
+                CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
+                        "decoding after a clear differs from a fresh context at pos " + std::to_string(pos) +
+                        " (nmse " + std::to_string(diff.nmse()) + ")");
+            }
         }
 
-        CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 0, 0, 16), "the prompt decode failed");
+        if (!arch_reserves_single_seq(mr.model)) {
+            ctx_opts opts2;
+            opts2.n_ctx      = 512;
+            opts2.n_batch    = 32;
+            opts2.n_ubatch   = 32;
+            opts2.n_seq_max  = 2;
+            opts2.kv_unified = 0;
 
-        llama_memory_clear(llama_get_memory(ctx.get()), false);
+            llama_context_ptr ctx2     = mr.ctx(opts2);
+            llama_context_ptr ctx_ref0 = mr.ctx(opts);
+            llama_context_ptr ctx_ref1 = mr.ctx(opts);
+            if (!ctx2 || !ctx_ref0 || !ctx_ref1) {
+                return case_result::fail();
+            }
 
-        for (llama_pos pos = 0; pos < 4; ++pos) {
-            const llama_token tok = gen_token(n_vocab, 0, pos);
+            CTX_REQUIRE(decode_gen(ctx2.get(),     n_vocab, 0, 0, 16) &&
+                        decode_gen(ctx2.get(),     n_vocab, 1, 0, 16) &&
+                        decode_gen(ctx_ref0.get(), n_vocab, 0, 0, 16),
+                    "the 2-seq prompt decode failed");
 
-            std::vector<float> logits;
-            std::vector<float> logits_ref;
-            CTX_REQUIRE(decode_one(ctx.get(), tok, pos) && decode_one(ctx_ref.get(), tok, pos) &&
-                        get_current_logits(ctx.get(), logits) && get_current_logits(ctx_ref.get(), logits_ref),
-                    "the replay decode failed at pos " + std::to_string(pos));
+            // drop seq 1 only so the next 2-seq ubatch zeroes its cell in place while keeping seq 0 live
+            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx2.get()), 1, -1, -1), "seq_rm failed for seq 1");
 
-            const logits_diff diff = compare_logits(logits.data(), logits_ref.data(), logits.size());
-            CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
-                    "decoding after a clear differs from a fresh context at pos " + std::to_string(pos) +
-                    " (nmse " + std::to_string(diff.nmse()) + ")");
+            constexpr double nmse_multi_eps = 1e-4;
+
+            std::vector<std::vector<float>> logits_ref1(n_steps);
+            for (llama_pos step = 0; step < n_steps; ++step) {
+                const llama_pos   pos0 = 16 + step;
+                const llama_pos   pos1 = step;
+                const llama_token tok0 = gen_token(n_vocab, 0, pos0);
+                const llama_token tok1 = gen_token(n_vocab, 1, pos1);
+
+                common_batch batch(ctx2.get());
+                batch.add(tok0, pos0, 0, true);
+                batch.add(tok1, pos1, 1, true);
+
+                CTX_REQUIRE(llama_process(ctx2.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0 &&
+                            decode_one(ctx_ref0.get(), tok0, pos0) &&
+                            decode_one(ctx_ref1.get(), tok1, pos1) &&
+                            get_current_logits(ctx_ref1.get(), logits_ref1[step]),
+                        "the partial-clear 2-seq decode failed at step " + std::to_string(step));
+
+                const float * l0     = llama_get_logits_ith(ctx2.get(),     0);
+                const float * l1     = llama_get_logits_ith(ctx2.get(),     1);
+                const float * l0_ref = llama_get_logits_ith(ctx_ref0.get(), 0);
+                CTX_REQUIRE(l0 != nullptr && l1 != nullptr && l0_ref != nullptr,
+                        "missing partial-clear logits at step " + std::to_string(step));
+
+                logits_diff diff;
+                diff.add(l0, l0_ref, n_vocab);
+                diff.add(l1, logits_ref1[step].data(), n_vocab);
+                CTX_REQUIRE(diff.nmse() <= nmse_multi_eps,
+                        "decoding after a partial clear differs from a fresh context at step " + std::to_string(step) +
+                        " (nmse " + std::to_string(diff.nmse()) + ")");
+            }
+
+            // clear both sequences so step 0 gathers from the single zeroed cell and step 1 switches back to in-place
+            llama_memory_clear(llama_get_memory(ctx2.get()), false);
+
+            for (llama_pos pos = 0; pos < n_steps; ++pos) {
+                const llama_token tok0 = gen_token(n_vocab, 0, pos);
+                const llama_token tok1 = gen_token(n_vocab, 1, pos);
+
+                common_batch batch(ctx2.get());
+                batch.add(tok0, pos, 0, true);
+                batch.add(tok1, pos, 1, true);
+
+                CTX_REQUIRE(llama_process(ctx2.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
+                        "the full-clear 2-seq decode failed at pos " + std::to_string(pos));
+
+                const float * l0 = llama_get_logits_ith(ctx2.get(), 0);
+                const float * l1 = llama_get_logits_ith(ctx2.get(), 1);
+                CTX_REQUIRE(l0 != nullptr && l1 != nullptr,
+                        "missing full-clear 2-seq logits at pos " + std::to_string(pos));
+
+                logits_diff diff;
+                diff.add(l0, logits_ref0[pos].data(), n_vocab);
+                diff.add(l1, logits_ref1[pos].data(), n_vocab);
+                CTX_REQUIRE(diff.nmse() <= nmse_multi_eps,
+                        "2-seq decoding after a full clear differs from a fresh context at pos " + std::to_string(pos) +
+                        " (nmse " + std::to_string(diff.nmse()) + ")");
+            }
         }
 
         return case_result::pass();
