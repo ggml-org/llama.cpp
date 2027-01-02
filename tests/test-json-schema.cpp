@@ -88,6 +88,41 @@ static void test_integer(testing & t) {
         t.assert_equal("maximum", 9, i.maximum);
     });
 
+    t.test("exclusive bounds are stricter", [](testing & t) {
+        auto doc = parse(R"({"type": "integer", "minimum": 0, "maximum": 100, "exclusiveMinimum": 5, "exclusiveMaximum": 10})");
+        const auto & i = root<common_chat_schema_integer>(t, doc);
+        t.assert_equal("minimum", 6, i.minimum);
+        t.assert_equal("maximum", 9, i.maximum);
+    });
+
+    t.test("inclusive bounds are stricter", [](testing & t) {
+        auto doc = parse(R"({"type": "integer", "minimum": 6, "maximum": 9, "exclusiveMinimum": 0, "exclusiveMaximum": 100})");
+        const auto & i = root<common_chat_schema_integer>(t, doc);
+        t.assert_equal("minimum", 6, i.minimum);
+        t.assert_equal("maximum", 9, i.maximum);
+    });
+
+    t.test("equal bounds are exclusive", [](testing & t) {
+        auto doc = parse(R"({"type": "integer", "minimum": 5, "maximum": 10, "exclusiveMinimum": 5, "exclusiveMaximum": 10})");
+        const auto & i = root<common_chat_schema_integer>(t, doc);
+        t.assert_equal("minimum", 6, i.minimum);
+        t.assert_equal("maximum", 9, i.maximum);
+    });
+
+    t.test("fractional exclusive bounds are stricter", [](testing & t) {
+        auto doc = parse(R"({"type": "integer", "minimum": -10.5, "maximum": 10.5, "exclusiveMinimum": -5.5, "exclusiveMaximum": 5.5})");
+        const auto & i = root<common_chat_schema_integer>(t, doc);
+        t.assert_equal("minimum", -5, i.minimum);
+        t.assert_equal("maximum", 5, i.maximum);
+    });
+
+    t.test("fractional inclusive bounds are stricter", [](testing & t) {
+        auto doc = parse(R"({"type": "integer", "minimum": -5.5, "maximum": 5.5, "exclusiveMinimum": -10.5, "exclusiveMaximum": 10.5})");
+        const auto & i = root<common_chat_schema_integer>(t, doc);
+        t.assert_equal("minimum", -5, i.minimum);
+        t.assert_equal("maximum", 5, i.maximum);
+    });
+
     t.test("fractional bounds round inwards", [](testing & t) {
         auto doc = parse(R"({"type": "integer", "minimum": 1.5, "exclusiveMaximum": 9.5})");
         const auto & i = root<common_chat_schema_integer>(t, doc);

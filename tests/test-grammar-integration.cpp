@@ -403,6 +403,18 @@ static void test_simple_grammar() {
         }
     );
     test_schema(
+        "exclusive bounds tighten inclusive bounds",
+        R"({"type": "integer", "minimum": 0, "maximum": 100, "exclusiveMinimum": 5, "exclusiveMaximum": 10})",
+        {"6", "7", "9"},
+        {"0", "5", "10", "100"}
+    );
+    test_schema(
+        "inclusive bounds remain stricter",
+        R"({"type": "integer", "minimum": 6, "maximum": 9, "exclusiveMinimum": 0, "exclusiveMaximum": 100})",
+        {"6", "7", "9"},
+        {"0", "1", "5", "10", "99", "100"}
+    );
+    test_schema(
         "min 1 max 900719925474091",
         // Schema
         R"""({
