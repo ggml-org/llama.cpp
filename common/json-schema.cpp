@@ -2,6 +2,7 @@
 #include "common.h"
 
 #include <cmath>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -40,10 +41,14 @@ class common_chat_schema_builder {
             return def;
         }
         const common_json & value = schema.at(key);
-        if (!value.is_number_integer() || value.get<int>() < 0) {
+        if (!value.is_number_integer() || value.get<int64_t>() < 0) {
             fail(path, key + " must be a non-negative integer");
         }
-        return value.get<int>();
+        const uint64_t count = value.get<uint64_t>();
+        if (count > std::numeric_limits<int>::max()) {
+            fail(path, key + " exceeds the supported integer range");
+        }
+        return static_cast<int>(count);
     }
 
     // a fractional bound is rounded inwards, towards the integers it still admits
@@ -185,6 +190,11 @@ class common_chat_schema_builder {
 
     common_chat_schema_ptr build_array(const common_json & schema, const std::string & path) {
         auto node = std::make_unique<common_chat_schema_array>();
+        node->min_items = get_count(schema, "minItems", path, 0);
+        node->max_items = get_count(schema, "maxItems", path, -1);
+        if (node->max_items >= 0 && node->min_items > node->max_items) {
+            fail(path, "minItems must not exceed maxItems");
+        }
         if (schema.contains("items") || schema.contains("prefixItems")) {
             // "items" wins when both are present; as in the converter, a schema instead of an array is the item schema
             const std::string key = schema.contains("items") ? "items" : "prefixItems";
@@ -201,8 +211,6 @@ class common_chat_schema_builder {
         } else {
             node->items = std::make_unique<common_chat_schema_any>();
         }
-        node->min_items = get_count(schema, "minItems", path, 0);
-        node->max_items = get_count(schema, "maxItems", path, -1);
         return node;
     }
 
@@ -218,6 +226,9 @@ class common_chat_schema_builder {
         node->format     = get_format(schema, path);
         node->min_length = get_count(schema, "minLength", path, 0);
         node->max_length = get_count(schema, "maxLength", path, -1);
+        if (node->max_length >= 0 && node->min_length > node->max_length) {
+            fail(path, "minLength must not exceed maxLength");
+        }
         return node;
     }
 
