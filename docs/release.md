@@ -26,7 +26,7 @@ identify which PRs require a version bump before cutting a release._
 
 ## Making a release
 
-Releases are created by running the [make-release](.github/workflows/make-release.yml)
+Releases are created by running the [make-release](../.github/workflows/make-release.yml)
 which is a manual workflow.
 
 The workflow runs against the branch selected in the "Run workflow" dialog
