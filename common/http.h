@@ -99,6 +99,23 @@ static common_http_url common_http_parse_url(const std::string & url) {
     return parts;
 }
 
+static std::string common_http_encode_path(const std::string & path) {
+    std::string result;
+    size_t start = 0;
+
+    while (start < path.size()) {
+        const size_t end = path.find('/', start);
+        result += httplib::encode_path_component(path.substr(start, end - start));
+        if (end == std::string::npos) {
+            break;
+        }
+        result += '/';
+        start = end + 1;
+    }
+
+    return result;
+}
+
 // resolve a redirect Location against the URL it came from
 static std::string common_http_resolve_location(const std::string & base_url, const std::string & location) {
     if (location.find("://") != std::string::npos) {

@@ -398,6 +398,15 @@ static void test_plan_resolution() {
     g_repos.clear();
 }
 
+static void test_repo_path_url_encoding() {
+    const std::string path = "Q4_K_M/model#1?100%.gguf";
+    const std::string encoded = common_http_encode_path(path);
+
+    REQUIRE(encoded == "Q4_K_M/model%231%3F100%25.gguf");
+    REQUIRE(common_http_parse_url("https://huggingface.co/user/repo/resolve/commit/" + encoded).path ==
+            "/user/repo/resolve/commit/Q4_K_M/model%231%3F100%25.gguf");
+}
+
 // put a file in the cache the way a finished download leaves it, refs/main included
 static void cache_put(const std::string & repo_id, const std::string & path) {
     namespace fs = std::filesystem;
@@ -2926,6 +2935,9 @@ int main(void) {
     // unbuffered, so a crash cannot swallow the reports already printed
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
+
+    g_context = "repo path URL encoding";
+    test_repo_path_url_encoding();
 
     // the negative cases legitimately log errors on every reordering,
     // keep the output down to the reports
