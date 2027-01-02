@@ -187,6 +187,111 @@ struct case_multi_seq_split_replay : ctx_test {
     }
 };
 
+// Compare every candidate and the continuation after rollback with the ordinary scan.
+struct case_mamba_replay : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+    const char * name() const override { return "mamba_replay"; }
+    const char * description() const override { return "replay the accepted Mamba-2 prefixes of two sequences"; }
+
+    case_result run(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        const llm_arch arch = llama_arch_from_string(arch_name);
+        if (!llm_arch_uses_mamba2(arch)) {
+            return case_result::skip("Mamba-2 rollback is unavailable");
+        }
+
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        constexpr llama_pos n_prompt = 8;
+        constexpr llama_pos n_stage  = 5;
+        ctx_opts opts;
+        opts.n_ctx      = 512;
+        opts.n_batch    = 16;
+        opts.n_ubatch   = 16;
+        opts.n_seq_max  = 3;
+        opts.kv_unified = 1;
+        opts.n_rs_seq   = n_stage - 1;
+        opts.fill       = mr.fill;
+
+        common_params params = mr.params;
+        params.use_replayssm = true;
+        params.replayssm_buffer_len = 16;
+        auto replay = make_ctx(mr.model, params, opts);
+        params.use_replayssm = false;
+        auto dense = make_ctx(mr.model, params, opts);
+        CTX_REQUIRE(replay && dense, "could not create the verification contexts");
+        if (llama_n_rs_seq(dense.get()) == 0) {
+            return case_result::skip("recurrent rollback is unavailable");
+        }
+
+        for (auto * ctx : { replay.get(), dense.get() }) {
+            for (llama_seq_id s = 0; s < 2; ++s) {
+                CTX_REQUIRE(decode_gen(ctx, n_vocab, s, 0, n_prompt), "prefill failed");
+            }
+        }
+        const auto flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+        // In round five, 12 + 4 fits the first slot's window and 13 + 4 flushes the second.
+        const int keep[][2] = { {2, 3}, {4, 4}, {4, 4}, {2, 2}, {1, 3}, {4, 4}, {3, 3}, {1, 1} };
+        llama_pos pos[2] = { n_prompt, n_prompt };
+        int round = 0;
+        for (const auto & prefix : keep) {
+            const int n_verify = round == 6 ? n_stage : 4;
+            for (auto * ctx : { replay.get(), dense.get() }) {
+                common_batch batch(ctx);
+                for (llama_seq_id s = 0; s < 2; ++s) {
+                    for (llama_pos t = 0; t < n_verify; ++t) {
+                        const llama_token token = gen_token(n_vocab, s, pos[s] + t + round);
+                        batch.add(token, pos[s] + t, s, true);
+                    }
+                }
+                auto * b = batch.get();
+                CTX_REQUIRE(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0, "verification failed");
+            }
+            for (llama_seq_id s = 0; s < 2; ++s) {
+                for (int t = 0; t < n_verify; ++t) {
+                    const int row = s*n_verify + t;
+                    const float * a = llama_get_logits_ith(replay.get(), row);
+                    const float * b = llama_get_logits_ith(dense.get(), row);
+                    CTX_REQUIRE(a && b && std::equal(a, a + n_vocab, b), "replay logits differ from ordinary rollback");
+                }
+                pos[s] += prefix[s];
+                if (prefix[s] < n_verify) {
+                    for (auto * ctx : { replay.get(), dense.get() }) {
+                        CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx), s, pos[s], -1), "rollback failed");
+                    }
+                }
+            }
+            if (round == 4) {
+                // The first sequence kept its 12 rows. The second folded its 13 before the new block.
+                const auto size = [&](int s) { return llama_state_seq_get_size_ext(replay.get(), s, flags); };
+                CTX_REQUIRE(size(0) > size(1), "exact fit or overflow kept the wrong history");
+            }
+            if (round++ == 0) {
+                std::vector<uint8_t> short_prefix, long_prefix;
+                auto * ctx = replay.get();
+                CTX_REQUIRE(get_seq_state(ctx, 0, flags, short_prefix) && get_seq_state(ctx, 1, flags, long_prefix), "could not save the two prefixes");
+                CTX_REQUIRE(short_prefix.size() < long_prefix.size(), "the shorter prefix must use fewer bytes");
+                CTX_REQUIRE(set_seq_state(ctx, 0, flags, long_prefix) && set_seq_state(ctx, 0, flags, short_prefix) &&
+                            set_seq_state(ctx, 1, flags, long_prefix), "could not restore the pending prefixes");
+            }
+        }
+
+        // Move sequence 2 across a freed slot. A new sequence must start with no pending rows.
+        auto * ctx = replay.get();
+        CTX_REQUIRE(decode_gen(ctx, n_vocab, 2, 0, 1), "could not fill the last slot");
+        const size_t fresh = llama_state_seq_get_size_ext(ctx, 2, flags);
+        CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx), 1, -1, -1), "could not free the middle slot");
+        common_batch batch(ctx);
+        batch.add(gen_token(n_vocab, 0, pos[0]), pos[0], 0, false);
+        batch.add(gen_token(n_vocab, 2, 1), 1, 2, false);
+        CTX_REQUIRE(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "slot move failed");
+        CTX_REQUIRE(decode_gen(ctx, n_vocab, 1, 0, 1) && fresh && llama_state_seq_get_size_ext(ctx, 1, flags) == fresh,
+                    "a reused slot inherited pending rows");
+
+        return case_result::pass();
+    }
+};
+
 // save a rolled-back single-seq state, restore it into a fresh and into a dirty context, and
 // verify exact logit matches on replay
 struct case_rollback : ctx_test {
@@ -581,6 +686,7 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_rollback>());
     cases.push_back(std::make_unique<case_rollback_bound>());
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
+    cases.push_back(std::make_unique<case_mamba_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>(case_shared_seq_reserve::SHARE_CP));
     cases.push_back(std::make_unique<case_shared_seq_reserve>(case_shared_seq_reserve::SHARE_CP_FULL));
     cases.push_back(std::make_unique<case_shared_seq_reserve>(case_shared_seq_reserve::SHARE_TOKENS_FULL));

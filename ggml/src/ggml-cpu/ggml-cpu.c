@@ -3222,6 +3222,12 @@ struct ggml_cplan ggml_graph_plan(
                         }
                     } break;
 
+                case GGML_OP_SSM_SCAN:
+                    if (node->src[9]) {
+                        // Replay keeps one head per worker to share the decay across its channels.
+                        const int64_t cols = node->src[9]->ne[1] > 2 ? node->src[1]->ne[2] : 1;
+                        cur = sizeof(float)*node->src[0]->ne[0]*node->src[0]->ne[1]*cols*n_tasks;
+                    } break;
                 case GGML_OP_CROSS_ENTROPY_LOSS:
                     {
                         cur = ggml_type_size(node->type)*(n_tasks + node->src[0]->ne[0]*n_tasks);
