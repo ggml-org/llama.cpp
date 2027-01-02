@@ -1,5 +1,15 @@
 #include "common-context.cuh"
 
+// d_conv values that ggml_cuda_op_ssm_conv has a kernel for; supports_op uses this so other sizes fall back instead of aborting
+static inline bool ggml_cuda_ssm_conv_supports_d_conv(const int64_t d_conv) {
+    switch (d_conv) {
+        case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 15:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
 
 // ssm_conv + silu on [window | x] without the concat: the d_conv - 1 window columns are read from the recurrent
