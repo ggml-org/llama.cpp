@@ -1,6 +1,5 @@
 // MoE cache internal ops and compute buffer borrowing, against a reference on the host
-// ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_book, ggml_internal_host_call and ggml_internal_host_add
-// (see ggml-cuda/internal-ops.cu)
+// ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_book, ggml_internal_host_call, ggml_internal_host_add and ggml_internal_host_map
 
 #include "common.h"
 #include "ggml.h"
@@ -9,6 +8,10 @@
 #include "gguf.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+
+#ifdef GGML_USE_METAL
+#include "ggml-metal.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -21,6 +24,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#ifdef __APPLE__
+#include <unistd.h>
+#endif
 
 enum test_result {
     TEST_OK,
@@ -703,6 +710,97 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
     return ok ? TEST_OK : TEST_FAIL;
 }
 
+static void map_ids(void * user, int32_t shift, int64_t n, const int32_t * src, int32_t * dst) {
+    ++*(int *) user;
+    for (int64_t i = 0; i < n; ++i) {
+        dst[i] = (src[i] + shift) % 4;
+    }
+}
+
+// The device selects rows, the host remaps them, and the device uses the new IDs before the next call.
+static test_result test_host_map(ggml_backend_t backend, ggml_backend_dev_t, std::string & err) {
+    ggml_context_ptr ctx = make_context(16);
+    ggml_tensor * rows = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 4);
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 3);
+    ggml_tensor * out  = x;
+    int calls = 0;
+    for (int shift : { 1, 2 }) {
+        ggml_tensor * ids = ggml_argmax(ctx.get(), out);
+        ggml_tensor * slots = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 3, 1, 1, 1, &ids, 1,
+            nullptr, 1, const_cast<char *>("ggml_internal_host_map"));
+        set_address(slots, 0, (const void *) map_ids);
+        set_address(slots, 1, &calls);
+        slots->op_params[GGML_INTERNAL_OP_PARAMS + 4] = shift;
+        out = ggml_get_rows(ctx.get(), rows, slots);
+    }
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+    ggml_tensor * slots = out->src[1];
+    ggml_tensor * copy = ggml_dup_tensor(ctx.get(), slots);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    GGML_ASSERT(buf);
+    std::vector<float> data(16, 0.0f);
+    for (int i = 0; i < 4; ++i) {
+        data[i*4 + i] = 1.0f;
+    }
+    set_tensor(rows, data);
+
+#ifdef GGML_USE_METAL
+    if (ggml_backend_is_metal(backend)) {
+        set_tensor(x, std::vector<float>(12, 0.0f));
+        // Abort before either map or before the final get_rows, with a previous graph in flight.
+        for (int n = 0; n <= 2; ++n) {
+            const auto first = ggml_backend_graph_compute_async(backend, gf);
+            int remaining = n;
+            ggml_backend_metal_set_abort_callback(backend, [](void * p) { return (*(int *) p)-- == 0; }, &remaining);
+            const auto status = ggml_backend_graph_compute_async(backend, gf);
+            ggml_backend_metal_set_abort_callback(backend, nullptr, nullptr);
+            if (first != GGML_STATUS_SUCCESS || status != GGML_STATUS_ABORTED || calls != 2 + n) {
+                ggml_backend_synchronize(backend);
+                err = "aborting must finish only the submitted host maps";
+                return TEST_FAIL;
+            }
+            calls = 0;
+        }
+    }
+#endif
+
+    for (int run = 0; run < 3; ++run) {
+        std::vector<float> input(12, 0.0f);
+        std::vector<float> ref(12, 0.0f);
+        for (int i = 0; i < 3; ++i) {
+            input[4*i + (i + run) % 4] = 1.0f;
+            ref[4*i + (i + run + 3) % 4] = 1.0f;
+        }
+        set_tensor(x, input);
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS || calls != 2*(run + 1)) {
+            err = "host map did not run twice";
+            return TEST_FAIL;
+        }
+        if (!check(err, "remapped rows", out, ref)) {
+            return TEST_FAIL;
+        }
+    }
+
+    // A copy queued after a graph ending in a host map must see the new IDs.
+    ggml_graph_clear(gf);
+    ggml_build_forward_expand(gf, slots);
+    set_tensor(slots, std::vector<int32_t>(3, -1));
+    if (ggml_backend_graph_compute_async(backend, gf) != GGML_STATUS_SUCCESS) {
+        err = "failed to submit the final host map";
+        return TEST_FAIL;
+    }
+    ggml_backend_tensor_copy_async(backend, backend, slots, copy);
+    ggml_backend_synchronize(backend);
+    if (!check(err, "copied slots", copy, std::vector<int32_t>{ 1, 2, 3 })) {
+        return TEST_FAIL;
+    }
+    return TEST_OK;
+}
+
 // a call of test_host: the function gets the arguments in the host memory and leaves rows after them
 struct host_call {
     uint8_t * host    = nullptr;
@@ -942,6 +1040,111 @@ static gguf_context_ptr borrow_model_meta() {
     gguf_set_val_u32(meta.get(), "deepseek2.expert_gating_func",               2);
     return meta;
 }
+
+#ifdef __APPLE__
+// A host map reads from a mapped GGUF directly into shared Metal slots.
+static test_result test_map_slots(ggml_backend_dev_t dev, std::string & err, size_t host_size) {
+    const char * buft = ggml_backend_buft_name(ggml_backend_dev_buffer_type(dev));
+    if (strncmp(buft, "MTL", 3) != 0 || strstr(buft, "_Private")) {
+        return TEST_NOT_SUPPORTED;
+    }
+    for (const char * name : { "LLAMA_MOE_CACHE_DIRECT_IO", "LLAMA_MOE_CACHE_IN_GRAPH" }) {
+        const char * val = getenv(name);
+        if (val && !atoi(val)) {
+            return TEST_NOT_SUPPORTED;
+        }
+    }
+
+    gguf_context_ptr meta = borrow_model_meta();
+    gguf_set_val_u32(meta.get(), "deepseek2.expert_count", 8);
+    gguf_remove_key(meta.get(), "deepseek2.nextn_predict_layers");
+    ggml_backend_dev_t cpu[] = { nullptr };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices         = cpu;
+    mp.use_extra_bufts = false;
+    llama_model_ptr seed(llama_model_init_from_user(meta.get(), set_unbiased_tensor, nullptr, mp));
+    if (!seed) {
+        err = "failed to create model";
+        return TEST_FAIL;
+    }
+    char path[] = "/tmp/test-moe-cache-XXXXXX";
+    const int fd = mkstemp(path);
+    if (fd < 0) {
+        err = "failed to create temporary file";
+        return TEST_FAIL;
+    }
+    close(fd);
+    llama_model_save_to_file(seed.get(), path);
+
+    ggml_backend_dev_t devs[] = { dev, nullptr };
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    mp.devices               = devs;
+    mp.tensor_buft_overrides = overrides;
+    mp.load_mode             = LLAMA_LOAD_MODE_MMAP;
+    mp.n_gpu_layers          = -1;
+    llama_model_ptr model(llama_model_load_from_file(path, mp));
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx               = 256;
+    cp.moe_cache_size      = 1536*1024;
+    cp.moe_cache_host_size = host_size;
+    const bool set_direct = getenv("LLAMA_MOE_CACHE_DIRECT_IO") == nullptr;
+    if (set_direct) {
+        setenv("LLAMA_MOE_CACHE_DIRECT_IO", "1", 1);
+    }
+    llama_context_ptr ctx(model ? llama_init_from_model(model.get(), cp) : nullptr);
+    // An eval callback keeps the reference on the scheduler's copy path.
+    cp.cb_eval = [](ggml_tensor *, bool, void *) { return false; };
+    llama_context_ptr ref(ctx ? llama_init_from_model(model.get(), cp) : nullptr);
+    if (set_direct) {
+        unsetenv("LLAMA_MOE_CACHE_DIRECT_IO");
+    }
+    std::remove(path);
+    if (!ref) {
+        err = "failed to load model or create context";
+        return TEST_FAIL;
+    }
+    auto lookup_op = [](llama_context * cur) {
+        ggml_cgraph * gf = llama_graph_reserve(cur, 1, 1, 1);
+        ggml_tensor * slots = gf ? ggml_graph_get_tensor(gf, "ffn_moe_slots-1") : nullptr;
+        return slots ? slots->op : GGML_OP_NONE;
+    };
+    if (lookup_op(ctx.get()) != GGML_OP_CUSTOM || lookup_op(ref.get()) != GGML_OP_GET_ROWS) {
+        err = "expected a host map and a reference lookup through the scheduler";
+        return TEST_FAIL;
+    }
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    int pos = 0;
+    for (llama_token token : { 3, 7, 1, 3 }) {
+        for (llama_context * cur : { ctx.get(), ref.get() }) {
+            common_batch batch(cur);
+            batch.add(token, pos, 0, true);
+            if (llama_process(cur, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                err = "failed to decode";
+                return TEST_FAIL;
+            }
+        }
+        ++pos;
+        const float * out = llama_get_logits_ith(ctx.get(), -1);
+        const float * expected = llama_get_logits_ith(ref.get(), -1);
+        if (!out || !expected || !std::equal(out, out + n_vocab, expected)) {
+            err = "host map logits differ from the reference";
+            return TEST_FAIL;
+        }
+    }
+    const auto info = llama_test_get_moe_cache_host_info(ctx.get());
+    if (info.device_misses == 0) {
+        err = "no cache fills";
+        return TEST_FAIL;
+    }
+    if (host_size > 0 && (info.hits == 0 || info.misses == 0 || info.hits + info.misses != info.device_misses)) {
+        err = "expected host hits and misses covering all device misses";
+        return TEST_FAIL;
+    }
+    return TEST_OK;
+}
+#endif
 
 // host_size > 0: a host tier smaller than the experts, which the borrowed layers share with the layers that they come from
 static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, size_t host_size = 0) {
@@ -1247,6 +1450,14 @@ static test_case borrow_case(size_t host_size = 0) {
     } };
 }
 
+#ifdef __APPLE__
+static test_case map_slots_case(size_t host_size = 0) {
+    return { host_size > 0 ? "host map cache fills, host tier" : "host map cache fills", [=](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return test_map_slots(dev, err, host_size);
+    } };
+}
+#endif
+
 int main(void) {
     ggml_backend_load_all();
     llama_backend_init();
@@ -1283,6 +1494,11 @@ int main(void) {
         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8),
         cache_case(16,  2, 12, 4, 2, 1, 2, 0.75f, 4),
 
+        { "host map", test_host_map },
+#ifdef __APPLE__
+        map_slots_case(),
+        map_slots_case(8*1024*1024),
+#endif
         host_case(64,   8,  true),
         host_case(301,  5,  true),
         host_case(2048, 16, true),
