@@ -1,4 +1,6 @@
 import pytest
+import struct
+import threading
 from utils import *
 
 server = ServerPreset.stories15m_moe()
@@ -165,6 +167,122 @@ def test_lora_prompt_cache():
     res = complete(prompt, 1.0)
     assert res["timings"]["cache_n"] > 1
     assert res["content"] == expected_one
+
+
+def make_alora_file(lora_path: str, invocation_tokens: list[int]) -> str:
+    """Copy a LoRA file and add adapter.alora.invocation_tokens to its metadata, which makes it an aLoRA."""
+    data = open(lora_path, "rb").read()
+    magic, version, n_tensors, n_kv = struct.unpack_from("<4sIQQ", data, 0)
+    assert magic == b"GGUF" and version == 3
+    scalar_size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+    def skip_str(off: int) -> int:
+        return off + 8 + struct.unpack_from("<Q", data, off)[0]
+
+    def skip_val(off: int, t: int) -> int:
+        if t == 8: # string
+            return skip_str(off)
+        if t == 9: # array
+            t_arr, n = struct.unpack_from("<IQ", data, off)
+            off += 12
+            if t_arr in scalar_size:
+                return off + n * scalar_size[t_arr]
+            for _ in range(n):
+                off = skip_val(off, t_arr)
+            return off
+        return off + scalar_size[t]
+
+    off = 24
+    alignment = 32
+    for _ in range(n_kv):
+        key_end = skip_str(off)
+        t = struct.unpack_from("<I", data, key_end)[0]
+        if data[off + 8:key_end] == b"general.alignment":
+            alignment = struct.unpack_from("<I", data, key_end + 4)[0]
+        off = skip_val(key_end + 4, t)
+    kv_end = off
+    for _ in range(n_tensors):
+        off = skip_str(off)
+        n_dims = struct.unpack_from("<I", data, off)[0]
+        off += 4 + 8 * n_dims + 4 + 8
+    info_end = off
+    data_start = (info_end + alignment - 1) // alignment * alignment
+
+    key = b"adapter.alora.invocation_tokens"
+    kv = struct.pack("<Q", len(key)) + key + struct.pack("<IIQ", 9, 4, len(invocation_tokens)) + struct.pack(f"<{len(invocation_tokens)}I", *invocation_tokens)
+    head = struct.pack("<4sIQQ", magic, version, n_tensors, n_kv + 1) + data[24:kv_end] + kv + data[kv_end:info_end]
+    head += b"\0" * (-len(head) % alignment)
+
+    output = lora_path.removesuffix(".gguf") + "-alora.gguf"
+    tmp = f"{output}.{os.getpid()}"
+    with open(tmp, "wb") as f:
+        f.write(head + data[data_start:])
+    os.replace(tmp, output)
+    return output
+
+
+def tokenize(text: str, add_special: bool = False) -> list[int]:
+    res = server.make_request("POST", "/tokenize", data={"content": text, "add_special": add_special})
+    assert res.status_code == 200
+    return res.body["tokens"]
+
+
+def start_with_alora(invocation: str) -> list[int]:
+    """Restart the server with the LoRA turned into an aLoRA, returns the tokens of the invocation."""
+    global server
+    tokens = tokenize(invocation)
+    server.stop()
+    server.lora_files = [make_alora_file(server.lora_files[0], tokens)]
+    server.start()
+    return tokens
+
+
+def complete_tokens(prompt: list[int], n_predict: int, cache_prompt: bool = True) -> dict:
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "cache_prompt": cache_prompt,
+        "temperature": 0.0,
+        "seed": 42,
+        "n_predict": n_predict,
+    })
+    assert res.status_code == 200
+    return res.body
+
+
+def test_alora_concurrent_requests():
+    global server
+    server.n_slots = 2
+    server.start()
+
+    bos = tokenize("", add_special=True)
+    invocation = start_with_alora(" Look in thy glass")
+    prompt = bos + tokenize("Once upon a time, there was a little girl named Lily. One day, Lily saw a big red ball near the tree.") + invocation + tokenize(" and tell me what")
+    other  = bos + tokenize("Once upon a time, there was a little girl named Lily.") + invocation
+
+    # the tokens before the invocation are processed without the adapter
+    expected = complete_tokens(prompt, 16, cache_prompt=False)["content"]
+
+    # the same prompt, while another request with the same aLoRA generates
+    first_token = threading.Event()
+
+    def generate_other():
+        for chunk in server.make_stream_request("POST", "/completion", data={
+            "prompt": other,
+            "n_predict": 400,
+            "ignore_eos": True,
+            "cache_prompt": False,
+            "stream": True,
+        }):
+            if chunk.get("content"):
+                first_token.set()
+
+    thread = threading.Thread(target=generate_other)
+    thread.start()
+    assert first_token.wait(60)
+    res = complete_tokens(prompt, 16, cache_prompt=False)
+    thread.join()
+
+    assert res["content"] == expected
 
 
 @pytest.mark.skipif(not is_slow_test_allowed(), reason="skipping slow test")
