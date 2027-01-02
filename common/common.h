@@ -634,6 +634,7 @@ struct common_params {
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
     size_t moe_cache_fit_ram   = 0;     // RAM in bytes that the program fills after the load, moe_cache_fit leaves it out of the host cache (e.g. the prompt cache of the server)
+    bool   moe_cache_prefetch  = false; // with direct I/O, large batches read the next expert tensors ahead while the GPU computes
 
     std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
 

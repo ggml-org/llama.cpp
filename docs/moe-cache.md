@@ -10,6 +10,7 @@ The experts can also be in a CPU buffer that is not host memory, for example a b
 | `--moe-cache-host-mib N` | host RAM tier in MiB between the cache and the model files, split among the GPUs like the cache (default: 0, disabled) |
 | `--moe-cache-cpu-share F` | share of the cache misses computed on the CPU from the host experts instead of uploaded, once the cache is full (default: 0) |
 | `--moe-cache-fit` | pick the arguments that are not given, see [Picking the arguments](#picking-the-arguments) |
+| `--moe-cache-prefetch` | with direct I/O, large batches read the next expert tensors ahead (default: disabled), see below |
 
 `--moe-cache-host-mib` adds an LRU tier in pinned host memory between the cache and the model files, for models that do not fit in RAM. Use it with `--moe-cache-mib` or `--moe-cache-fit`. It is allocated in chunks of up to 512 MiB, in pageable memory when pinning fails, and cut to the chunks that could be allocated. A miss of the cache that the tier holds is uploaded from it without a read of the model files. A miss of both is read from the mmap'd experts into a slot of the tier, and uploaded from there. The tier takes its RAM from the page cache: direct I/O (see below) is used when the experts do not fit in the RAM that the tier leaves. Layers whose experts are already in pinned memory (`-lm none`, `-lm mlock`, `-lm dio`) or all fit in the cache do not use the tier. Large batches (prompt processing) use the tier too: an expert that the tier has is uploaded from it, an expert that is read from the model files gets an unused slot of the tier, or else the slot of an expert that the cache also has. Large batches replace no other expert. The CPU share reads the mmap'd experts.
 
@@ -30,6 +31,8 @@ So when the unpinned mmap'd host experts are more than 1.2 times the available m
 | macOS and iOS | `F_NOCACHE` | CPU buffer (unified memory), 64 MiB per GPU |
 
 8 threads read the experts into a ring of slots, and each slot is uploaded as soon as its read is done, so the reads overlap the uploads. This applies to the cache misses and to the experts uploaded for large batches (prompt processing), and only to unpinned experts that are mmap'd (experts pinned in place upload directly from RAM).
+
+In a large batch the device waits while the experts of an expert tensor are read, and the disk waits while the device computes. With `--moe-cache-prefetch` the same threads read the next expert tensors ahead into a host buffer while the device computes: the other expert tensors of the layer (the used experts), then the same expert tensor of the next layer (all the experts that are not cached, if the layer uses at least half of its experts). The buffer is about the size of the expert tensors of one layer, it is allocated by the first large batch and freed by the next ubatch of at most 32 tokens. It needs the cache on one GPU and no host tier (`--moe-cache-host-mib`).
 
 Closer to the limit, the page cache still holds most of the experts used in decode, so mmap stays faster there. To override the choice:
 
