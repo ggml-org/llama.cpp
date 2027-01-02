@@ -133,6 +133,7 @@ struct common_download_hf_plan {
     hf_cache::hf_file dflash;
     hf_cache::hf_file dspark;
     hf_cache::hf_file preset; // if set, only this file is downloaded
+    hf_cache::hf_repo_status repo_status = hf_cache::hf_repo_status::OK;
 };
 common_download_hf_plan common_download_get_hf_plan(const common_params_model & model, const common_download_opts & opts);
 
