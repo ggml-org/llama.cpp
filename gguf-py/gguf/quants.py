@@ -67,10 +67,11 @@ def quantize(data: np.ndarray, qtype: GGMLQuantizationType) -> np.ndarray:
 
 
 def dequantize(data: np.ndarray, qtype: GGMLQuantizationType) -> np.ndarray:
-    if qtype == GGMLQuantizationType.F32:
-        return data.view(np.float32)
-    elif qtype == GGMLQuantizationType.F16:
-        return data.view(np.float16).astype(np.float32)
+    if qtype in (GGMLQuantizationType.F32, GGMLQuantizationType.F16):
+        dtype = np.float32 if qtype == GGMLQuantizationType.F32 else np.float16
+        # Keep the file's byte order for typed floats from GGUFReader. Raw bytes use native order.
+        view_dtype = data.dtype if data.dtype.type == dtype else dtype
+        return data.view(view_dtype).astype(np.float32, copy=False)
     elif (q := _type_traits.get(qtype)) is not None:
         return q.dequantize(data)
     else:
