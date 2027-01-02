@@ -85,6 +85,8 @@ struct ggml_cuda_device_info {
     cuda_device_info devices[GGML_CUDA_MAX_DEVICES] = {};
 
     std::array<float, GGML_CUDA_MAX_DEVICES> default_tensor_split = {};
+
+    bool nvlink[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {}; // NVML reports NVLink peer access between physical devices i and j
 };
 
 const ggml_cuda_device_info & ggml_cuda_info();
