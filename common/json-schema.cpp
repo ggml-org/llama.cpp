@@ -187,7 +187,9 @@ class common_chat_schema_builder {
         auto node = std::make_unique<common_chat_schema_array>();
         if (schema.contains("items") || schema.contains("prefixItems")) {
             // "items" wins when both are present; as in the converter, a schema instead of an array is the item schema
-            const std::string key = schema.contains("items") ? "items" : "prefixItems";
+            // "items": false next to "prefixItems" only forbids extra items, e.g. a closed tuple from zod
+            const bool closed_tuple = schema.contains("prefixItems") && schema.contains("items") && schema.at("items") == false;
+            const std::string key = schema.contains("items") && !closed_tuple ? "items" : "prefixItems";
             const common_json & items = schema.at(key);
             if (items.is_array()) {
                 auto tuple = std::make_unique<common_chat_schema_tuple>();
