@@ -1179,6 +1179,22 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
+    // D512 WMMA needs enough work across query tokens and heads to outperform the tile kernel on gfx1200.
+    if (cc == GGML_CUDA_CC_RDNA4 && amd_wmma_available(cc) && gqa_opt_applies && !kv_rows &&
+            Q->ne[0] == 512 && V->ne[0] == 512 && Q->ne[1] >= 64 && Q->ne[1]*Q->ne[2] >= 4096 &&
+            (gqa_ratio == 2 || gqa_ratio == 4 || gqa_ratio == 8 || gqa_ratio == 16)) {
+        const bool same_type = K->type == V->type &&
+                (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_BF16 ||
+                 K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0);
+        const bool mixed_type =
+                (K->type == GGML_TYPE_Q8_0 && (V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_Q4_0)) ||
+                (V->type == GGML_TYPE_Q8_0 && (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q4_0));
+
+        if (same_type || mixed_type) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+    }
+
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
     if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
             Q->ne[1] * ncols2 > (Q->ne[0] <= 128 ? 8 : 16)) {
