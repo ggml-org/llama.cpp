@@ -240,14 +240,14 @@ bool llama_batch_allocr::init(
 
     //
     // build flat pos array, section-major: pos[j*n_tok + i] = section j of entry i
-    // token entry: [p, p, p, 0] (M-RoPE text position)
-    // embd entry:  tokens[i].pos as-is
+    // token entry or scalar text pos: [p, p, p, 0] (M-RoPE text position)
+    // embd entry with explicit pos:   tokens[i].pos as-is
     //
 
     pos.resize((size_t) n_tok*n_pos_per_embd);
     for (int32_t i = 0; i < n_tok; ++i) {
         const auto & tok = batch_inp.tokens[i];
-        const bool expand = tok.id != LLAMA_TOKEN_NULL;
+        const bool expand = tok.id != LLAMA_TOKEN_NULL || tok.expand_pos;
         for (uint32_t j = 0; j < n_pos_per_embd; ++j) {
             llama_pos p = tok.pos[j];
             if (expand) {
@@ -1546,6 +1546,20 @@ bool llama_batch_ext::set_token_pos(int32_t idx, const llama_pos * pos_in) {
     for (size_t i = 0; i < n_pos; ++i) {
         t.pos[i] = pos_in[i];
     }
+    t.expand_pos = false;
+
+    return true;
+}
+
+bool llama_batch_ext::set_token_pos_text(int32_t idx, llama_pos pos_in) {
+    if (idx < 0 || idx >= (int32_t) tokens.size()) {
+        return false;
+    }
+
+    token & t = tokens[idx];
+    t.pos.fill(0);
+    t.pos[0] = pos_in;
+    t.expand_pos = true;
 
     return true;
 }
@@ -1692,6 +1706,10 @@ bool llama_batch_ext_set_pos(llama_batch_ext * batch, int32_t idx, const llama_p
     return batch->set_token_pos(idx, pos);
 }
 
+bool llama_batch_ext_set_pos_text(llama_batch_ext * batch, int32_t idx, llama_pos pos) {
+    return batch->set_token_pos_text(idx, pos);
+}
+
 bool llama_batch_ext_set_embd_token(llama_batch_ext * batch, int32_t idx, llama_embd embd) {
     return batch->set_token_embd(idx, embd);
 }
@@ -1771,6 +1789,7 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
         } else {
             // auto-generate position from the first seq_id
             t.pos[0] = pos_next[sids[0]]++;
+            t.expand_pos = true;
         }
 
         // token id and/or embeddings
