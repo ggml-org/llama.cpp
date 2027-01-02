@@ -569,10 +569,41 @@ void dequantize_row_q8_0(const block_q8_0 * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#include <immintrin.h>
+__attribute__((target("avx2")))
+static inline void mxfp4_store8_avx2(__m128i q, __m256 d, float *y) {
+    _mm256_storeu_ps(y, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q)), d));
+}
+__attribute__((target("avx2")))
+static void dequantize_row_mxfp4_avx2(const block_mxfp4 *x, float *y, int64_t k) {
+    const __m128i lut = _mm_loadu_si128((const __m128i *) kvalues_mxfp4);
+    const __m128i mask = _mm_set1_epi8(15);
+    for (int64_t i = 0; i < k / QK_MXFP4; ++i) {
+        const __m128i p = _mm_loadu_si128((const __m128i *) x[i].qs);
+        const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(p, mask));
+        const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(p, 4), mask));
+        const __m256 d = _mm256_set1_ps(GGML_E8M0_TO_FP32_HALF(x[i].e));
+        float *out = y + i * QK_MXFP4;
+        mxfp4_store8_avx2(lo, d, out);
+        mxfp4_store8_avx2(_mm_srli_si128(lo, 8), d, out + 8);
+        mxfp4_store8_avx2(hi, d, out + 16);
+        mxfp4_store8_avx2(_mm_srli_si128(hi, 8), d, out + 24);
+    }
+}
+#endif
+
 void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_MXFP4;
 
     assert(k % qk == 0);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+    if (__builtin_cpu_supports("avx2")) {
+        dequantize_row_mxfp4_avx2(x, y, k);
+        return;
+    }
+#endif
+
 
     const int nb = k / qk;
 
