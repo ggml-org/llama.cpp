@@ -5,8 +5,11 @@
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
 
+#include <cmath>
 #include <iterator>
+#include <limits>
 #include <new>
+#include <type_traits>
 #include <set>
 #include <unordered_map>
 #include <vector>
@@ -400,27 +403,83 @@ template <> common_json common_json::get<common_json>() const {
     return *this;
 }
 
+// range-checked float-to-integer conversion to avoid UB in nlohmann::json::get<T>()
+template <typename T>
+static T get_int(const ordered_json & j) {
+    if (j.is_number_float()) {
+        const double d = j.get<double>();
+        if (!std::isfinite(d)) {
+            throw common_json_error("number out of range for integer conversion");
+        }
+        const double t = std::trunc(d);
+        const double min_d = static_cast<double>(std::numeric_limits<T>::min());
+        const double max_excl = std::is_signed_v<T>
+            ? std::ldexp(1.0, static_cast<int>(sizeof(T) * 8 - 1))
+            : std::ldexp(1.0, static_cast<int>(sizeof(T) * 8));
+        if (t < min_d || t >= max_excl) {
+            throw common_json_error("number out of range for integer conversion");
+        }
+        return static_cast<T>(t);
+    }
+    return j.get<T>();
+}
+
+template <typename T>
+static std::vector<T> get_int_vec(const ordered_json & j) {
+    if (!j.is_array()) {
+        return j.get<std::vector<T>>();
+    }
+    std::vector<T> out;
+    out.reserve(j.size());
+    for (const auto & elem : j) {
+        out.push_back(get_int<T>(elem));
+    }
+    return out;
+}
+
 // get<T>() is usable only for the types below
 
 #define COMMON_JSON_GET(...) template <> __VA_ARGS__ common_json::get<__VA_ARGS__>() const { return guard([&] { return as_json(this).get<__VA_ARGS__>(); }); }
+#define COMMON_JSON_GET_INT(T) template <> T common_json::get<T>() const { return guard([&] { return get_int<T>(as_json(this)); }); }
 
 COMMON_JSON_GET(bool)
-COMMON_JSON_GET(int)
-COMMON_JSON_GET(unsigned int)
-COMMON_JSON_GET(long)
-COMMON_JSON_GET(unsigned long)
-COMMON_JSON_GET(long long)
-COMMON_JSON_GET(unsigned long long)
+COMMON_JSON_GET_INT(int)
+COMMON_JSON_GET_INT(unsigned int)
+COMMON_JSON_GET_INT(long)
+COMMON_JSON_GET_INT(unsigned long)
+COMMON_JSON_GET_INT(long long)
+COMMON_JSON_GET_INT(unsigned long long)
 COMMON_JSON_GET(float)
 COMMON_JSON_GET(double)
 COMMON_JSON_GET(std::string)
 COMMON_JSON_GET(std::vector<float>)
 COMMON_JSON_GET(std::vector<std::string>)
 COMMON_JSON_GET(std::set<std::string>)
-COMMON_JSON_GET(std::vector<int>)
-COMMON_JSON_GET(std::vector<size_t>)
-COMMON_JSON_GET(std::unordered_map<std::string, size_t>)
 
+template <> std::vector<int> common_json::get<std::vector<int>>() const {
+    return guard([&] { return get_int_vec<int>(as_json(this)); });
+}
+
+template <> std::vector<size_t> common_json::get<std::vector<size_t>>() const {
+    return guard([&] { return get_int_vec<size_t>(as_json(this)); });
+}
+
+template <> std::unordered_map<std::string, size_t> common_json::get<std::unordered_map<std::string, size_t>>() const {
+    return guard([&] {
+        const auto & j = as_json(this);
+        if (!j.is_object()) {
+            return j.get<std::unordered_map<std::string, size_t>>();
+        }
+        std::unordered_map<std::string, size_t> out;
+        out.reserve(j.size());
+        for (const auto & [k, v] : j.items()) {
+            out.emplace(k, get_int<size_t>(v));
+        }
+        return out;
+    });
+}
+
+#undef COMMON_JSON_GET_INT
 #undef COMMON_JSON_GET
 
 // must stay below the get<std::string> specialization

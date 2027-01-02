@@ -2387,6 +2387,58 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_json_int_overflow(testing & t) {
+    // Out-of-range floats must throw common_json_error instead of triggering float-to-int UB
+    auto assert_throws = [&](const char * label, auto fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const common_json_error &) {
+            threw = true;
+        }
+        t.assert_true(label, threw);
+    };
+
+    assert_throws("int overflow positive",   [] { (void) json::parse("3.9e29").get<int>(); });
+    assert_throws("int overflow negative",   [] { (void) json::parse("-3.9e29").get<int>(); });
+    assert_throws("int exact 2^31",          [] { (void) json::parse("2147483648.0").get<int>(); });
+    assert_throws("uint negative float",     [] { (void) json::parse("-1.0").get<unsigned int>(); });
+    assert_throws("uint exact 2^32",         [] { (void) json::parse("4294967296.0").get<unsigned int>(); });
+    assert_throws("long overflow",           [] { (void) json::parse("4.44e27").get<long>(); });
+    assert_throws("int64 exact 2^63",        [] { (void) json::parse("9223372036854775808.0").get<long long>(); });
+    assert_throws("uint64 exact 2^64",       [] { (void) json::parse("18446744073709551616.0").get<unsigned long long>(); });
+    assert_throws("vector<int> overflow",    [] { (void) json::parse("[1, 1e30]").get<std::vector<int>>(); });
+    assert_throws("vector<size_t> negative", [] { (void) json::parse("[-2.0]").get<std::vector<size_t>>(); });
+    assert_throws("map<string,size_t> ovf",  [] { (void) json::parse("{\"a\": 1e30}").get<std::unordered_map<std::string, size_t>>(); });
+
+    // In-range floats continue to convert cleanly
+    t.assert_equal("int in-range float",      3,           json::parse("3.5").get<int>());
+    t.assert_equal("int INT_MIN float",       INT32_MIN,   json::parse("-2147483648.0").get<int>());
+    t.assert_equal("uint -0.5 truncates 0",   0u,          json::parse("-0.5").get<unsigned int>());
+
+    // json_value falls back to default on out-of-range float
+    t.assert_equal("json_value fallback",     42,          json_value(json::parse("{\"k\": 3.9e29}"), "k", 42));
+
+    // server_schema::eval_llama_cmpl_schema rejects out-of-range floats cleanly
+    common_params base;
+    std::vector<llama_logit_bias> eog;
+    bool schema_threw = false;
+    try {
+        (void) server_schema::eval_llama_cmpl_schema(nullptr, base, eog, json::parse("{\"top_k\": 390000000000000000000000000000}"));
+    } catch (const std::exception &) {
+        schema_threw = true;
+    }
+    t.assert_true("server_schema top_k overflow throws", schema_threw);
+
+    bool tmax_threw = false;
+    try {
+        (void) server_schema::eval_llama_cmpl_schema(nullptr, base, eog, json::parse("{\"t_max_predict_ms\": 4.44e27}"));
+    } catch (const std::exception &) {
+        tmax_threw = true;
+    }
+    t.assert_true("server_schema t_max_predict_ms overflow throws", tmax_threw);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -2405,6 +2457,7 @@ int main(int argc, char ** argv) {
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);
+    t.test("json_int_overflow",               test_json_int_overflow);
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
