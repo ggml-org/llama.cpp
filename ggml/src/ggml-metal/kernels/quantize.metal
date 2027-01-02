@@ -2,6 +2,44 @@
 #include "dequantize.h"
 #include "quantize.h"
 
+static inline device char * cpy_dst_row(
+        constant ggml_metal_kargs_cpy & args,
+        device char * dst,
+        int32_t i01,
+        int32_t i02,
+        int32_t i03) {
+    if (args.ne00 == args.ne0 && args.ne01 == args.ne1 && args.ne02 == args.ne2) {
+        return dst + i03*args.nb3 + i02*args.nb2 + i01*args.nb1;
+    }
+
+    const uint64_t ne0   = (uint64_t) args.ne0;
+    const uint64_t ne10  = (uint64_t) args.ne1 * ne0;
+    const uint64_t ne210 = (uint64_t) args.ne2 * ne10;
+    const uint64_t n     = (((uint64_t) i03 * (uint64_t) args.ne02 + (uint64_t) i02) * (uint64_t) args.ne01 + (uint64_t) i01) * (uint64_t) args.ne00;
+
+    if (n <= 0xffffffffULL && ne210 <= 0xffffffffULL) {
+        const uint32_t n32    = (uint32_t) n;
+        const uint32_t ne0u   = (uint32_t) ne0;
+        const uint32_t ne10u  = (uint32_t) ne10;
+        const uint32_t ne210u = (uint32_t) ne210;
+        const uint32_t i3 = n32 < ne210u ? 0 : n32 / ne210u;
+        const uint32_t r2 = n32 - i3 * ne210u;
+        const uint32_t i2 = r2 < ne10u ? 0 : r2 / ne10u;
+        const uint32_t r1 = r2 - i2 * ne10u;
+        const uint32_t i1 = r1 / ne0u;
+        const uint32_t i0 = r1 - i1 * ne0u;
+        return dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
+    }
+
+    const uint64_t i3 = n / ne210;
+    const uint64_t r2 = n - i3 * ne210;
+    const uint64_t i2 = r2 / ne10;
+    const uint64_t r1 = r2 - i2 * ne10;
+    const uint64_t i1 = r1 / ne0;
+    const uint64_t i0 = r1 - i1 * ne0;
+    return dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
+}
+
 template<typename T0, typename T1>
 kernel void kernel_cpy_t_t(
         constant ggml_metal_kargs_cpy & args,
@@ -19,14 +57,7 @@ kernel void kernel_cpy_t_t(
         return;
     }
 
-    const int64_t n = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00;
-
-    const int32_t i3 = n/(args.ne2*args.ne1*args.ne0);
-    const int32_t i2 = (n - i3*args.ne2*args.ne1*args.ne0)/(args.ne1*args.ne0);
-    const int32_t i1 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0)/args.ne0;
-    const int32_t i0 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0 - i1*args.ne0);
-
-    device char * dst_data = dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
+    device char * dst_data = cpy_dst_row(args, dst, i01, i02, i03);
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.ne00;) {
         device const T0 * src = (device T0 *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
@@ -123,14 +154,7 @@ kernel void kernel_cpy_f8_e4m3_t(
         return;
     }
 
-    const int64_t n = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00;
-
-    const int32_t i3 = n/(args.ne2*args.ne1*args.ne0);
-    const int32_t i2 = (n - i3*args.ne2*args.ne1*args.ne0)/(args.ne1*args.ne0);
-    const int32_t i1 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0)/args.ne0;
-    const int32_t i0 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0 - i1*args.ne0);
-
-    device char * dst_data = dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
+    device char * dst_data = cpy_dst_row(args, dst, i01, i02, i03);
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.ne00;) {
         device const uint8_t * src = (device const uint8_t *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
@@ -156,14 +180,7 @@ kernel void kernel_cpy_t_f8_e4m3(
         return;
     }
 
-    const int64_t n = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00;
-
-    const int32_t i3 = n/(args.ne2*args.ne1*args.ne0);
-    const int32_t i2 = (n - i3*args.ne2*args.ne1*args.ne0)/(args.ne1*args.ne0);
-    const int32_t i1 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0)/args.ne0;
-    const int32_t i0 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0 - i1*args.ne0);
-
-    device char * dst_data = dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
+    device char * dst_data = cpy_dst_row(args, dst, i01, i02, i03);
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.ne00;) {
         device const T0 * src = (device const T0 *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
@@ -189,14 +206,7 @@ kernel void kernel_cpy_f8_e4m3_f8_e4m3(
         return;
     }
 
-    const int64_t n = i03*args.ne02*args.ne01*args.ne00 + i02*args.ne01*args.ne00 + i01*args.ne00;
-
-    const int32_t i3 = n/(args.ne2*args.ne1*args.ne0);
-    const int32_t i2 = (n - i3*args.ne2*args.ne1*args.ne0)/(args.ne1*args.ne0);
-    const int32_t i1 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0)/args.ne0;
-    const int32_t i0 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0 - i1*args.ne0);
-
-    device char * dst_data = dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
+    device char * dst_data = cpy_dst_row(args, dst, i01, i02, i03);
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.ne00;) {
         device const uint8_t * src = (device const uint8_t *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
