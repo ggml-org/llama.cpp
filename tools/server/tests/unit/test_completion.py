@@ -98,6 +98,96 @@ def test_completion_stream_vs_non_stream():
     assert content_stream == res_non_stream.body["content"]
 
 
+def test_completion_n_predict_zero():
+    global server
+    server.start()
+    prompt = "I believe the meaning of life is"
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "n_predict": 0,
+        "temperature": 0.0,
+        "return_tokens": True,
+        "n_probs": 2,
+    })
+    assert res.status_code == 200
+    assert res.body["content"] == ""
+    assert res.body["tokens"] == []
+    assert "completion_probabilities" not in res.body
+    assert res.body["tokens_predicted"] == 0
+    assert res.body["timings"]["predicted_n"] == 0
+    assert res.body["timings"]["prompt_n"] > 0
+    assert res.body["stop_type"] == "limit"
+
+    # the prompt evaluated above is reused
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "n_predict": 1,
+        "temperature": 0.0,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["tokens_predicted"] == 1
+    assert res.body["timings"]["cache_n"] > 0
+
+    res = server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": 2, "temperature": 0.0})
+    assert res.status_code == 200
+    assert res.body["tokens_predicted"] == 2
+
+    res = server.make_stream_request("POST", "/completion", data={
+        "prompt": prompt,
+        "n_predict": 0,
+        "temperature": 0.0,
+        "stream": True,
+    })
+    chunks = list(res)
+    assert len(chunks) > 0
+    assert all(data["content"] == "" for data in chunks)
+    assert chunks[-1]["stop"]
+    assert chunks[-1]["tokens_predicted"] == 0
+    assert chunks[-1]["stop_type"] == "limit"
+
+
+def test_completion_n_predict_zero_n_cmpl():
+    global server
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "I believe the meaning of life is",
+        "n_predict": 0,
+        "n_cmpl": 2,
+        "temperature": 0.0,
+    })
+    assert res.status_code == 200
+    assert len(res.body) == 2
+    for choice in res.body:
+        assert choice["content"] == ""
+        assert choice["tokens_predicted"] == 0
+        assert choice["stop_type"] == "limit"
+
+
+def test_completion_n_predict_zero_oai():
+    global server
+    server.start()
+    prompt = "I believe the meaning of life is"
+
+    res = server.make_request("POST", "/v1/completions", data={"prompt": prompt, "max_tokens": 0, "temperature": 0.0})
+    assert res.status_code == 200
+    assert res.body["choices"][0]["text"] == ""
+    assert res.body["choices"][0]["finish_reason"] == "length"
+    assert res.body["usage"]["completion_tokens"] == 0
+
+    res = server.make_request("POST", "/v1/chat/completions", data={
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_tokens": 0,
+        "temperature": 0.0,
+    })
+    assert res.status_code == 200
+    assert not res.body["choices"][0]["message"]["content"]
+    assert res.body["choices"][0]["finish_reason"] == "length"
+    assert res.body["usage"]["completion_tokens"] == 0
+    assert res.body["usage"]["prompt_tokens"] > 0
+
+
 def test_completion_connection_reuse():
     server.start()
     conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=30)
