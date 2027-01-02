@@ -442,6 +442,11 @@ static bool ggml_backend_tensor_batch_is_2d(
     const size_t stride_tensor0 = offsets[1] - offsets[0];
     const size_t stride_data0   = data_offsets[1] - data_offsets[0];
 
+    // Keep overlapping rows in batch order. A 2D copy may require both pitches to cover a full row.
+    if (stride_tensor0 < size0 || stride_data0 < size0) {
+        return false;
+    }
+
     for (size_t i = 1; i < n_tensors; i++) {
         if (tensors[i] != tensor || sizes[i] != size0) {
             return false;
