@@ -156,6 +156,16 @@ float parse_rational(const char * s) {
     return 0.0f;
 }
 
+// input options for buffer inputs, which can come from untrusted clients (e.g. image_url/video_url in the server)
+// - read_ahead_limit: remove the 64KB read-ahead limit of cache:, so ffmpeg can reach a moov atom at end of file
+// - protocol_whitelist: prevent opening external URLs or local files (e.g. DASH MPD <BaseURL>) or hanging on RTP/SDP
+// - format_whitelist: restrict to plain containers; manifest demuxers (dash, hls, concat, sdp, ...) open URLs directly and older ffmpeg (e.g. 6.1 dashdec) ignores protocol_whitelist there
+static const char * const ffmpeg_buf_input_args[] = {
+    "-read_ahead_limit",   "-1",
+    "-protocol_whitelist", "cache,pipe",
+    "-format_whitelist",   "mov,matroska,webm,avi,flv,mpegts,mpeg,ogg,asf,webp_pipe,webp_anim,gif",
+};
+
 struct ffmpeg_video {
     std::string path;
     std::vector<uint8_t> input_buf; // non-empty when opened from a buffer
@@ -192,8 +202,7 @@ struct ffmpeg_video {
             "-of", "default=noprint_wrappers=1",
         };
         if (is_buf_input()) {
-            // remove the 64KB read-ahead limit of cache:, or else ffprobe cannot reach a moov atom at end of file
-            cmd.insert(cmd.end(), {"-read_ahead_limit", "-1"});
+            cmd.insert(cmd.end(), std::begin(ffmpeg_buf_input_args), std::end(ffmpeg_buf_input_args));
         }
         cmd.insert(cmd.end(), {input_arg, nullptr});
 
@@ -275,9 +284,9 @@ struct ffmpeg_video {
     void load_soundtrack(int rate) {
         const std::string rate_str = std::to_string(rate);
         std::vector<const char *> cmd = {ffmpeg_bin.c_str(), "-nostdin"};
-        cmd.reserve(20); // GCC 11 -Wstringop-overflow false positive on the inserts below otherwise
+        cmd.reserve(24); // GCC 11 -Wstringop-overflow false positive on the inserts below otherwise
         if (is_buf_input()) {
-            cmd.insert(cmd.end(), {"-read_ahead_limit", "-1"});
+            cmd.insert(cmd.end(), std::begin(ffmpeg_buf_input_args), std::end(ffmpeg_buf_input_args));
         }
         cmd.insert(cmd.end(), {"-i", is_buf_input() ? "cache:pipe:0" : path.c_str(), "-map", "0:a:0", "-vn", "-ac", "1",
                                "-ar", rate_str.c_str(), "-f", "f32le", "pipe:1", "-loglevel", "error", nullptr});
@@ -309,9 +318,7 @@ struct ffmpeg_video {
 
         cmd.push_back("-nostdin");
         if (is_buf_input()) {
-            // remove the 64KB read-ahead limit of cache:, or else ffmpeg cannot reach a moov atom at end of file
-            cmd.push_back("-read_ahead_limit");
-            cmd.push_back("-1");
+            cmd.insert(cmd.end(), std::begin(ffmpeg_buf_input_args), std::end(ffmpeg_buf_input_args));
         }
         cmd.push_back("-i");
         // cache:pipe:0 wraps stdin with a seekable in-memory cache, letting ffmpeg seek
