@@ -251,15 +251,23 @@ static __global__ void flash_attn_mask_to_sparse_indices(
         }
 #pragma unroll
         for (int l = 0; l < nload; ++l) {
-            uint32_t sel_l = 0;
+            // A half is non-finite iff all 5 exponent bits (0x7c00) are set, so a column is
+            // selected by at least one query iff the bitwise AND across queries clears at least
+            // one exponent bit. Folding across queries first also avoids a ptxas 12.x bug that
+            // miscompiles multi-query bit-OR packing into P2R.B1 (dropping q=1 lanes 0 and 1).
+            uint32_t w[4] = {0x7c007c00u, 0x7c007c00u, 0x7c007c00u, 0x7c007c00u};
 #pragma unroll
             for (int q = 0; q < ncols1; ++q) {
-                const int w[4] = {tmp[q][l].x, tmp[q][l].y, tmp[q][l].z, tmp[q][l].w};
+                w[0] &= (uint32_t) tmp[q][l].x;
+                w[1] &= (uint32_t) tmp[q][l].y;
+                w[2] &= (uint32_t) tmp[q][l].z;
+                w[3] &= (uint32_t) tmp[q][l].w;
+            }
+            uint32_t sel_l = 0;
 #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    sel_l |= uint32_t((w[k] & 0x00007c00) != 0x00007c00) << (2*k + 0);
-                    sel_l |= uint32_t((w[k] & 0x7c000000) != 0x7c000000) << (2*k + 1);
-                }
+            for (int k = 0; k < 4; ++k) {
+                sel_l |= uint32_t((w[k] & 0x00007c00u) != 0x00007c00u) << (2*k + 0);
+                sel_l |= uint32_t((w[k] & 0x7c000000u) != 0x7c000000u) << (2*k + 1);
             }
             sel_lds[l*nthreads + tid] = sel_l;
         }
