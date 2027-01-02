@@ -1087,6 +1087,7 @@ By default, it is read-only. To make POST request to change global properties, y
     }
   },
   "total_slots": 1,
+  "n_ctx_pool": 1024,
   "model_path": "../models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
   "chat_template": "...",
   "chat_template_caps": {},
@@ -1101,6 +1102,7 @@ By default, it is read-only. To make POST request to change global properties, y
 
 - `default_generation_settings` - the default generation settings for the `/completion` endpoint, which has the same fields as the `generation_settings` response object from the `/completion` endpoint.
 - `total_slots` - the total number of slots for process requests (defined by `--parallel` option)
+- `n_ctx_pool` - context capacity in tokens, not the number of free tokens. With unified KV, this is the total shared by all slots, even when `--kv-unified-per-slot` limits individual requests. With independent slots, it equals `default_generation_settings.n_ctx`, the per-slot limit.
 - `voices` - the predefined voices of an audio generation model, to pass as `voice` to `/tts`. Only present when the model has some (e.g. LFM3-Audio, Pocket TTS without voice cloning)
 - `model_path` - the path to model file (same with `-m` argument)
 - `chat_template` - the model's original Jinja2 prompt template
