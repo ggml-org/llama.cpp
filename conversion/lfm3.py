@@ -366,8 +366,7 @@ class LFM3AudioMmprojModel(MmprojModel):
         "encoder_dim": 512, "stft_n_fft": 1280, "stft_hop_length": 320, "stft_win_length": 1280, "stft_frame_stack": 6,
         "decoder_window": 30, "sampling_rate": 24000,
     }
-    # the lfm3a pipeline in mtmd-helper-gen.cpp hardcodes these
-    _generation = {"codebooks": 12, "maskgit_schedule": [4, 4, 4], "interleaved_n_text": 6, "interleaved_n_audio": 12}
+    _generation = {"codebooks": 12, "maskgit_schedule": [4, 4, 4]}
 
     # speech-code sampling of the model card, generation_config.json overrides it
     _audio_sampling = {
@@ -452,6 +451,10 @@ class LFM3AudioMmprojModel(MmprojModel):
         self.gguf_writer.add_gen_audio_head_count(depth["num_attention_heads"])
         self.gguf_writer.add_gen_audio_head_count_kv(depth["num_key_value_heads"])
         self.gguf_writer.add_gen_audio_attention_layernorm_eps(depth["norm_eps"])
+        if gen["interleaved_n_text"] < 1 or gen["interleaved_n_audio"] < 1:
+            raise ValueError(f"invalid interleave run sizes {gen['interleaved_n_text']}:{gen['interleaved_n_audio']}")
+        self.gguf_writer.add_gen_audio_interleaved_n_text(gen["interleaved_n_text"])
+        self.gguf_writer.add_gen_audio_interleaved_n_audio(gen["interleaved_n_audio"])
 
         # sampling defaults of the speech codes, next to the text ones that become general.sampling.*
         gen = gguf.Metadata.load_generation_config(self.dir_model)
