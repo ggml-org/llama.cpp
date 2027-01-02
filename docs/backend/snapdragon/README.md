@@ -318,9 +318,8 @@ try stepping down to higher-precision configurations in the following order:
 
 | MMSEL | FWHT | OPLWR | Matmul          | Intermediates | Notes                                                                               |
 | :---: | :--: | :---: | --------------- | :-----------: | ----------------------------------------------------------------------------------- |
-|   3   |  1   |   1   | `W8A8` HMX      |    `FP16`     | Default; auto FWHT for `Q6_K`/`Q8_0`/`F8_E4M3`, maximum speed on lower-bit quants   |
-|   3   |  2   |   1   | `W8A8` HMX+FWHT |    `FP16`     | Force FWHT on all quant types; higher accuracy on models with activation outliers   |
-|   3   |  2   |   0   | `W8A8` HMX+FWHT |    `FP32`     | Avoids `FP16` activation/residual overflow while keeping `W8A8` HMX (higher DDR BW) |
+|   3   |  1   |   1   | `W8A8` HMX+FWHT |    `FP16`     | Default; auto FWHT for all `W8A8` quant types (unless already Hadamard-rotated)     |
+|   3   |  1   |   0   | `W8A8` HMX+FWHT |    `FP32`     | Avoids `FP16` activation/residual overflow while keeping `W8A8` HMX (higher DDR BW) |
 |   2   |  -   |   1   | `FP16` HMX      |    `FP16`     | Higher matmul precision without `W8A8` quantization                                 |
 |   2   |  -   |   0   | `FP16` HMX      |    `FP32`     | Maximum HMX precision (`FP16` HMX + `FP32` intermediates)                           |
 
@@ -438,9 +437,9 @@ Notes:
 - `GGML_HEXAGON_MM_FWHT=0|1|2`
   Controls online block-32 Fast Walsh-Hadamard Transform (FWHT) rotation along `K` in `W8A8` HMX matmul (configurable via `--hex-mm-fwht` in `run.py`):
 
-  - `0`: Disabled
-  - `1`: Auto (default) - enabled for `Q6_K`, `Q8_0`, and `F8_E4M3` weights unless activations are already Hadamard-rotated
-  - `2`: Always enabled - higher accuracy on models with activation outliers across all quant types
+  - `0`: Disabled - maximum prefill speed on models without activation outliers
+  - `1`: Auto (default) - enabled for all `W8A8` weight types unless activations are already Hadamard-rotated
+  - `2`: Always enabled - forces FWHT even when activations are already Hadamard-rotated
 
 - `GGML_HEXAGON_OPPOLL=N`
   Controls host polling while waiting for HTP opbatch completion (configurable via `--hex-oppoll` in `run.py`):

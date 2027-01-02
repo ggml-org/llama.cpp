@@ -796,7 +796,7 @@ static inline size_t htp_mm_scale_vtcm_bytes(const struct ggml_tensor * src0, en
     }
 }
 
-static inline bool htp_mm_use_fwht(int wtype, const struct ggml_tensor * act) {
+static inline bool htp_mm_use_fwht(const struct ggml_tensor * act) {
     if (opt_mm_fwht <= 0) {
         return false;
     }
@@ -807,7 +807,7 @@ static inline bool htp_mm_use_fwht(int wtype, const struct ggml_tensor * act) {
     if (htp_is_hadamard(act) || htp_is_hadamard(a)) {
         return false;
     }
-    return wtype == GGML_TYPE_Q6_K || wtype == GGML_TYPE_Q8_0 || wtype == GGML_TYPE_F8_E4M3;
+    return true;
 }
 
 static inline bool htp_mm_can_fuse_scale(const struct ggml_tensor * src0, const struct ggml_tensor * scale) {
@@ -953,7 +953,7 @@ static bool htp_kparams_solve_hmx_mm(
     if (pipeline) {
         flags |= HTP_MM_FLAG_PIPELINE;
     }
-    if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && htp_mm_use_fwht(wtype, act)) {
+    if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && htp_mm_use_fwht(act)) {
         flags |= HTP_MM_FLAG_FWHT;
     }
     if (use_grouped) {
@@ -6453,8 +6453,6 @@ static bool htp_kparams_solve_mm_node(
         size_t              max_hvx_raw_bytes  = is_tiled ? htp_mm_hvx_tiled_raw_bytes_per_col_tile(tmp.inputs[0]->type, (uint32_t) act->ne[0])
                                                           : max_raw_bytes;
         size_t              max_nb1            = tmp.inputs[0]->nb[1];
-        int64_t             fwht_cols          = 0;
-        int64_t             no_fwht_cols       = 0;
         size_t              hmx_scale_sz       = 0;
         size_t              hvx_scale_sz       = 0;
         for (size_t i = 0; i < n_w; ++i) {
@@ -6487,11 +6485,6 @@ static bool htp_kparams_solve_mm_node(
             }
             if (wi->nb[1] > max_nb1) {
                 max_nb1 = wi->nb[1];
-            }
-            if (htp_mm_use_fwht(wi->type, act)) {
-                fwht_cols += wi->ne[1];
-            } else {
-                no_fwht_cols += wi->ne[1];
             }
             if (ggml_type_size(tmp.outputs[i]->type) > ggml_type_size(max_dst_type)) {
                 max_dst_type = tmp.outputs[i]->type;
@@ -6543,13 +6536,6 @@ static bool htp_kparams_solve_mm_node(
                 }
             } else if (!same_hvx_act_fmt) {
                 return false;
-            }
-        }
-        if (!is_id && htp_mm_kernel_is_hmx_w8a8(kp->kernel_type)) {
-            if (fwht_cols > no_fwht_cols) {
-                kp->flags |= HTP_MM_FLAG_FWHT;
-            } else {
-                kp->flags &= ~HTP_MM_FLAG_FWHT;
             }
         }
         kp->scale_mask = scale_mask;
