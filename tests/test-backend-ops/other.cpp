@@ -844,9 +844,10 @@ struct test_repeat : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     const std::array<int, 4> nr;
+    const bool permute;
 
     std::string vars() override {
-        return VARS_TO_STR3(type, ne, nr);
+        return VARS_TO_STR4(type, ne, nr, permute);
     }
 
     size_t op_size(ggml_tensor * t) override {
@@ -855,16 +856,20 @@ struct test_repeat : public test_case {
 
     test_repeat(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 5, 4, 3},
-            std::array<int, 4> nr = {2, 2, 2, 2})
-        : type(type), ne(ne), nr(nr) {}
+            std::array<int, 4> nr = {2, 2, 2, 2}, bool permute = false)
+        : type(type), ne(ne), nr(nr), permute(permute) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * target = ggml_new_tensor_4d(ctx, type, ne[0]*nr[0], ne[1]*nr[1], ne[2]*nr[2], ne[3]*nr[3]);
         ggml_set_name(target, "target");
 
-        ggml_tensor * src = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * src = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], permute ? ne[3] : ne[2], permute ? ne[2] : ne[3]);
         ggml_set_param(src);
         ggml_set_name(src, "src");
+
+        if (permute) {
+            src = ggml_permute(ctx, src, 0, 1, 3, 2);
+        }
 
         ggml_tensor * out = ggml_repeat(ctx, src, target);
         ggml_set_name(out, "out");
@@ -4294,6 +4299,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {64, 1, 1, 1}, {1, 1, 5, 1}));
     test_cases.emplace_back(new test_repeat(GGML_TYPE_F16, {64, 1, 1, 1}, {1, 1, 5, 1}));
     test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {64, 1, 2, 1}, {1, 3, 2, 2}));
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_repeat(type, { 1, 2, 3, 4}, {64, 1, 1, 1}, true));
+        test_cases.emplace_back(new test_repeat(type, {64, 2, 3, 4}, { 1, 1, 1, 1}, true));
+    }
 
     for (bool view : {false, true}) {
         test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 1, 1, 1}, view));

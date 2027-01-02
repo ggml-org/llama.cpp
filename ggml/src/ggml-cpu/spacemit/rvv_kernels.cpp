@@ -2935,10 +2935,22 @@ template <typename T> void forward_repeat_nrows(ggml_compute_params * params, gg
     int64_t ir_start         = ith * nrows_per_thread;
     int64_t ir_end           = std::min(ir_start + nrows_per_thread, nrows);
 
+    const bool packed_rows = ggml_is_contiguous_1(src0);
+    auto get_src_row = [src0, packed_rows](int64_t ir) {
+        const char * data = (const char *) src0->data;
+        if (packed_rows) {
+            return (const T *) (data + ir * src0->nb[1]);
+        }
+        const int64_t i1 = ir % src0->ne[1];
+        const int64_t i2 = ir / src0->ne[1] % src0->ne[2];
+        const int64_t i3 = ir / src0->ne[1] / src0->ne[2];
+        return (const T *) (data + i1 * src0->nb[1] + i2 * src0->nb[2] + i3 * src0->nb[3]);
+    };
+
     if (src0->ne[0] == 1) {
         for (int64_t ir = ir_start; ir < ir_end; ir++) {
-            T * src_row = (T *) ((char *) src0->data + ir * src0->nb[1]);
-            T * dst_row = (T *) ((char *) dst->data + ir * dst->nb[1]);
+            const T * src_row = get_src_row(ir);
+            T *       dst_row = (T *) ((char *) dst->data + ir * dst->nb[1]);
 
             T src_scalar = src_row[0];
 
@@ -2964,8 +2976,8 @@ template <typename T> void forward_repeat_nrows(ggml_compute_params * params, gg
         }
     } else if (src0->ne[0] == dst->ne[0]) {
         for (int64_t ir = ir_start; ir < ir_end; ir++) {
-            T * src_row = (T *) ((char *) src0->data + ir * src0->nb[1]);
-            T * dst_row = (T *) ((char *) dst->data + ir * dst->nb[1]);
+            const T * src_row = get_src_row(ir);
+            T *       dst_row = (T *) ((char *) dst->data + ir * dst->nb[1]);
 
             int64_t length = dst->ne[0];
             int64_t idx    = 0;
