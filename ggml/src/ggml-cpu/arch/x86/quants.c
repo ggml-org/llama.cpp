@@ -775,6 +775,55 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     }
 
     *s = hsum_float_8(_mm256_add_ps(acc0, acc1));
+#elif defined(__AVX__)
+    assert(n % QK2_0 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_q2_0 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK2_0;
+
+    const __m128i m3 = _mm_set1_epi8(3);
+    const __m128i m1 = _mm_set1_epi8(1);
+    __m256 acc = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; i++) {
+        // unpack 64 weights, 4 per byte, in order
+        const __m128i v = _mm_loadu_si128((const __m128i *) x[i].qs);
+        const __m128i a = _mm_and_si128(v, m3);
+        const __m128i b = _mm_and_si128(_mm_srli_epi16(v, 2), m3);
+        const __m128i c = _mm_and_si128(_mm_srli_epi16(v, 4), m3);
+        const __m128i d = _mm_and_si128(_mm_srli_epi16(v, 6), m3);
+        const __m128i ab0 = _mm_unpacklo_epi8(a, b);
+        const __m128i ab1 = _mm_unpackhi_epi8(a, b);
+        const __m128i cd0 = _mm_unpacklo_epi8(c, d);
+        const __m128i cd1 = _mm_unpackhi_epi8(c, d);
+
+        const block_q8_0 * GGML_RESTRICT y0 = &y[2*i + 0];
+        const block_q8_0 * GGML_RESTRICT y1 = &y[2*i + 1];
+        const __m128i y00 = _mm_loadu_si128((const __m128i *) (y0->qs +  0));
+        const __m128i y01 = _mm_loadu_si128((const __m128i *) (y0->qs + 16));
+        const __m128i y10 = _mm_loadu_si128((const __m128i *) (y1->qs +  0));
+        const __m128i y11 = _mm_loadu_si128((const __m128i *) (y1->qs + 16));
+
+        // sum((q - 1) * y) = sum(q * y) - sum(y), fits in 16 bits
+        const __m128i p0 = _mm_add_epi16(_mm_maddubs_epi16(_mm_unpacklo_epi16(ab0, cd0), y00), _mm_maddubs_epi16(_mm_unpackhi_epi16(ab0, cd0), y01));
+        const __m128i p1 = _mm_add_epi16(_mm_maddubs_epi16(_mm_unpacklo_epi16(ab1, cd1), y10), _mm_maddubs_epi16(_mm_unpackhi_epi16(ab1, cd1), y11));
+        const __m128i s0 = _mm_add_epi16(_mm_maddubs_epi16(m1, y00), _mm_maddubs_epi16(m1, y01));
+        const __m128i s1 = _mm_add_epi16(_mm_maddubs_epi16(m1, y10), _mm_maddubs_epi16(m1, y11));
+        const __m256  p  = sum_i16_pairs_float(_mm_sub_epi16(p1, s1), _mm_sub_epi16(p0, s0));
+
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        const __m128 k0 = _mm_set1_ps(d0 * GGML_CPU_FP16_TO_FP32(y0->d));
+        const __m128 k1 = _mm_set1_ps(d0 * GGML_CPU_FP16_TO_FP32(y1->d));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_insertf128_ps(_mm256_castps128_ps256(k0), k1, 1), p));
+    }
+
+    *s = hsum_float_8(acc);
 #else
     ggml_vec_dot_q2_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
