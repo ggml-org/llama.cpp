@@ -251,29 +251,32 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
-        auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
-        auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
-        cb(cur, "attn_norm", il);
-        ggml_build_forward_expand(gf, cur);
-        if (hparams.is_recr(il)) {
-            cur = build_gdp(inp->get_recr(), cur, il);
+        auto build_attn_step = [&]() {
+            auto * cur = read(l.hc_attn_read, l.attn_norm, il);
+            cb(cur, "attn_norm", il);
+            ggml_build_forward_expand(gf, cur);
+            cur = hparams.is_recr(il) ? build_gdp(inp->get_recr(), cur, il) : build_mqa(inp, cur, il);
+            write(l.hc_attn_mix, l.hc_attn_write, cur);
+        };
+        if (l.hc_moe_read) {
+            auto * shortcut = read(l.hc_moe_read, l.ffn_pre_exp_norm, il);
+            auto * cur = build_moe(shortcut, il, [&]() {
+                build_attn_step();
+                return read(l.hc_ffn_read, l.ffn_norm, il);
+            });
+            write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         } else {
-            cur = build_mqa(inp, cur, il);
-        }
-        write(l.hc_attn_mix, l.hc_attn_write, cur);
-        if (l.ffn_norm) {
-            cur = read(l.hc_ffn_read, l.ffn_norm, il);
-            if (shortcut) {
-                cur = build_moe(cur, shortcut, il);
-            } else {
+            build_attn_step();
+            if (l.ffn_norm) {
+                auto * cur = read(l.hc_ffn_read, l.ffn_norm, il);
                 cur = build_ffn(cur,
                         l.ffn_up,   nullptr,
                         nullptr,    nullptr,
                         l.ffn_down, nullptr,
                         nullptr,
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+                write(l.hc_ffn_mix, l.hc_ffn_write, cur);
             }
-            write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
         cb(streams, "l_out", il);
     }
@@ -303,7 +306,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     auto * residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
     auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
-    cur = ggml_add(ctx0, residual, build_moe(cur, routed, il));
+    cur = ggml_add(ctx0, residual, build_moe(routed, il, [&]() { return cur; }));
     return build_norm(cur, l.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, il);
 }
 
@@ -316,28 +319,33 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, nullptr, top_k);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
+ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * routed, int il,
+        const std::function<ggml_tensor *()> & build_x) {
     const auto & l = model.layers[il];
     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+    ggml_tensor * shared = nullptr;
+    auto build_shared = [&]() {
+        shared = build_ffn(build_x(),
+                l.ffn_up_shexp,   nullptr,
+                nullptr,          nullptr,
+                l.ffn_down_shexp, nullptr,
+                nullptr,
+                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+        ggml_build_forward_expand(gf, shared);
+    };
     latent = build_moe_ffn(latent,
-            l.ffn_gate_inp,
-            l.ffn_up_exps,
-            nullptr,
-            l.ffn_down_exps,
+            l.ffn_gate_inp,  nullptr,
+            l.ffn_up_exps,   nullptr,
+            nullptr,         nullptr,
+            l.ffn_down_exps, nullptr,
             l.ffn_exp_probs_b,
             hparams.n_expert, hparams.n_expert_used(il),
             LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, logits);
+            il, logits, nullptr, nullptr, nullptr, nullptr, 1e-5f, build_shared);
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
-    auto * shared = build_ffn(x,
-            l.ffn_up_shexp,   nullptr,
-            nullptr,          nullptr,
-            l.ffn_down_shexp, nullptr,
-            nullptr,
-            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 
