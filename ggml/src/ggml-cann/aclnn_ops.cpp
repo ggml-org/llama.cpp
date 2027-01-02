@@ -43,11 +43,16 @@
 #include <aclnnop/aclnn_eq_tensor.h>
 #include <aclnnop/aclnn_exp.h>
 #include <aclnnop/aclnn_fill_scalar.h>
-#include <aclnnop/aclnn_fused_infer_attention_score_v2.h>
+#if __has_include(<aclnnop/aclnn_fused_infer_attention_score_v2.h>)
+#    include <aclnnop/aclnn_fused_infer_attention_score_v2.h>
+#    define GGML_CANN_HAS_FIA_V2 1
+#endif  // __has_include(<aclnnop/aclnn_fused_infer_attention_score_v2.h>)
 #include <aclnnop/aclnn_ger.h>
 #include <aclnnop/aclnn_group_norm.h>
 #include <aclnnop/aclnn_gather_v2.h>
-#include <aclnnop/aclnn_grouped_matmul_v3.h>
+#if __has_include(<aclnnop/aclnn_grouped_matmul_v3.h>)
+#    include <aclnnop/aclnn_grouped_matmul_v3.h>
+#endif  // __has_include(<aclnnop/aclnn_grouped_matmul_v3.h>)
 #include <aclnnop/aclnn_scatter.h>
 #include <aclnnop/aclnn_gt_scalar.h>
 #include <aclnnop/aclnn_im2col.h>
@@ -66,7 +71,9 @@
 #include <aclnnop/aclnn_permute.h>
 #include <aclnnop/aclnn_pow.h>
 #include <aclnnop/aclnn_pow_tensor_tensor.h>
-#include <aclnnop/aclnn_recurrent_gated_delta_rule.h>
+#if __has_include(<aclnnop/aclnn_recurrent_gated_delta_rule.h>)
+#    include <aclnnop/aclnn_recurrent_gated_delta_rule.h>
+#endif  // __has_include(<aclnnop/aclnn_recurrent_gated_delta_rule.h>)
 #include <aclnnop/aclnn_reduce_sum.h>
 #include <aclnnop/aclnn_reflection_pad1d.h>
 #include <aclnnop/aclnn_repeat.h>
@@ -177,6 +184,11 @@ void ggml_cann_swiglu(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     };
 
     const int32_t swapped = ggml_get_op_params_i32(dst, 1);
+#ifdef ASCEND_310B
+    // aclnnSwiGlu is not supported on Ascend 310B; reuse the two-kernel fallback.
+    ggml_cann_op_unary_gated(silu_fn, ctx, dst);
+    return;
+#endif  // ASCEND_310B
     if (dst->src[1] != nullptr || swapped != 0) {
         ggml_cann_op_unary_gated(silu_fn, ctx, dst);
         return;
@@ -270,6 +282,12 @@ void ggml_cann_geglu(ggml_backend_cann_context & ctx, ggml_tensor * dst, int64_t
     };
 
     const int32_t swapped = ggml_get_op_params_i32(dst, 1);
+#ifdef ASCEND_310B
+    // aclnnGeGluV3 is not supported on Ascend 310B; reuse the two-kernel fallback.
+    GGML_UNUSED(approximate);
+    ggml_cann_op_unary_gated(gelu_fn, ctx, dst);
+    return;
+#endif  // ASCEND_310B
     if (dst->src[1] != nullptr || swapped != 0) {
         ggml_cann_op_unary_gated(gelu_fn, ctx, dst);
         return;
@@ -2162,6 +2180,93 @@ static void aclnn_repeat_interleave(ggml_backend_cann_context & ctx,
     GGML_CANN_CALL_ACLNN_OP(ctx, RepeatInterleaveIntWithDim, acl_src, repeats, dim, output_size, acl_dst);
 }
 
+#ifdef ASCEND_310B
+// 310B has only FP16->FP16 MatMulV2; cast F32 around it.
+// Pad one dummy row when N, M, K are multiples of 16 to avoid 561103 with FRACTAL_NZ on CANN 9.2.5.
+static void ggml_cann_mat_mul_fp_310b(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+    ggml_tensor * weight = dst->src[0];
+    ggml_tensor * input  = dst->src[1];
+
+    BCAST_MUL_MAT_SHAPE(input, weight, dst);
+    GGML_ASSERT(bcast_dims >= 2);
+
+    const int64_t n_dims = 2;
+    GGML_ASSERT(bcast_input_ne[2] == 1 && bcast_input_ne[3] == 1);
+    GGML_ASSERT(bcast_weight_ne[2] == 1 && bcast_weight_ne[3] == 1);
+
+    acl_tensor_ptr acl_input_tensor = ggml_cann_create_tensor(input, bcast_input_ne, bcast_input_nb, n_dims);
+    int64_t        transpose_ne[]   = { bcast_weight_ne[1], bcast_weight_ne[0] };
+    size_t         transpose_nb[]   = { bcast_weight_nb[1], bcast_weight_nb[0] };
+
+    static bool   weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
+    const bool    use_310b_nz  = weight_to_nz && is_310b_nz_weight(weight);
+    const int64_t K            = bcast_weight_ne[0];
+    const int64_t M            = bcast_weight_ne[1];
+    const int64_t N            = bcast_input_ne[1];
+    GGML_ASSERT(K > 0 && M > 0 && N > 0);
+    GGML_ASSERT(K <= INT64_MAX - 15 && M <= INT64_MAX - 15 && N < INT64_MAX);
+    acl_tensor_ptr acl_weight_tensor;
+    if (use_310b_nz) {
+        // ggml_cann_create_tensor passes 1D storageDims; FRACTAL_NZ requires 4D {k1, m1, 16, 16}.
+        const int64_t w_view[2] = { K, M };
+        const int64_t w_st[2]   = { 1, K };
+        const int64_t w_stor[4] = { (K + 15) / 16, (M + 15) / 16, 16, 16 };
+        acl_weight_tensor       = acl_tensor_ptr(
+            aclCreateTensor(w_view, 2, ACL_FLOAT16, w_st, 0, ACL_FORMAT_FRACTAL_NZ, w_stor, 4, weight->data));
+    } else {
+        acl_weight_tensor = ggml_cann_create_tensor(weight, transpose_ne, transpose_nb, n_dims, ACL_FORMAT_ND);
+    }
+
+    acl_tensor_ptr acl_dst = ggml_cann_create_tensor(dst, bcast_dst_ne, bcast_dst_nb, n_dims);
+
+    const bool pad_nz_row   = use_310b_nz && (N % 16 == 0) && (M % 16 == 0) && (K % 16 == 0);
+    int64_t    mm_in_ne[2]  = { bcast_input_ne[0], pad_nz_row ? N + 1 : N };
+    int64_t    mm_dst_ne[2] = { bcast_dst_ne[0], pad_nz_row ? N + 1 : N };
+
+    ggml_cann_pool_alloc input_f16_alloc(ctx.pool());
+    ggml_cann_pool_alloc dst_f16_alloc(ctx.pool());
+
+    if (input->type != GGML_TYPE_F16 || pad_nz_row) {
+        GGML_ASSERT((size_t) mm_in_ne[0] <= SIZE_MAX / (size_t) mm_in_ne[1] / sizeof(uint16_t));
+        size_t         in_nb_f16[2] = { sizeof(uint16_t), (size_t) mm_in_ne[0] * sizeof(uint16_t) };
+        void *         in_buf = input_f16_alloc.alloc((size_t) mm_in_ne[0] * (size_t) mm_in_ne[1] * sizeof(uint16_t));
+        acl_tensor_ptr acl_in_valid =
+            ggml_cann_create_tensor(in_buf, ACL_FLOAT16, sizeof(uint16_t), bcast_input_ne, in_nb_f16, n_dims);
+        if (input->type != GGML_TYPE_F16) {
+            aclnn_cast(ctx, acl_input_tensor.get(), acl_in_valid.get(), ACL_FLOAT16);
+        } else {
+            GGML_CANN_CALL_ACLNN_OP(ctx, InplaceCopy, acl_in_valid.get(), acl_input_tensor.get());
+        }
+        acl_input_tensor =
+            pad_nz_row ? ggml_cann_create_tensor(in_buf, ACL_FLOAT16, sizeof(uint16_t), mm_in_ne, in_nb_f16, n_dims) :
+                         std::move(acl_in_valid);
+    }
+
+    const bool need_cast_dst = dst->type != GGML_TYPE_F16;
+    GGML_ASSERT((size_t) mm_dst_ne[0] <= SIZE_MAX / (size_t) mm_dst_ne[1] / sizeof(uint16_t));
+    size_t         dst_nb_f16[2] = { sizeof(uint16_t), (size_t) mm_dst_ne[0] * sizeof(uint16_t) };
+    void *         dst_buf       = nullptr;
+    acl_tensor_ptr acl_mm_dst;
+    if (need_cast_dst || pad_nz_row) {
+        dst_buf    = dst_f16_alloc.alloc((size_t) mm_dst_ne[0] * (size_t) mm_dst_ne[1] * sizeof(uint16_t));
+        acl_mm_dst = ggml_cann_create_tensor(dst_buf, ACL_FLOAT16, sizeof(uint16_t), mm_dst_ne, dst_nb_f16, n_dims);
+    }
+
+    aclTensor * mm_out = (need_cast_dst || pad_nz_row) ? acl_mm_dst.get() : acl_dst.get();
+    GGML_CANN_CALL_ACLNN_OP(ctx, Mm, acl_input_tensor.get(), acl_weight_tensor.get(), mm_out, 0);
+
+    if (need_cast_dst || pad_nz_row) {
+        acl_tensor_ptr acl_mm_valid =
+            ggml_cann_create_tensor(dst_buf, ACL_FLOAT16, sizeof(uint16_t), bcast_dst_ne, dst_nb_f16, n_dims);
+        if (need_cast_dst) {
+            aclnn_cast(ctx, acl_mm_valid.get(), acl_dst.get(), ggml_cann_type_mapping(dst->type));
+        } else {
+            GGML_CANN_CALL_ACLNN_OP(ctx, InplaceCopy, acl_dst.get(), acl_mm_valid.get());
+        }
+    }
+}
+#endif  // ASCEND_310B
+
 /**
  * @brief Performs matrix multiplication with floating-point precision on
  * tensors using the CANN backend.
@@ -2175,6 +2280,10 @@ static void aclnn_repeat_interleave(ggml_backend_cann_context & ctx,
  * multiplication will be stored.
  */
 static void ggml_cann_mat_mul_fp(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+#ifdef ASCEND_310B
+    ggml_cann_mat_mul_fp_310b(ctx, dst);
+    return;
+#endif  // ASCEND_310B
     ggml_tensor * weight = dst->src[0];  // weight
     ggml_tensor * input  = dst->src[1];  // input
 
@@ -3876,6 +3985,11 @@ void ggml_cann_mul_mat_id(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
 }
 
 void ggml_cann_flash_attn_ext(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+#ifndef GGML_CANN_HAS_FIA_V2
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    GGML_ABORT("FusedInferAttentionScoreV2 is not available in this CANN installation");
+#else
     ggml_tensor * src0 = dst->src[0];  // q, fp32 | B, N, S, D (uncont) -> B, S, N, D (cont)
     ggml_tensor * src1 = dst->src[1];  // k, fp16 | B, N, S, D (uncont) -> B, S, N, D (cont)
     ggml_tensor * src2 = dst->src[2];  // v, fp16 | B, N, S, D (uncont) -> B, S, N, D (cont)
@@ -4181,6 +4295,7 @@ void ggml_cann_flash_attn_ext(ggml_backend_cann_context & ctx, ggml_tensor * dst
     } else {
         GGML_ABORT("Function is not implemented.");
     }
+#endif  // GGML_CANN_HAS_FIA_V2
 }
 
 static void ggml_cann_out_prod_fp(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
