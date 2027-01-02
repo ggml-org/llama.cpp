@@ -65,6 +65,47 @@ def test_with_and_without_draft():
     assert res.body["tokens"] == tokens_no_draft
 
 
+@pytest.mark.parametrize("spec_type,reject", [
+    ("ngram-suffix", False),
+    ("ngram-suffix,draft-simple", True),
+])
+def test_ngram_suffix_same_tokens(spec_type: str, reject: bool):
+    # greedy, so the result does not depend on the batch size of the verification on GPU
+    # the model goes into a loop of its own, so ngram-suffix drafts are accepted; reject: synthetic acceptance rejects all drafts
+    global server
+    request = {
+        "prompt": "The cat sat on the mat and the dog sat on the log. " * 12,
+        "temperature": 0.0,
+        "top_k": 1,
+        "n_predict": 48,
+        "return_tokens": True,
+    }
+
+    server.model_draft = None
+    server.spec_type = None
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    tokens_no_draft = res.body["tokens"]
+    server.stop()
+
+    create_server()
+    if "draft-simple" not in spec_type:
+        server.model_draft = None
+    server.spec_type = spec_type
+    if reject:
+        server.spec_synth_len = 1.0
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n"] > 0
+    if reject:
+        assert res.body["timings"]["draft_n_accepted"] == 0
+    else:
+        assert res.body["timings"]["draft_n_accepted"] > 0
+    assert res.body["tokens"] == tokens_no_draft
+
+
 def test_different_draft_min_draft_max():
     global server
     test_values = [
