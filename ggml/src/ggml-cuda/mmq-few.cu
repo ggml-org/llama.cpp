@@ -41,6 +41,8 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
         case GGML_TYPE_Q4_K:    return mmq_few_unit_size_of<GGML_TYPE_Q4_K>();
         case GGML_TYPE_Q5_K:    return mmq_few_unit_size_of<GGML_TYPE_Q5_K>();
         case GGML_TYPE_Q6_K:    return mmq_few_unit_size_of<GGML_TYPE_Q6_K>();
+        case GGML_TYPE_IQ1_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ1_S>();
+        case GGML_TYPE_IQ1_M:   return mmq_few_unit_size_of<GGML_TYPE_IQ1_M>();
         case GGML_TYPE_IQ3_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ3_S>();
         case GGML_TYPE_IQ4_NL:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_NL>();
         case GGML_TYPE_IQ4_XS:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_XS>();
@@ -96,6 +98,7 @@ static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type t
 // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
 static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type) {
     return type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+           type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M ||
            type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS ||
            type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4;
 }
@@ -499,6 +502,72 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * 
     }
 }
 
+// a value is scale*(g - 1 +- 1/8) with g in {0, 1, 2}, as int8 in units of 1/8: 8*g - 7 or 8*g - 9
+template <ggml_type type, int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_iq1(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+    static_assert(IQ1S_DELTA == 0.125f && IQ1M_DELTA == 0.125f, "bad delta");
+    using block_t = std::conditional_t<type == GGML_TYPE_IQ1_S, block_iq1_s, block_iq1_m>;
+    const int t      = threadIdx.x % 4;
+    const int t_half = t >> 1;
+    const int shift  = 4*(t & 1); // the values 4-7 of a grid entry are in the high nibbles
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const block_t * bx = (const block_t *) x[r];
+        if constexpr (type == GGML_TYPE_IQ1_S) {
+            d[r] = __half2float(bx->d) * 0.125f;
+        } else {
+            const uint16_t * sc = (const uint16_t *) bx->scales;
+            iq1m_scale_t scale;
+            scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+            d[r] = __half2float(scale.f16) * 0.125f;
+        }
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int lo[2];
+        int hi[2];
+        int sc_lo[2];
+        [[maybe_unused]] int sc_hi[2]; // IQ1_S has one scale per sub-block
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const block_t * bx = (const block_t *) x[r];
+            int q_lo = bx->qs[4*s + t_half];
+            int q_hi = bx->qs[4*s + 2 + t_half];
+            bool neg_lo;
+            bool neg_hi;
+            if constexpr (type == GGML_TYPE_IQ1_S) {
+                const int qh = bx->qh[s];
+                q_lo |= ((qh >> (3*t_half))     & 0x07) << 8;
+                q_hi |= ((qh >> (3*t_half + 6)) & 0x07) << 8;
+                neg_lo = neg_hi = qh & 0x8000;
+                sc_lo[r] = ((qh >> 11) & 0x0E) + 1;
+            } else {
+                const int qh_lo = bx->qh[2*s + 0] >> (4*t_half);
+                const int qh_hi = bx->qh[2*s + 1] >> (4*t_half);
+                q_lo |= (qh_lo & 0x07) << 8;
+                q_hi |= (qh_hi & 0x07) << 8;
+                neg_lo = qh_lo & 0x08;
+                neg_hi = qh_hi & 0x08;
+                const int sc = ((const uint16_t *) bx->scales)[s/2] >> (6*(s % 2));
+                sc_lo[r] = 2*((sc >> 0) & 0x07) + 1;
+                sc_hi[r] = 2*((sc >> 3) & 0x07) + 1;
+            }
+            lo[r] = __vsub4(((iq1s_grid_gpu[q_lo] >> shift) & 0x0F0F0F0F) << 3, neg_lo ? 0x09090909 : 0x07070707);
+            hi[r] = __vsub4(((iq1s_grid_gpu[q_hi] >> shift) & 0x0F0F0F0F) << 3, neg_hi ? 0x09090909 : 0x07070707);
+        }
+        if constexpr (type == GGML_TYPE_IQ1_S) {
+            mmq_few_mma_add<type>(lo, hi, sc_lo, yf, s, sum_d);
+        } else {
+            mmq_few_mma_k16_add<type>(lo, hi, sc_lo, sc_hi, yf, s, sum_d);
+        }
+    }
+    mmq_few_add_scaled(sum, d, sum_d);
+}
+
 template <int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
     const int t = threadIdx.x % 4;
@@ -685,6 +754,8 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
         mmq_few_vec_dot_q45_K<type, ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_Q6_K) {
         mmq_few_vec_dot_q6_K<ncg>(x, yf, sum);
+    } else if constexpr (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
+        mmq_few_vec_dot_iq1<type, ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_IQ3_S) {
         mmq_few_vec_dot_iq3_s<ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_IQ4_XS) {
@@ -2124,6 +2195,12 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         case GGML_TYPE_Q6_K:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
+        case GGML_TYPE_IQ1_S:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ1_S>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
+        case GGML_TYPE_IQ1_M:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ1_M>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
         case GGML_TYPE_IQ3_S:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ3_S>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
@@ -2198,6 +2275,9 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         return has_ids ? MMVF_MAX_BATCH_SIZE + 1 : 0; // MUL_MAT_ID > 8 has no MMQ/MMF and otherwise syncs on host
     }
     if (cc == GGML_CUDA_CC_GB10) { // tuned on DGX Spark GB10, also for MUL_MAT_ID
+        if (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ1_M) {
+            return 9; // not tuned, only after MMVQ
+        }
         return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4 ? 8 : 2;
     }
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
@@ -2211,6 +2291,8 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_IQ4_NL: return 4;
         case GGML_TYPE_Q6_K:   return 4;
         case GGML_TYPE_Q8_0:   return 5;
+        case GGML_TYPE_IQ1_S:  return 4;
+        case GGML_TYPE_IQ1_M:  return 4;
         case GGML_TYPE_IQ3_S:  return 5;
         case GGML_TYPE_IQ4_XS: return 6;
         default:               return 0;
