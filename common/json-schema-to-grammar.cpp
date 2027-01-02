@@ -245,6 +245,8 @@ static std::unordered_map<std::string, BuiltinRule> PRIMITIVE_RULES = {
     {"value", {"object | array | string | number | boolean | null", {"object", "array", "string", "number", "boolean", "null"}}},
     {"object", {"\"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? space \"}\"", {"string", "value"}}},
     {"array", {"\"[\" space ( value (\",\" space value)* )? space \"]\"", {"value"}}},
+    {"octet", {"\"25\" [0-5] | \"2\" [0-4] [0-9] | \"1\" [0-9]{2} | [1-9] [0-9] | [0-9]", {}}},
+    {"ipv4", {"\"\\\"\" octet (\".\" octet){3} \"\\\"\"", {"octet"}}},
     {"uuid", {"\"\\\"\" [0-9a-fA-F]{8} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{12} \"\\\"\"", {}}},
     {"char",   {"[^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})", {}}},
     {"string", {"\"\\\"\" char* \"\\\"\"", {"char"}}},
@@ -1009,6 +1011,9 @@ public:
                 }
                 if (str.format == common_chat_schema::FORMAT_UUID) {
                     return _visit_primitive(rule_name, "uuid");
+                }
+                if (str.format == common_chat_schema::FORMAT_IPV4) {
+                    return _visit_primitive(rule_name, "ipv4");
                 }
                 if (str.format != common_chat_schema::FORMAT_NONE) {
                     std::string prim_name = std::string(str.format == common_chat_schema::FORMAT_DATE ? "date" : str.format == common_chat_schema::FORMAT_TIME ? "time" : "date-time") + "-string";

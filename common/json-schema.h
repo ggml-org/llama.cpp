@@ -45,6 +45,7 @@ struct common_chat_schema {
         FORMAT_DATE,
         FORMAT_TIME,
         FORMAT_DATE_TIME,
+        FORMAT_IPV4,
     };
 
     class type_set {
