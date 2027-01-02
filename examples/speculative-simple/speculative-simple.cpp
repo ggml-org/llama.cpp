@@ -217,7 +217,9 @@ int main(int argc, char ** argv) {
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1);
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1)) {
+                    LOG_WRN("%s: seq_rm refused on draft\n", __func__);
+                }
             }
         } else {
             // we have a previous (partial) draft to reuse from checkpoint restoration
@@ -279,13 +281,17 @@ int main(int argc, char ** argv) {
             {
                 GGML_ASSERT(ckpt.load_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
-                llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, ckpt.pos_max + 1, -1);
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, ckpt.pos_max + 1, -1)) {
+                    LOG_WRN("%s: seq_rm refused on target\n", __func__);
+                }
             }
 
             if (ctx_dft) {
                 GGML_ASSERT(ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
-                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1);
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1)) {
+                    LOG_WRN("%s: seq_rm refused on draft\n", __func__);
+                }
             }
 
             prompt_tgt.resize(ckpt.n_tokens);

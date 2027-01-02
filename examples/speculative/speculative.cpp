@@ -467,7 +467,9 @@ int main(int argc, char ** argv) {
                 llama_memory_seq_cp  (mem_dft, s_keep, 0, -1, -1);
                 llama_memory_seq_keep(mem_dft, 0);
 
-                llama_memory_seq_rm  (mem_tgt, s_keep, n_past_tgt, -1);
+                if (!llama_memory_seq_rm(mem_tgt, s_keep, n_past_tgt, -1)) {
+                LOG_WRN("%s: seq_rm refused on target (seq=%d)\n", __func__, s_keep);
+            }
                 llama_memory_seq_keep(mem_tgt, s_keep);
                 llama_memory_seq_cp  (mem_tgt, s_keep, 0, -1, -1);
                 llama_memory_seq_keep(mem_tgt, 0);
@@ -487,7 +489,9 @@ int main(int argc, char ** argv) {
             batch_dft.clear();
             batch_dft.add(token_id, n_past_dft, 0, true);
 
-            llama_memory_seq_rm(mem_dft, 0, n_past_dft, -1);
+            if (!llama_memory_seq_rm(mem_dft, 0, n_past_dft, -1)) {
+                LOG_WRN("%s: seq_rm refused on draft\n", __func__);
+            }
             // LOG_DBG("dft batch: %s\n", LOG_BATCH_TOSTR_PRETTY(ctx_dft, batch_dft).c_str());
             llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_dft.get());
 
