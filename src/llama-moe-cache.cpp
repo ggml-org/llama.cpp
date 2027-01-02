@@ -1345,33 +1345,32 @@ struct llama_moe_cache::impl {
     int32_t n_layer_main = 0; // without the nextn layers
 
     // returns true if one allocation of size bytes fits
-    // sizes <= max_size are not probed unless force_alloc is set
+    // sizes <= max_size are not probed
     // only Vulkan devices are probed up to max_probe (or assumed to fit when no_alloc is true)
     // if probed_buf is non-null, a successful probe allocation is kept there for reuse
     // TODO: replace probe_fits with ggml_backend_buft_get_max_alloc_size needs ggml interface change
     //  see pullrequest https://github.com/ggml-org/llama.cpp/pull/31139
-    static bool probe_fits(ggml_backend_buffer_type_t buft, size_t size, bool no_alloc, ggml_backend_buffer_ptr * probed_buf = nullptr, bool force_alloc = false) {
+    static bool probe_fits(ggml_backend_buffer_type_t buft, size_t size, bool no_alloc, ggml_backend_buffer_ptr * probed_buf = nullptr) {
         const size_t max_size = ggml_backend_buft_get_max_size(buft);
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-        if (size > max_size) {
-            // LLAMA_MOE_CACHE_PROBE_ALLOC=0 disables probing Vulkan allocation limits above max_size
-            const char * env_probe = getenv("LLAMA_MOE_CACHE_PROBE_ALLOC");
-            const bool enable_probe = env_probe == nullptr || *env_probe == '\0' || atoi(env_probe) != 0;
-
-            ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            const bool can_probe = reg != nullptr && enable_probe && ggml_backend_reg_name(reg) == std::string("Vulkan");
-            if (!can_probe) {
-                return false;
-            }
-
-            const size_t alignment = ggml_backend_buft_get_alignment(buft);
-            const uint64_t gib = (uint64_t) 1 << 30;
-            const size_t max_probe = alignment < 4*gib ? (size_t) std::min<uint64_t>(4*gib - alignment, (uint64_t) SIZE_MAX) : 0;
-            if (size > max_probe) {
-                return false;
-            }
-        } else if (!force_alloc || size == 0) {
+        if (size <= max_size) {
             return true;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        // LLAMA_MOE_CACHE_PROBE_ALLOC=0 disables probing Vulkan allocation limits above max_size
+        const char * env_probe = getenv("LLAMA_MOE_CACHE_PROBE_ALLOC");
+        const bool enable_probe = env_probe == nullptr || *env_probe == '\0' || atoi(env_probe) != 0;
+
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        const bool can_probe = reg != nullptr && enable_probe && ggml_backend_reg_name(reg) == std::string("Vulkan");
+        if (!can_probe) {
+            return false;
+        }
+
+        const size_t alignment = ggml_backend_buft_get_alignment(buft);
+        const uint64_t gib = (uint64_t) 1 << 30;
+        const size_t max_probe = alignment < 4*gib ? (size_t) std::min<uint64_t>(4*gib - alignment, (uint64_t) SIZE_MAX) : 0;
+        if (size > max_probe) {
+            return false;
         }
         if (no_alloc) {
             return true;
@@ -1413,118 +1412,100 @@ struct llama_moe_cache::impl {
     // the zero and sentinel slots of the extra groups are taken from the cached slots, so the budget is kept
     // probes the exact padded bank sizes of candidate splits on Vulkan devices
     static void split_groups(std::vector<group> & groups, std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, bool no_alloc) {
-        std::vector<bool> probed(groups.size(), false);
-        std::vector<bool> dev_probed(devices.size(), false);
-        bool recheck = true;
-        while (recheck) {
-            recheck = false;
-            for (size_t ig = 0; ig < groups.size(); ++ig) {
-                group & g = groups[ig];
-                if (g.n_slots < n_expert_used || probed[ig]) {
-                    continue;
-                }
-                auto & additional = devices[g.id].additional_bufs;
-                const bool dev_was_probed = dev_probed[g.id];
-                ggml_backend_buffer_type_t buft = devices[g.id].buft;
-                const size_t alignment = ggml_backend_buft_get_alignment(buft);
-                size_t max_bank_bytes = 0;
-                auto fits = [&](const std::vector<int32_t> & cand) {
-                    std::vector<size_t> bank_sizes;
-                    for (int32_t n_slots : cand) {
-                        const size_t total_slots = (size_t) n_slots + n_zero + 1;
-                        for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-                            bank_sizes.push_back(GGML_PAD(g.ref[ip]->nb[2]*total_slots, alignment));
-                            for (int64_t rows : g.scale_rows[ip]) {
-                                if (rows > 0) {
-                                    bank_sizes.push_back(GGML_PAD((size_t) rows*sizeof(float)*total_slots, alignment));
-                                }
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (g.n_slots < n_expert_used) {
+                continue;
+            }
+            auto & additional = devices[g.id].additional_bufs;
+            ggml_backend_buffer_type_t buft = devices[g.id].buft;
+            const size_t max_size  = ggml_backend_buft_get_max_size(buft);
+            const size_t alignment = ggml_backend_buft_get_alignment(buft);
+            size_t max_bank_bytes = 0;
+            auto fits = [&](const std::vector<int32_t> & cand) {
+                std::vector<size_t> bank_sizes;
+                for (int32_t n_slots : cand) {
+                    const size_t total_slots = (size_t) n_slots + n_zero + 1;
+                    for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                        bank_sizes.push_back(GGML_PAD(g.ref[ip]->nb[2]*total_slots, alignment));
+                        for (int64_t rows : g.scale_rows[ip]) {
+                            if (rows > 0) {
+                                bank_sizes.push_back(GGML_PAD((size_t) rows*sizeof(float)*total_slots, alignment));
                             }
                         }
                     }
-                    std::sort(bank_sizes.begin(), bank_sizes.end(), std::greater<size_t>());
-                    max_bank_bytes = bank_sizes.empty() ? 0 : bank_sizes.front();
-                    std::vector<ggml_backend_buffer_ptr> probed_bufs;
-                    for (size_t bank_bytes : bank_sizes) {
-                        // once a device allocates a probe buffer, allocate all bank sizes on it for reuse
-                        const bool force_alloc = dev_probed[g.id];
-                        ggml_backend_buffer_ptr probed_buf;
-                        if (!probe_fits(buft, bank_bytes, no_alloc, &probed_buf, force_alloc)) {
-                            return false;
-                        }
-                        if (probed_buf) {
-                            dev_probed[g.id] = true;
-                            probed_bufs.push_back(std::move(probed_buf));
-                        }
-                    }
-                    for (auto & buf : probed_bufs) {
-                        additional.push_back(std::move(buf));
-                    }
-                    return true;
-                };
-                if (fits({ g.n_slots })) {
-                    if (dev_probed[g.id]) {
-                        probed[ig] = true;
-                        if (!dev_was_probed) {
-                            recheck = true;
-                        }
-                    }
-                    continue;
                 }
-                const char * dev_name  = ggml_backend_dev_name(ggml_backend_buft_get_device(buft));
-                const int32_t n_layers = (int32_t) g.layers.size();
-                const int64_t reserved = (int64_t) n_zero + 1;
-                const int64_t k_budget_max = ((int64_t) g.n_slots + reserved)/((int64_t) n_expert_used + reserved);
-                const int32_t k_max = (int32_t) std::min<int64_t>(n_layers, k_budget_max);
-
-                std::vector<int32_t> part_slots;
-                for (int32_t k = 2; k <= k_max; ++k) {
-                    std::vector<int32_t> cand = compute_part_slots(n_layers, g.n_slots, k, n_expert_used, n_zero);
-                    if (fits(cand)) {
-                        part_slots = std::move(cand);
+                std::sort(bank_sizes.begin(), bank_sizes.end(), std::greater<size_t>());
+                max_bank_bytes = bank_sizes.empty() ? 0 : bank_sizes.front();
+                std::vector<ggml_backend_buffer_ptr> probed_bufs;
+                for (size_t bank_bytes : bank_sizes) {
+                    if (bank_bytes <= max_size) {
                         break;
                     }
-                }
-                if (part_slots.empty()) {
-                    if (n_layers < 2 && g.n_slots <= 1) {
-                        throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation is smaller than one expert slot");
+                    ggml_backend_buffer_ptr probed_buf;
+                    if (!probe_fits(buft, bank_bytes, no_alloc, &probed_buf)) {
+                        return false;
                     }
-                    if (k_budget_max < n_layers) {
-                        throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
+                    if (probed_buf) {
+                        probed_bufs.push_back(std::move(probed_buf));
                     }
-                    throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires more groups than layers");
                 }
-                const int32_t best_k = (int32_t) part_slots.size();
-                LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank %.2f MiB\n", __func__,
-                    ggml_type_name(g.ref.back()->type), g.layers.size(), best_k, max_bank_bytes/1024.0/1024.0);
-                GGML_ASSERT(g.layer_n_scalar.size() == g.layers.size());
-                auto layer_bounds = [&](int32_t i) { return (int32_t) ((int64_t) n_layers*i/best_k); };
-                std::vector<group> parts;
-                for (int32_t i = 0; i < best_k; ++i) {
-                    group & p = parts.emplace_back();
-                    p.id  = g.id;
-                    p.host = g.host;
-                    p.ref = g.ref;
-                    p.scale_rows = g.scale_rows;
-                    const int32_t l0 = layer_bounds(i);
-                    const int32_t l1 = layer_bounds(i + 1);
-                    p.layers.assign(g.layers.begin() + l0, g.layers.begin() + l1);
-                    p.layer_n_scalar.assign(g.layer_n_scalar.begin() + l0, g.layer_n_scalar.begin() + l1);
-                    for (size_t s : p.layer_n_scalar) {
-                        p.n_scalar += s;
-                    }
-                    p.n_slots = part_slots[i];
-                    p.host_bytes = g.host_bytes*(l1 - l0)/n_layers;
+                for (auto & buf : probed_bufs) {
+                    additional.push_back(std::move(buf));
                 }
-                const bool group_probed = dev_probed[g.id];
-                if (!dev_was_probed && group_probed) {
-                    recheck = true;
-                }
-                g = std::move(parts[0]);
-                groups.insert(groups.begin() + ig + 1, std::make_move_iterator(parts.begin() + 1), std::make_move_iterator(parts.end()));
-                probed[ig] = group_probed;
-                probed.insert(probed.begin() + ig + 1, (size_t) (best_k - 1), group_probed);
-                ig += (size_t) (best_k - 1);
+                return true;
+            };
+            if (fits({ g.n_slots })) {
+                continue;
             }
+            const char * dev_name  = ggml_backend_dev_name(ggml_backend_buft_get_device(buft));
+            const int32_t n_layers = (int32_t) g.layers.size();
+            const int64_t reserved = (int64_t) n_zero + 1;
+            const int64_t k_budget_max = ((int64_t) g.n_slots + reserved)/((int64_t) n_expert_used + reserved);
+            const int32_t k_max = (int32_t) std::min<int64_t>(n_layers, k_budget_max);
+
+            std::vector<int32_t> part_slots;
+            for (int32_t k = 2; k <= k_max; ++k) {
+                std::vector<int32_t> cand = compute_part_slots(n_layers, g.n_slots, k, n_expert_used, n_zero);
+                if (fits(cand)) {
+                    part_slots = std::move(cand);
+                    break;
+                }
+            }
+            if (part_slots.empty()) {
+                if (n_layers < 2 && g.n_slots <= 1) {
+                    throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation is smaller than one expert slot");
+                }
+                if (k_budget_max < n_layers) {
+                    throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
+                }
+                throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires more groups than layers");
+            }
+            const int32_t best_k = (int32_t) part_slots.size();
+            LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank %.2f MiB\n", __func__,
+                ggml_type_name(g.ref.back()->type), g.layers.size(), best_k, max_bank_bytes/1024.0/1024.0);
+            GGML_ASSERT(g.layer_n_scalar.size() == g.layers.size());
+            auto layer_bounds = [&](int32_t i) { return (int32_t) ((int64_t) n_layers*i/best_k); };
+            std::vector<group> parts;
+            for (int32_t i = 0; i < best_k; ++i) {
+                group & p = parts.emplace_back();
+                p.id  = g.id;
+                p.host = g.host;
+                p.ref = g.ref;
+                p.scale_rows = g.scale_rows;
+                const int32_t l0 = layer_bounds(i);
+                const int32_t l1 = layer_bounds(i + 1);
+                p.layers.assign(g.layers.begin() + l0, g.layers.begin() + l1);
+                p.layer_n_scalar.assign(g.layer_n_scalar.begin() + l0, g.layer_n_scalar.begin() + l1);
+                for (size_t s : p.layer_n_scalar) {
+                    p.n_scalar += s;
+                }
+                p.n_slots = part_slots[i];
+                p.host_bytes = g.host_bytes*(l1 - l0)/n_layers;
+            }
+            g = std::move(parts[0]);
+            groups.insert(groups.begin() + ig + 1, std::make_move_iterator(parts.begin() + 1), std::make_move_iterator(parts.end()));
+            ig += (size_t) (best_k - 1);
         }
     }
 
