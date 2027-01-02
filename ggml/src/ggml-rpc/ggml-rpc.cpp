@@ -1674,7 +1674,11 @@ private:
     }
     void sync_all_backends();
     void comm_free_device(uint32_t dev_id);
+    struct comm_state;
     static bool comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors);
+    static bool comm_pairwise_exchange(comm_state & state, const socket_ptr & peer, bool send_first, ggml_tensor * t_dst);
+    static bool comm_pass_result(comm_state & state, const socket_ptr & peer, bool send, ggml_tensor * t_dst);
+    static bool comm_connect_partners(comm_state & state);
     static bool comm_bootstrap_exchange(void * user_data, const void * send_buf, void * recv_buf, size_t size);
     bool get_cached_file(uint64_t hash, std::vector<uint8_t> & data);
     ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
@@ -1687,7 +1691,7 @@ private:
     // Per-device state for one communicator.
     struct comm_state {
         // Sockets to the other servers. Rank 0 holds one per peer in rank order, so peers[i] is
-        // rank i + 1. Every other rank holds one to rank 0. The pairwise path reduces over peers[0].
+        // rank i + 1. Every other rank holds one to rank 0.
         std::vector<socket_ptr> peers;
         uint32_t                rank = 0;
         uint32_t                world = 0;
@@ -1696,6 +1700,10 @@ private:
         size_t                  scratch_size = 0;
         std::vector<uint8_t>    send_buf;
         std::vector<uint8_t>    recv_buf;
+        // partners[k] is the pairwise partner in round k: rank ^ (1 << k)
+        std::vector<socket_ptr> partners;
+        // rank p + i (p = largest power of two <= world) folds into rank i before the rounds and gets the result after them
+        socket_ptr              fold_peer;
 
         // The backend's communicator. Null on the pairwise path, which has none.
         void *                              backend_comm_ctx = nullptr;
@@ -2534,10 +2542,23 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
         return true;
     }
 
-    // No backend communicator, so fall back to the pairwise exchange, which only covers two ranks.
+    // No backend communicator, so fall back to the pairwise exchange.
+#ifdef _WIN32
+    // partner sockets need POSIX, so Windows keeps the two-rank limit
     if (request.world != 2) {
         LOG_ERROR("[%s] world size %u requires a backend communicator\n", __func__, request.world);
         state.peers.clear();
+        return true;
+    }
+#endif
+    // Every rank shares whether its partner setup worked, so all ranks fail together and the client falls back.
+    // Two ranks open no partner sockets, so they skip the vote.
+    const uint8_t self_partners_ok = comm_connect_partners(state);
+    std::vector<uint8_t> all_partners_ok(request.world, self_partners_ok);
+    if ((request.world > 2 && !comm_bootstrap_exchange(&state, &self_partners_ok, all_partners_ok.data(), sizeof(self_partners_ok))) ||
+        std::find(all_partners_ok.begin(), all_partners_ok.end(), 0) != all_partners_ok.end()) {
+        LOG_ERROR("[%s] pairwise partner setup failed, world size %u\n", __func__, request.world);
+        comm_free_device(dev_id);
         return true;
     }
     state.pairwise_backend = backends[dev_id];
@@ -2545,6 +2566,119 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
     LOG_INFO("[%s] device %u using pairwise communicator, rank %u\n", __func__, dev_id, request.rank);
     response.ok = 1;
     return true;
+}
+
+// Largest power of two that is <= world: the ranks that run the pairwise rounds.
+static uint32_t comm_rounds_world(uint32_t world) {
+    uint32_t p = 1;
+    while (p <= world / 2) {
+        p *= 2;
+    }
+    return p;
+}
+
+// Two ranks use the bootstrap link. Larger worlds run log2(p) pairwise rounds between the first p ranks; the other ranks link to one of them, see fold_peer.
+bool rpc_server::comm_connect_partners(comm_state & state) {
+    if (state.world == 2) {
+        state.partners.push_back(state.peers[0]);
+        return true;
+    }
+#ifndef _WIN32
+    const uint32_t rank  = state.rank;
+    const uint32_t world = state.world;
+    const uint32_t p     = comm_rounds_world(world);
+    uint32_t n_rounds = 0;
+    while ((1u << n_rounds) < p) {
+        n_rounds++;
+    }
+
+    // every rank listens on a free port and shares it, with the address it uses towards rank 0
+    socket_ptr listener = socket_t::create_server("0.0.0.0", 0);
+    struct partner_endpoint {
+        char    host[64];
+        int32_t port;
+    };
+    partner_endpoint self_endpoint = {};
+    char any_host[64];
+    int  port   = 0;
+    int  unused = 0;
+    const bool listening = listener != nullptr && listener->local_endpoint(any_host, sizeof(any_host), &port) &&
+                           state.peers[0]->local_endpoint(self_endpoint.host, sizeof(self_endpoint.host), &unused);
+    if (!listening) {
+        LOG_ERROR("[%s] rank %u: failed to open the partner listener\n", __func__, rank);
+    }
+    // a rank without a listener still joins the exchange with port 0, so all ranks stop here together
+    self_endpoint.port = listening ? port : 0;
+    std::vector<partner_endpoint> all_endpoints(world);
+    if (!comm_bootstrap_exchange(&state, &self_endpoint, all_endpoints.data(), sizeof(self_endpoint)) ||
+        std::any_of(all_endpoints.begin(), all_endpoints.end(), [](const partner_endpoint & e) { return e.port < 1 || e.port > 65535; })) {
+        return false;
+    }
+
+    const char * func = __func__; // inside the lambda __func__ is "operator()"
+    auto connect_to = [&](uint32_t partner) -> socket_ptr {
+        const std::string host(all_endpoints[partner].host, strnlen(all_endpoints[partner].host, sizeof(all_endpoints[partner].host)));
+        socket_ptr peer;
+        // the partner may refuse while its accept queue is full, retry for a few seconds
+        for (int i = 0; i < 100 && peer == nullptr; i++) {
+            peer = socket_t::connect(host.c_str(), all_endpoints[partner].port);
+            if (peer == nullptr) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        if (peer == nullptr || !comm_caps_handshake(peer, /*recv_first =*/ false) ||
+            !peer->send_data(&rank, sizeof(rank)) || !peer->flush()) {
+            LOG_ERROR("[%s] rank %u: failed to connect to partner %u\n", func, rank, partner);
+            return nullptr;
+        }
+        return peer;
+    };
+
+    // connect to the lower partners first, then accept the higher ones, so no rank waits on a higher rank
+    if (rank >= p) {
+        state.fold_peer = connect_to(rank - p);
+        return state.fold_peer != nullptr;
+    }
+    state.partners.resize(n_rounds);
+    uint32_t n_accept = rank + p < world ? 1 : 0;
+    for (uint32_t k = 0; k < n_rounds; k++) {
+        const uint32_t partner = rank ^ (1u << k);
+        if (partner > rank) {
+            n_accept++;
+            continue;
+        }
+        state.partners[k] = connect_to(partner);
+        if (state.partners[k] == nullptr) {
+            return false;
+        }
+    }
+    // Each partner sends its rank because partners may connect in any order.
+    for (uint32_t i = 0; i < n_accept; i++) {
+        socket_ptr peer = listener->accept();
+        uint32_t peer_rank = 0;
+        if (peer == nullptr || !comm_caps_handshake(peer, /*recv_first =*/ true) ||
+            !peer->recv_data(&peer_rank, sizeof(peer_rank))) {
+            LOG_ERROR("[%s] rank %u: bad partner connection\n", __func__, rank);
+            return false;
+        }
+        if (peer_rank == rank + p && peer_rank < world && state.fold_peer == nullptr) {
+            state.fold_peer = std::move(peer);
+            continue;
+        }
+        uint32_t k = 0;
+        while (k < n_rounds && (rank ^ (1u << k)) != peer_rank) {
+            k++;
+        }
+        if (k == n_rounds || state.partners[k] != nullptr) {
+            LOG_ERROR("[%s] rank %u: bad partner connection (rank %u)\n", __func__, rank, peer_rank);
+            return false;
+        }
+        state.partners[k] = std::move(peer);
+    }
+    return true;
+#else
+    return false;
+#endif
 }
 
 // Bootstrap callback for ggml_backend_comm_init_rank_t, over the peer sockets. Rank 0 collects
@@ -2573,11 +2707,51 @@ bool rpc_server::comm_bootstrap_exchange(void * user_data, const void * send_buf
            state.peers[0]->recv_data(recv, total);
 }
 
-// Reduces this rank's contribution in place, exchanging partials with the peer over peers[0].
+// Reduces this rank's contribution in place, exchanging partials with each partner in turn.
 // Used when the backend provides no communicator. comm_ctx_v is the comm_state.
 bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors) {
     comm_state & state = *(comm_state *) comm_ctx_v;
     ggml_tensor * t_dst = tensors[0];
+    // a rank outside the rounds adds its partial into its fold partner, then waits for the result
+    if (state.rank >= comm_rounds_world(state.world)) {
+        return comm_pairwise_exchange(state, state.fold_peer, /*send_first =*/ false, t_dst) &&
+               comm_pass_result(state, state.fold_peer, /*send =*/ false, t_dst);
+    }
+    if (state.fold_peer != nullptr && !comm_pairwise_exchange(state, state.fold_peer, /*send_first =*/ true, t_dst)) {
+        return false;
+    }
+    for (uint32_t k = 0; k < state.partners.size(); k++) {
+        const bool send_first = state.rank < (state.rank ^ (1u << k));
+        if (!comm_pairwise_exchange(state, state.partners[k], send_first, t_dst)) {
+            return false;
+        }
+    }
+    if (state.fold_peer != nullptr && !comm_pass_result(state, state.fold_peer, /*send =*/ true, t_dst)) {
+        return false;
+    }
+    return true;
+}
+
+// Sends the reduced t_dst to peer, or replaces t_dst with the one peer sends.
+bool rpc_server::comm_pass_result(comm_state & state, const socket_ptr & peer, bool send, ggml_tensor * t_dst) {
+    const size_t nbytes = ggml_nbytes(t_dst);
+    // wait for the add that last wrote t_dst
+    ggml_backend_synchronize(state.pairwise_backend);
+    if (send) {
+        state.send_buf.resize(nbytes);
+        ggml_backend_tensor_get(t_dst, state.send_buf.data(), 0, nbytes);
+        return peer->send_data(state.send_buf.data(), nbytes) && peer->flush();
+    }
+    state.recv_buf.resize(nbytes);
+    if (!peer->recv_data(state.recv_buf.data(), nbytes)) {
+        return false;
+    }
+    ggml_backend_tensor_set(t_dst, state.recv_buf.data(), 0, nbytes);
+    return true;
+}
+
+// Exchanges partials with one partner and adds the partner's partial to t_dst.
+bool rpc_server::comm_pairwise_exchange(comm_state & state, const socket_ptr & peer, bool send_first, ggml_tensor * t_dst) {
     ggml_backend_t backend = state.pairwise_backend;
 
     const size_t  nbytes = ggml_nbytes(t_dst);
@@ -2646,15 +2820,15 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
         ggml_backend_tensor_get(t_dst, state.send_buf.data(), 0, wire_bytes);
     }
 
-    // rank 0 sends first, rank 1 receives first, so large payloads cannot deadlock
-    if (state.rank == 0) {
-        if (!state.peers[0]->send_data(state.send_buf.data(), wire_bytes) || !state.peers[0]->flush() ||
-            !state.peers[0]->recv_data(state.recv_buf.data(), wire_bytes)) {
+    // the lower rank sends first, the other receives first, so large payloads cannot deadlock
+    if (send_first) {
+        if (!peer->send_data(state.send_buf.data(), wire_bytes) || !peer->flush() ||
+            !peer->recv_data(state.recv_buf.data(), wire_bytes)) {
             return false;
         }
     } else {
-        if (!state.peers[0]->recv_data(state.recv_buf.data(), wire_bytes) ||
-            !state.peers[0]->send_data(state.send_buf.data(), wire_bytes) || !state.peers[0]->flush()) {
+        if (!peer->recv_data(state.recv_buf.data(), wire_bytes) ||
+            !peer->send_data(state.send_buf.data(), wire_bytes) || !peer->flush()) {
             return false;
         }
     }
@@ -3252,8 +3426,7 @@ static void * ggml_backend_rpc_comm_init(ggml_backend_t * backends, size_t n_bac
         }
         return nullptr;
     }
-    LOG_INFO("%s: pairwise communicator initialized (%s <-> %s)\n", __func__,
-             ranks[0].endpoint.c_str(), ranks[1].endpoint.c_str());
+    LOG_INFO("%s: communicator initialized, %zu ranks, rank 0 at %s\n", __func__, n_backends, ranks[0].endpoint.c_str());
     return new ggml_backend_rpc_comm_context{std::move(ranks)};
 }
 
