@@ -80,7 +80,7 @@ struct ggml_metal {
     void *              abort_callback_data;
 
     // error state - set when a command buffer fails during synchronize
-    // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
+    // the next graph_compute reports it once (GGML_STATUS_FAILED) and clears it, so later calls can run again
     bool has_error;
 };
 
@@ -273,6 +273,13 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                 GGML_LOG_ERROR("%s: error: command buffer %d failed with status %d\n", __func__, cb_idx, (int) status);
                 if (status == MTLCommandBufferStatusError) {
                     GGML_LOG_ERROR("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
+                }
+                // clear failed command buffers to allow recovery
+                for (int j = 0; j <= n_cb; ++j) {
+                    if (ctx->cmd_bufs[j].obj) {
+                        [ctx->cmd_bufs[j].obj release];
+                        ctx->cmd_bufs[j].obj = nil;
+                    }
                 }
                 ctx->has_error = true;
                 return;
@@ -473,7 +480,8 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
-        GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
+        GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - failing this graph\n", __func__);
+        ctx->has_error = false;
         return GGML_STATUS_FAILED;
     }
 
