@@ -630,7 +630,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
                 if (av2 > 0) {
                     av2 = sqrt(av2/(count-1));
                 }
-                LOG("%8d  %.4lf  %4lf  %4lf\n", i*n_ctx, std::exp(nll / count), av, av2);
+                LOG("%8d  %.4lf  %4lf  %4lf\n", start + seq*n_ctx, std::exp(nll / count), av, av2);
             }
         }
 
