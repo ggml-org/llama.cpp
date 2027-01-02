@@ -8,10 +8,12 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <unordered_set>
 
 //
 // llama_memory_recurrent
@@ -1393,18 +1395,1337 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
     for (uint32_t il = 0; il < n_layer; ++il) {
         if (r_l[il] != nullptr) {
             const size_t r_size_row = r_l[il]->nb[1];
-            ggml_backend_tensor_memset(r_l[il], 0, cell_head * r_size_row, cell_count * r_size_row);
+            try {
+                ggml_backend_tensor_memset(r_l[il], 0, cell_head * r_size_row, cell_count * r_size_row);
+            } catch (...) {
+            }
         }
 
         if (s_l[il] != nullptr) {
             const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
-            ggml_backend_tensor_memset(s_l[il], 0, cell_head * s_size_row, cell_count * s_size_row);
+            try {
+                ggml_backend_tensor_memset(s_l[il], 0, cell_head * s_size_row, cell_count * s_size_row);
+            } catch (...) {
+            }
         }
 
         if (p_l[il] != nullptr) {
             const size_t p_size_row = p_l[il]->nb[1];
-            ggml_backend_tensor_memset(p_l[il], 0, cell_head * p_size_row, cell_count * p_size_row);
+            try {
+                ggml_backend_tensor_memset(p_l[il], 0, cell_head * p_size_row, cell_count * p_size_row);
+            } catch (...) {
+            }
         }
+
+        if (rs_replay) {
+            for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
+                if (t != nullptr) {
+                    const size_t size_row = t->nb[1];
+                    try {
+                        ggml_backend_tensor_memset(t, 0, cell_head * size_row, cell_count * size_row);
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+    }
+}
+
+static bool rs_type_supports_f32_roundtrip(ggml_type type, uint32_t n_cols) {
+    return llama_memory_type_supports_f32_roundtrip(type, n_cols);
+}
+
+static bool rs_validate_f32_for_type(ggml_type dst_type, const float * src, int64_t n_elems) {
+    if (!src || n_elems <= 0) {
+        return false;
+    }
+    if (dst_type == GGML_TYPE_F32) {
+        for (int64_t i = 0; i < n_elems; ++i) {
+            if (!std::isfinite(src[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (dst_type == GGML_TYPE_F16) {
+        for (int64_t i = 0; i < n_elems; ++i) {
+            if (!std::isfinite(src[i])) {
+                return false;
+            }
+            const ggml_fp16_t h = ggml_fp32_to_fp16(src[i]);
+            if ((h & 0x7C00u) == 0x7C00u) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (dst_type == GGML_TYPE_BF16) {
+        for (int64_t i = 0; i < n_elems; ++i) {
+            if (!std::isfinite(src[i])) {
+                return false;
+            }
+            const ggml_bf16_t b = ggml_fp32_to_bf16(src[i]);
+            if ((b.bits & 0x7F80u) == 0x7F80u) {
+                return false;
+            }
+        }
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(dst_type);
+    if (n_elems > (int64_t) std::numeric_limits<int>::max() ||
+        !rs_type_supports_f32_roundtrip(dst_type, (uint32_t) n_elems) ||
+        !traits || !traits->from_float_ref || !traits->to_float || traits->blck_size <= 0 || (n_elems % traits->blck_size) != 0) {
+        return false;
+    }
+    if (!llama_memory_validate_quant_f32_blocks(dst_type, src, n_elems)) {
+        return false;
+    }
+    const size_t row_bytes = ggml_row_size(dst_type, n_elems);
+    std::vector<uint8_t> dst(row_bytes);
+    traits->from_float_ref(src, dst.data(), n_elems);
+    if (!ggml_validate_row_data(dst_type, dst.data(), row_bytes)) {
+        return false;
+    }
+    std::vector<float> check((size_t) n_elems);
+    traits->to_float(dst.data(), check.data(), n_elems);
+    for (int64_t i = 0; i < n_elems; ++i) {
+        if (!std::isfinite(check[(size_t) i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void rs_pack_conv_state_f32(
+        const float * src,
+        uint32_t n_elems,
+        uint32_t n_taps,
+        uint32_t dim,
+        int64_t ne0,
+        bool replay,
+        std::vector<float> & out) {
+    out.assign((size_t) ne0, 0.0f);
+    if (!replay) {
+        // Canonical [n_taps, dim] -> ggml [dim, n_taps] (tap fastest)
+        for (uint32_t tap = 0; tap < n_taps; ++tap) {
+            for (uint32_t ch = 0; ch < dim; ++ch) {
+                out[(size_t) ch * n_taps + tap] = src[(size_t) tap * dim + ch];
+            }
+        }
+    } else {
+        // rs_replay stores [n_taps + n_pend, dim] (channel fastest); trailing n_pend rows stay zero
+        std::memcpy(out.data(), src, (size_t) n_elems * sizeof(float));
+    }
+}
+
+static bool rs_convert_from_f32(
+        ggml_type dst_type,
+        const float * src,
+        uint8_t * dst,
+        int64_t n_elems,
+        bool prevalidated = false) {
+    if (!src || !dst || n_elems <= 0) {
+        return false;
+    }
+    if (!prevalidated) {
+        for (int64_t i = 0; i < n_elems; ++i) {
+            if (!std::isfinite(src[i])) {
+                return false;
+            }
+        }
+    }
+    if (dst_type == GGML_TYPE_F32) {
+        std::memcpy(dst, src, (size_t) n_elems * sizeof(float));
+        return true;
+    }
+    if (dst_type == GGML_TYPE_F16) {
+        auto * dst_f16 = reinterpret_cast<ggml_fp16_t *>(dst);
+        ggml_fp32_to_fp16_row(src, dst_f16, n_elems);
+        if (!prevalidated) {
+            for (int64_t i = 0; i < n_elems; ++i) {
+                if ((dst_f16[i] & 0x7C00u) == 0x7C00u) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if (dst_type == GGML_TYPE_BF16) {
+        auto * dst_bf16 = reinterpret_cast<ggml_bf16_t *>(dst);
+        ggml_fp32_to_bf16_row(src, dst_bf16, n_elems);
+        if (!prevalidated) {
+            for (int64_t i = 0; i < n_elems; ++i) {
+                if ((dst_bf16[i].bits & 0x7F80u) == 0x7F80u) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(dst_type);
+    if (n_elems > (int64_t) std::numeric_limits<int>::max() ||
+        !rs_type_supports_f32_roundtrip(dst_type, (uint32_t) n_elems) ||
+        !traits || !traits->from_float_ref || !traits->to_float || traits->blck_size <= 0 || (n_elems % traits->blck_size) != 0) {
+        return false;
+    }
+    if (prevalidated) {
+        traits->from_float_ref(src, dst, n_elems);
+        return true;
+    }
+    if (!llama_memory_validate_quant_f32_blocks(dst_type, src, n_elems)) {
+        return false;
+    }
+    const size_t row_bytes = ggml_row_size(dst_type, n_elems);
+    traits->from_float_ref(src, dst, n_elems);
+    if (!ggml_validate_row_data(dst_type, dst, row_bytes)) {
+        return false;
+    }
+    std::vector<float> check((size_t) n_elems);
+    traits->to_float(dst, check.data(), n_elems);
+    for (int64_t i = 0; i < n_elems; ++i) {
+        if (!std::isfinite(check[(size_t) i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool rs_convert_to_f32(ggml_type src_type, const uint8_t * src, float * dst, int64_t n_elems) {
+    if (!src || !dst || n_elems <= 0) {
+        return false;
+    }
+    if (src_type == GGML_TYPE_F32) {
+        std::memcpy(dst, src, (size_t) n_elems * sizeof(float));
+        return true;
+    }
+    if (src_type == GGML_TYPE_F16) {
+        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(src), dst, n_elems);
+        return true;
+    }
+    if (src_type == GGML_TYPE_BF16) {
+        ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(src), dst, n_elems);
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(src_type);
+    if (!traits || !traits->to_float || traits->blck_size <= 0 || (n_elems % traits->blck_size) != 0) {
+        return false;
+    }
+    traits->to_float(src, dst, n_elems);
+    return true;
+}
+
+bool llama_memory_recurrent::owns_layer(uint32_t il) const {
+    return il < r_l.size() && r_l[il] != nullptr && s_l[il] != nullptr;
+}
+
+uint32_t llama_memory_recurrent::get_n_layers() const {
+    uint32_t count = 0;
+    for (size_t il = 0; il < r_l.size(); ++il) {
+        if (r_l[il] != nullptr) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool llama_memory_recurrent::supports_hybrid_recurrent() const {
+    if (ctxs_bufs.no_alloc || size == 0 || n_seq_max == 0 || is_empty()) {
+        return false;
+    }
+    // Only canonical Mamba/Mamba2/GDN recurrent state layouts are supported here; fail closed on RWKV, ShortConv, CCA, KDA, MiniMax-LA, and Householder variants.
+    if (hparams.wkv_head_size != 0 ||
+        hparams.n_sconv_channels != 0 ||
+        hparams.n_shortconv_l_cache != 0 ||
+        hparams.n_cca_qk != 0 ||
+        hparams.n_embd_head_kda != 0 ||
+        hparams.n_embd_head_la != 0 ||
+        hparams.ssm_householder_count != 0) {
+        return false;
+    }
+
+    const uint32_t n_taps = hparams.ssm_d_conv > 1 ? hparams.ssm_d_conv - 1 : 0;
+    const uint32_t r_elems = hparams.n_embd_r();
+    const uint32_t s_elems = hparams.n_embd_s();
+    if (n_taps == 0 || r_elems == 0 || s_elems == 0 || (r_elems % n_taps) != 0) {
+        return false;
+    }
+    if (n_rs_seq >= std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    const uint32_t conv_dim = r_elems / n_taps;
+    const uint64_t n_pend64 = (uint64_t) n_rs_seq + 1u;
+    const uint64_t r_rows64 = (uint64_t) n_taps + n_pend64;
+    if (rs_replay && r_rows64 > std::numeric_limits<uint32_t>::max() / conv_dim) {
+        return false;
+    }
+    const uint64_t exp_r_ne0_u64 = rs_replay ? ((uint64_t) conv_dim * r_rows64) : (uint64_t) r_elems;
+    if (exp_r_ne0_u64 == 0u || exp_r_ne0_u64 > std::numeric_limits<uint32_t>::max() ||
+        exp_r_ne0_u64 > std::numeric_limits<size_t>::max() / sizeof(float)) {
+        return false;
+    }
+    const int64_t exp_r_ne0 = (int64_t) exp_r_ne0_u64;
+
+    const uint32_t p_elems = hparams.ple_conv_state();
+    uint32_t n_win_p = 0;
+    int64_t  exp_p_ne0 = 0;
+    if (p_elems > 0) {
+        if (hparams.ple_conv_kernel < 2 || hparams.ple_ngram_size == 0) {
+            return false;
+        }
+        const uint64_t n_win_p64 = (uint64_t) (hparams.ple_conv_kernel - 1) * (uint64_t) hparams.ple_ngram_size;
+        if (n_win_p64 == 0u || n_win_p64 > std::numeric_limits<uint32_t>::max() || (p_elems % (uint32_t) n_win_p64) != 0) {
+            return false;
+        }
+        n_win_p = (uint32_t) n_win_p64;
+        const uint32_t p_ch = p_elems / n_win_p;
+        const uint64_t p_rows64 = (uint64_t) n_win_p + n_pend64;
+        if (rs_replay && p_rows64 > std::numeric_limits<uint32_t>::max() / p_ch) {
+            return false;
+        }
+        const uint64_t exp_p_ne0_u64 = rs_replay ? ((uint64_t) p_ch * p_rows64) : (uint64_t) p_elems;
+        if (exp_p_ne0_u64 == 0u || exp_p_ne0_u64 > std::numeric_limits<uint32_t>::max() ||
+            exp_p_ne0_u64 > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            return false;
+        }
+        exp_p_ne0 = (int64_t) exp_p_ne0_u64;
+    }
+
+    uint32_t n_owned = 0;
+    for (size_t il = 0; il < r_l.size(); ++il) {
+        if (!r_l[il] && !s_l[il] && !p_l[il]) {
+            continue;
+        }
+        if (!r_l[il] || !s_l[il] || !r_l[il]->data || !s_l[il]->data) {
+            return false;
+        }
+        if (r_l[il]->ne[0] != exp_r_ne0 || s_l[il]->ne[0] != (int64_t) s_elems) {
+            return false;
+        }
+        if (ggml_needs_scale(r_l[il]->type) || ggml_needs_scale(s_l[il]->type)) {
+            return false;
+        }
+        if (!rs_type_supports_f32_roundtrip(r_l[il]->type, (uint32_t) exp_r_ne0) ||
+            !rs_type_supports_f32_roundtrip(r_l[il]->type, r_elems) ||
+            !rs_type_supports_f32_roundtrip(s_l[il]->type, s_elems)) {
+            return false;
+        }
+        if (rs_replay) {
+            if (!spk_l[il] || !spv_l[il] || !spgb_l[il] ||
+                !spk_l[il]->data || !spv_l[il]->data || !spgb_l[il]->data) {
+                return false;
+            }
+        }
+        if (p_l[il] != nullptr) {
+            if (p_elems == 0 || !p_l[il]->data || p_l[il]->ne[0] != exp_p_ne0 ||
+                ggml_needs_scale(p_l[il]->type) ||
+                !rs_type_supports_f32_roundtrip(p_l[il]->type, (uint32_t) exp_p_ne0) ||
+                !rs_type_supports_f32_roundtrip(p_l[il]->type, p_elems)) {
+                return false;
+            }
+        }
+        ++n_owned;
+    }
+
+    return n_owned > 0;
+}
+
+int32_t llama_memory_recurrent::validate_hybrid_inject(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_recurrent_layer_view * req_layers,
+        uint32_t n_layers) const {
+    hybrid_inject_validate_count.fetch_add(1u, std::memory_order_relaxed);
+    if (!supports_hybrid_recurrent()) {
+        LLAMA_LOG_ERROR("%s: recurrent memory does not support hybrid state injection\n", __func__);
+        return -1;
+    }
+    if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d (n_seq_max=%u, size=%u)\n", __func__, seq_id, n_seq_max, size);
+        return -1;
+    }
+    if (pos_offset != 0 || n_tokens == 0 || !req_layers) {
+        LLAMA_LOG_ERROR("%s: hybrid recurrent injection requires pos_offset==0, n_tokens>0, non-null layers (pos_offset=%d, n_tokens=%u)\n",
+                __func__, pos_offset, n_tokens);
+        return -1;
+    }
+    if ((int64_t) pos_offset + (int64_t) n_tokens > (int64_t) std::numeric_limits<llama_pos>::max()) {
+        return -1;
+    }
+    const uint32_t exp_n_layers = get_n_layers();
+    if (n_layers != exp_n_layers) {
+        LLAMA_LOG_ERROR("%s: recurrent layer count mismatch (%u != %u)\n", __func__, n_layers, exp_n_layers);
+        return -1;
+    }
+
+    // Check capacity BEFORE mutating state (preserve existing seq_id on -2)
+    const uint32_t free_cells = size - used;
+    uint32_t seq_exclusive = 0;
+    if (cells[seq_id].tail >= 0) {
+        const auto & c = cells[cells[seq_id].tail];
+        if (c.has_seq_id(seq_id) && c.seq_id.size() == 1) {
+            seq_exclusive = 1;
+        }
+    }
+    if (free_cells + seq_exclusive < 1) {
+        LLAMA_LOG_ERROR("%s: no free recurrent cell for seq_id=%d (used=%u, size=%u)\n", __func__, seq_id, used, size);
+        return -2;
+    }
+
+    const uint32_t exp_r_elems = hparams.n_embd_r();
+    const uint32_t exp_s_elems = hparams.n_embd_s();
+    const uint32_t exp_p_elems = hparams.ple_conv_state();
+    const uint32_t n_taps      = hparams.ssm_d_conv - 1;
+    const uint32_t conv_dim    = exp_r_elems / n_taps;
+    const uint32_t n_win_p     = exp_p_elems > 0 ? (hparams.ple_conv_kernel - 1) * hparams.ple_ngram_size : 0;
+    const uint32_t p_ch        = n_win_p > 0 ? exp_p_elems / n_win_p : 0;
+
+    constexpr size_t VAL_MIN_PARALLEL_BYTES = 4u * 1024u * 1024u;
+    constexpr size_t VAL_CHUNK_BYTES        = 1u * 1024u * 1024u;
+    constexpr size_t VAL_CHUNK_ELEMS        = VAL_CHUNK_BYTES / sizeof(float);
+
+    struct rs_val_task {
+        ggml_type     type;
+        const float * ptr;
+        int64_t       n_elems;
+        uint32_t      layer_idx;
+        const char *  field_name;
+        bool          conv_packed;
+        uint32_t      src_elems;
+        uint32_t      n_taps;
+        uint32_t      dim;
+    };
+    std::vector<rs_val_task> val_tasks;
+    val_tasks.reserve((size_t) n_layers * 2u);
+    size_t total_val_bytes = 0u;
+
+    auto add_val_bytes = [&](size_t nb) {
+        total_val_bytes = (nb > std::numeric_limits<size_t>::max() - total_val_bytes)
+                ? std::numeric_limits<size_t>::max()
+                : (total_val_bytes + nb);
+    };
+
+    auto enqueue_rs_val = [&](ggml_type type, const float * ptr, uint32_t n_elems, uint32_t il, const char * field_name) -> bool {
+        if (!ptr || n_elems == 0u || (size_t) n_elems > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            return false;
+        }
+        const size_t nb = (size_t) n_elems * sizeof(float);
+        size_t chunk_elems = VAL_CHUNK_ELEMS;
+        if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
+            if (!rs_type_supports_f32_roundtrip(type, n_elems)) {
+                return false;
+            }
+            const auto * traits = ggml_get_type_traits(type);
+            if (!traits || traits->blck_size <= 0) {
+                return false;
+            }
+            const size_t blck = (size_t) traits->blck_size;
+            chunk_elems = std::max<size_t>(blck, (VAL_CHUNK_ELEMS / blck) * blck);
+        }
+        for (size_t off = 0u; off < (size_t) n_elems; off += chunk_elems) {
+            const size_t cnt = std::min(chunk_elems, (size_t) n_elems - off);
+            val_tasks.push_back({ type, ptr + off, (int64_t) cnt, il, field_name, false, 0u, 0u, 0u });
+        }
+        add_val_bytes(nb);
+        return true;
+    };
+
+    // Quantized conv states (r_l / p_l) change block grouping under transpose (!rs_replay) or trailing zero-padding (rs_replay), so validate the exact Phase 2 packed layout in Phase 1.
+    auto enqueue_rs_conv_val = [&](ggml_type type, const float * ptr, uint32_t src_elems,
+                                   uint32_t taps, uint32_t dim, int64_t ne0, uint32_t il, const char * field_name) -> bool {
+        if (!ptr || src_elems == 0u || ne0 <= 0 ||
+            (uint64_t) ne0 < (uint64_t) src_elems ||
+            (size_t) src_elems > std::numeric_limits<size_t>::max() / sizeof(float) ||
+            (uint64_t) ne0 > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            return false;
+        }
+        if (type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) {
+            return enqueue_rs_val(type, ptr, src_elems, il, field_name);
+        }
+        if (ne0 > (int64_t) std::numeric_limits<int>::max() ||
+            !rs_type_supports_f32_roundtrip(type, (uint32_t) ne0)) {
+            return false;
+        }
+        val_tasks.push_back({ type, ptr, ne0, il, field_name, true, src_elems, taps, dim });
+        add_val_bytes((size_t) ne0 * sizeof(float));
+        return true;
+    };
+
+    std::unordered_set<uint32_t> seen_layers;
+    seen_layers.reserve(n_layers);
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        if (!owns_layer(lv.layer_idx)) {
+            LLAMA_LOG_ERROR("%s: layer %u is not an owned recurrent layer\n", __func__, lv.layer_idx);
+            return -1;
+        }
+        if (!seen_layers.insert(lv.layer_idx).second) {
+            LLAMA_LOG_ERROR("%s: duplicate recurrent layer %u\n", __func__, lv.layer_idx);
+            return -1;
+        }
+        const uint32_t il = lv.layer_idx;
+        if (lv.r_elems != exp_r_elems || lv.s_elems != exp_s_elems || !lv.r_f32 || !lv.s_f32) {
+            LLAMA_LOG_ERROR("%s: layer %u r/s geometry mismatch (r=%u/%u, s=%u/%u)\n",
+                    __func__, il, lv.r_elems, exp_r_elems, lv.s_elems, exp_s_elems);
+            return -1;
+        }
+        const bool has_ple_layer = (p_l[il] != nullptr);
+        if (has_ple_layer) {
+            if (lv.p_elems != exp_p_elems || !lv.p_f32) {
+                LLAMA_LOG_ERROR("%s: PLE layer %u requires p_f32 with p_elems==%u (got %u)\n",
+                        __func__, il, exp_p_elems, lv.p_elems);
+                return -1;
+            }
+        } else {
+            if (lv.p_elems != 0 || lv.p_f32 != nullptr) {
+                LLAMA_LOG_ERROR("%s: non-PLE layer %u must have p_elems==0 and p_f32==NULL\n", __func__, il);
+                return -1;
+            }
+        }
+
+        if (!enqueue_rs_conv_val(r_l[il]->type, lv.r_f32, exp_r_elems, n_taps, conv_dim, r_l[il]->ne[0], il, "r_f32")) {
+            LLAMA_LOG_ERROR("%s: non-finite or out-of-range r_f32 for layer %u\n", __func__, il);
+            return -1;
+        }
+        if (!enqueue_rs_val(s_l[il]->type, lv.s_f32, exp_s_elems, il, "s_f32")) {
+            LLAMA_LOG_ERROR("%s: non-finite or out-of-range s_f32 for layer %u\n", __func__, il);
+            return -1;
+        }
+        if (has_ple_layer && !enqueue_rs_conv_val(p_l[il]->type, lv.p_f32, exp_p_elems, n_win_p, p_ch, p_l[il]->ne[0], il, "p_f32")) {
+            LLAMA_LOG_ERROR("%s: non-finite or out-of-range p_f32 for layer %u\n", __func__, il);
+            return -1;
+        }
+    }
+
+    size_t first_fail = 0u;
+    const bool numeric_ok = llama_memory_parallel_for(
+            val_tasks.size(),
+            total_val_bytes,
+            VAL_MIN_PARALLEL_BYTES,
+            [&](size_t ti) -> bool {
+                const auto & tk = val_tasks[ti];
+                if (tk.conv_packed) {
+                    std::vector<float> work_f32;
+                    rs_pack_conv_state_f32(tk.ptr, tk.src_elems, tk.n_taps, tk.dim, tk.n_elems, rs_replay, work_f32);
+                    return rs_validate_f32_for_type(tk.type, work_f32.data(), tk.n_elems);
+                }
+                return rs_validate_f32_for_type(tk.type, tk.ptr, tk.n_elems);
+            },
+            &first_fail);
+    if (!numeric_ok) {
+        const auto & tk = val_tasks[first_fail];
+        LLAMA_LOG_ERROR("%s: non-finite or out-of-range %s for layer %u\n", __func__, tk.field_name, tk.layer_idx);
+        return -1;
+    }
+
+    return 0;
+}
+
+int32_t llama_memory_recurrent::reserve_hybrid_inject_scratch(
+        const llama_recurrent_layer_view * req_layers,
+        uint32_t n_layers) {
+    if (!req_layers) {
+        return -1;
+    }
+    const uint32_t s_elems = hparams.n_embd_s();
+    size_t max_work_elems    = 0u;
+    size_t max_staging_bytes = 0u;
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const uint32_t il = req_layers[i].layer_idx;
+        if (!owns_layer(il)) {
+            return -1;
+        }
+        if (r_l[il] != nullptr) {
+            max_work_elems    = std::max(max_work_elems, (size_t) r_l[il]->ne[0]);
+            max_staging_bytes = std::max(max_staging_bytes, r_l[il]->nb[1]);
+        }
+        if (s_l[il] != nullptr) {
+            max_staging_bytes = std::max(max_staging_bytes, ggml_row_size(s_l[il]->type, s_elems));
+        }
+        if (p_l[il] != nullptr) {
+            max_work_elems    = std::max(max_work_elems, (size_t) p_l[il]->ne[0]);
+            max_staging_bytes = std::max(max_staging_bytes, p_l[il]->nb[1]);
+        }
+    }
+    try {
+        inject_work_f32.reserve(max_work_elems);
+        inject_staging.reserve(max_staging_bytes);
+        inject_ubatch_pos.reserve(std::max<uint32_t>(1u, hparams.n_pos_per_embd()));
+    } catch (...) {
+        LLAMA_LOG_ERROR("%s: out of memory reserving recurrent injection scratch\n", __func__);
+        return -1;
+    }
+    return 0;
+}
+
+int32_t llama_memory_recurrent::seq_inject_hybrid(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_recurrent_layer_view * req_layers,
+        uint32_t n_layers,
+        llama_pinned_upload_ring * ext_uploader,
+        llama_inject_validation validation) {
+    if (validation != llama_inject_validation::PREVALIDATED) {
+        const int32_t vrc = validate_hybrid_inject(seq_id, pos_offset, n_tokens, req_layers, n_layers);
+        if (vrc != 0) {
+            return vrc;
+        }
+    }
+    GGML_ASSERT(seq_id >= 0 && (uint32_t) seq_id < n_seq_max && (uint32_t) seq_id < size);
+
+    const uint32_t n_taps   = hparams.ssm_d_conv - 1;
+    const uint32_t r_elems  = hparams.n_embd_r();
+    const uint32_t conv_dim = r_elems / n_taps;
+    const uint32_t s_elems  = hparams.n_embd_s();
+    const uint32_t p_elems  = hparams.ple_conv_state();
+    const uint32_t n_win_p  = p_elems > 0 ? (hparams.ple_conv_kernel - 1) * hparams.ple_ngram_size : 0;
+    const uint32_t p_ch     = n_win_p > 0 ? p_elems / n_win_p : 0;
+
+    // Ensure Phase 2 scratch & ubatch buffers are reserved BEFORE seq_rm() so ordinary OOM fails non-destructively.
+    if (reserve_hybrid_inject_scratch(req_layers, n_layers) != 0) {
+        return -1;
+    }
+    auto & work_f32 = inject_work_f32;
+    auto & staging  = inject_staging;
+
+    const uint32_t n_pos_pe = std::max<uint32_t>(1u, hparams.n_pos_per_embd());
+    const llama_pos last_pos = pos_offset + (llama_pos) n_tokens - 1;
+    inject_ubatch_pos.assign(n_pos_pe, last_pos);
+    llama_seq_id   seq_id_local  = seq_id;
+    int32_t        n_seq_id_arr  = 1;
+    llama_seq_id * seq_id_ptr    = &seq_id_local;
+    llama_ubatch   ubatch        = {};
+    ubatch.b_equal_seqs = 1u;
+    ubatch.n_tokens     = 1u;
+    ubatch.n_seq_tokens = 1u;
+    ubatch.n_seqs       = 1u;
+    ubatch.n_seqs_unq   = 1u;
+    ubatch.n_pos        = n_pos_pe;
+    ubatch.pos          = inject_ubatch_pos.data();
+    ubatch.n_seq_id     = &n_seq_id_arr;
+    ubatch.seq_id       = &seq_id_ptr;
+    ubatch.seq_id_unq   = &seq_id_local;
+
+    seq_rm(seq_id, -1, -1);
+
+    if (!find_slot(ubatch)) {
+        LLAMA_LOG_ERROR("%s: failed to allocate recurrent cell for seq_id=%d\n", __func__, seq_id);
+        return -2;
+    }
+
+    const int32_t cell_id = cells[seq_id].tail;
+    if (cell_id < 0 || (uint32_t) cell_id >= size || !cells[cell_id].has_seq_id(seq_id)) {
+        LLAMA_LOG_ERROR("%s: allocated recurrent tail invalid for seq_id=%d\n", __func__, seq_id);
+        seq_rm(seq_id, -1, -1);
+        return -1;
+    }
+
+    // Keep restored state across subsequent decodes with zero pending rollback/replay state
+    cells[cell_id].pos     = last_pos;
+    cells[cell_id].src     = cell_id;
+    cells[cell_id].src0    = cell_id;
+    cells[cell_id].rs_max  = 0;
+    cells[cell_id].rs_pend = 0;
+    cells[cell_id].rs_rep  = 0;
+    if (n_rs_seq != 0) {
+        set_rs_idx(seq_id, 0);
+    }
+
+    llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
+    if (!ext_uploader) {
+        ring.reset_batch_stats();
+    }
+
+    bool committed = false;
+    struct rollback_guard {
+        llama_memory_recurrent   * self;
+        llama_pinned_upload_ring * ring;
+        llama_seq_id               seq_id;
+        uint32_t                   cell_id;
+        bool                     & committed;
+        ~rollback_guard() noexcept {
+            if (!committed) {
+                ring->abort_and_sync();
+                try {
+                    self->state_clear(seq_id, cell_id, 1);
+                } catch (...) {
+                }
+            }
+        }
+    } guard { this, &ring, seq_id, (uint32_t) cell_id, committed };
+
+    auto upload_rs_f32 = [&](ggml_tensor * dst_tensor, const float * src_f32, int64_t n_el, size_t row_bytes) -> bool {
+        const size_t dst_off = (size_t) cell_id * row_bytes;
+        ggml_backend_t async_backend = nullptr;
+        if (void * pinned = ring.try_begin_stage(dst_tensor, row_bytes, async_backend)) {
+            if (!rs_convert_from_f32(dst_tensor->type, src_f32, static_cast<uint8_t *>(pinned), n_el, /*prevalidated=*/true)) {
+                return false;
+            }
+            ring.commit_staged_1d(async_backend, dst_tensor, pinned, dst_off, row_bytes);
+            return true;
+        }
+        staging.resize(row_bytes);
+        if (!rs_convert_from_f32(dst_tensor->type, src_f32, staging.data(), n_el, /*prevalidated=*/true)) {
+            return false;
+        }
+        ring.upload_1d(dst_tensor, staging.data(), dst_off, row_bytes);
+        return true;
+    };
+
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        const uint32_t il = lv.layer_idx;
+
+        // 1. Write conv state r_l[il]
+        ggml_tensor * r_tensor = r_l[il];
+        const int64_t r_ne0 = r_tensor->ne[0];
+        rs_pack_conv_state_f32(lv.r_f32, r_elems, n_taps, conv_dim, r_ne0, rs_replay, work_f32);
+        if (!upload_rs_f32(r_tensor, work_f32.data(), r_ne0, r_tensor->nb[1])) {
+            return -1;
+        }
+
+        // 2. Write recurrent state s_l[il]
+        ggml_tensor * s_tensor = s_l[il];
+        const size_t s_row_bytes = ggml_row_size(s_tensor->type, s_elems);
+        if (!upload_rs_f32(s_tensor, lv.s_f32, s_elems, s_row_bytes)) {
+            return -1;
+        }
+
+        // 3. Write PLE conv state p_l[il] if present
+        if (p_l[il] != nullptr) {
+            ggml_tensor * p_tensor = p_l[il];
+            const int64_t p_ne0 = p_tensor->ne[0];
+            rs_pack_conv_state_f32(lv.p_f32, p_elems, n_win_p, p_ch, p_ne0, rs_replay, work_f32);
+            if (!upload_rs_f32(p_tensor, work_f32.data(), p_ne0, p_tensor->nb[1])) {
+                return -1;
+            }
+        }
+
+        // 4. Zero rs_replay pending GDN input buffers for cell_id asynchronously
+        if (rs_replay) {
+            for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
+                if (t != nullptr) {
+                    const size_t size_row = t->nb[1];
+                    ring.upload_zeros(t, (size_t) cell_id * size_row, size_row);
+                }
+            }
+        }
+    }
+
+    if (!ext_uploader) {
+        ring.finish();
+    }
+
+    committed = true;
+    return 0;
+}
+
+static ggml_backend_buffer_type_t rs_tensor_buft(const ggml_tensor * t) {
+    if (!t) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    return buf ? ggml_backend_buffer_get_type(buf) : nullptr;
+}
+
+std::unique_ptr<llama_recr_hydrated_part> llama_memory_recurrent::capture_hydrated_part(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens) const {
+    if (!supports_hybrid_recurrent() || seq_id < 0 || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size ||
+        pos_offset != 0 || n_tokens == 0) {
+        return nullptr;
+    }
+    const int32_t cell_id = cells[seq_id].tail;
+    if (cell_id < 0 || (uint32_t) cell_id >= size || !cells[cell_id].has_seq_id(seq_id)) {
+        return nullptr;
+    }
+    const auto & cell = cells[cell_id];
+    const llama_pos expected_last_pos = pos_offset + (llama_pos) n_tokens - 1;
+    if (cell.pos != expected_last_pos || (rs_replay && cell.rs_pend != 0)) {
+        return nullptr;
+    }
+
+    const uint32_t rs_plane = (n_rs_seq != 0 && !rs_replay) ? rs_idx[seq_id] : 0u;
+    const uint32_t base_row = cell.src >= 0 ? (uint32_t) cell.src : (uint32_t) cell_id;
+    const uint32_t data_row = rs_plane * size + base_row;
+    const uint32_t s_elems  = hparams.n_embd_s();
+
+    auto part = std::make_unique<llama_recr_hydrated_part>();
+    part->n_tokens   = n_tokens;
+    part->pos_offset = pos_offset;
+    part->rs_replay  = rs_replay;
+
+    std::map<ggml_backend_buffer_type_t, size_t> buft_counts;
+    const uint32_t n_layer = hparams.n_layer();
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (!owns_layer(il)) {
+            continue;
+        }
+        auto * rt = r_l[il];
+        auto * st = s_l[il];
+        auto * pt = p_l[il];
+        auto * br = rs_tensor_buft(rt);
+        auto * bs = rs_tensor_buft(st);
+        auto * bp = pt ? rs_tensor_buft(pt) : nullptr;
+        if (!br || !bs || (pt && !bp)) {
+            return nullptr;
+        }
+        llama_recr_hydrated_layer hl = {};
+        hl.layer_idx = il;
+        hl.type_r    = rt->type;
+        hl.type_s    = st->type;
+        hl.type_p    = pt ? pt->type : GGML_TYPE_F32;
+        hl.r_ne0     = rt->ne[0];
+        hl.s_elems   = s_elems;
+        hl.p_ne0     = pt ? pt->ne[0] : 0;
+        hl.buft_r    = br;
+        hl.buft_s    = bs;
+        hl.buft_p    = bp;
+        part->layers.push_back(hl);
+        buft_counts[br] += 1u;
+        buft_counts[bs] += 1u;
+        if (pt) {
+            buft_counts[bp] += 1u;
+        }
+    }
+    if (part->layers.empty()) {
+        return nullptr;
+    }
+
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+    for (const auto & [buft, cnt] : buft_counts) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ cnt * ggml_tensor_overhead() + 4096u,
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            return nullptr;
+        }
+        ctx_map.emplace(buft, std::move(ctx));
+    }
+
+    size_t n_copy_pairs = 0;
+    for (auto & hl : part->layers) {
+        hl.r_tensor = ggml_new_tensor_1d(ctx_map.at(hl.buft_r).get(), hl.type_r, hl.r_ne0);
+        hl.s_tensor = ggml_new_tensor_1d(ctx_map.at(hl.buft_s).get(), hl.type_s, (int64_t) hl.s_elems);
+        if (!hl.r_tensor || !hl.s_tensor) {
+            return nullptr;
+        }
+        n_copy_pairs += 2u;
+        if (hl.buft_p) {
+            hl.p_tensor = ggml_new_tensor_1d(ctx_map.at(hl.buft_p).get(), hl.type_p, hl.p_ne0);
+            if (!hl.p_tensor) {
+                return nullptr;
+            }
+            n_copy_pairs += 1u;
+        }
+    }
+
+    for (auto & [buft, ctx] : ctx_map) {
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        if (!buf) {
+            return nullptr;
+        }
+        part->nbytes += ggml_backend_buffer_get_size(buf.get());
+        part->bufs.emplace_back(std::move(ctx), std::move(buf));
+    }
+
+    ggml_init_params vparams = {
+        /*.mem_size   =*/ (n_copy_pairs + 4u) * ggml_tensor_overhead() + 4096u,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr view_ctx(ggml_init(vparams));
+    if (!view_ctx) {
+        return nullptr;
+    }
+
+    std::vector<const ggml_tensor *> srcs;
+    std::vector<ggml_tensor *>       dsts;
+    srcs.reserve(n_copy_pairs);
+    dsts.reserve(n_copy_pairs);
+
+    for (auto & hl : part->layers) {
+        const uint32_t il = hl.layer_idx;
+        ggml_tensor * rv = ggml_view_1d(view_ctx.get(), r_l[il], hl.r_ne0, (size_t) data_row * r_l[il]->nb[1]);
+        ggml_tensor * sv = ggml_view_1d(view_ctx.get(), s_l[il], (int64_t) hl.s_elems,
+                (size_t) data_row * ggml_row_size(s_l[il]->type, hl.s_elems));
+        if (!rv || !sv || ggml_backend_view_init(rv) != GGML_STATUS_SUCCESS || ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS) {
+            return nullptr;
+        }
+        srcs.push_back(rv);
+        dsts.push_back(hl.r_tensor);
+        srcs.push_back(sv);
+        dsts.push_back(hl.s_tensor);
+
+        if (hl.p_tensor) {
+            ggml_tensor * pv = ggml_view_1d(view_ctx.get(), p_l[il], hl.p_ne0, (size_t) data_row * p_l[il]->nb[1]);
+            if (!pv || ggml_backend_view_init(pv) != GGML_STATUS_SUCCESS) {
+                return nullptr;
+            }
+            srcs.push_back(pv);
+            dsts.push_back(hl.p_tensor);
+        }
+    }
+
+    if (!srcs.empty()) {
+        llama_memory_copy_tensors_n(srcs.data(), dsts.data(), srcs.size());
+    }
+    return part;
+}
+
+int32_t llama_memory_recurrent::validate_restore_hydrated_part(
+        llama_seq_id seq_id,
+        const llama_recr_hydrated_part & part) const {
+    if (!supports_hybrid_recurrent() || seq_id < 0 || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size) {
+        return -1;
+    }
+    if (part.pos_offset != 0 || part.n_tokens == 0 || part.rs_replay != rs_replay || part.layers.size() != get_n_layers()) {
+        return -1;
+    }
+
+    uint32_t free_cells = size - used;
+    const int32_t cur_tail = cells[seq_id].tail;
+    if (cur_tail >= 0 && (uint32_t) cur_tail < size &&
+        cells[cur_tail].has_seq_id(seq_id) && cells[cur_tail].seq_id.size() == 1) {
+        ++free_cells;
+    }
+    if (free_cells == 0) {
+        return -2;
+    }
+
+    for (const auto & hl : part.layers) {
+        const uint32_t il = hl.layer_idx;
+        if (!owns_layer(il) || !hl.r_tensor || !hl.s_tensor) {
+            return -1;
+        }
+        if (r_l[il]->type != hl.type_r || r_l[il]->ne[0] != hl.r_ne0 || rs_tensor_buft(r_l[il]) != hl.buft_r ||
+            s_l[il]->type != hl.type_s || hparams.n_embd_s() != hl.s_elems || rs_tensor_buft(s_l[il]) != hl.buft_s) {
+            return -1;
+        }
+        if ((p_l[il] != nullptr) != (hl.p_tensor != nullptr)) {
+            return -1;
+        }
+        if (p_l[il] != nullptr && (p_l[il]->type != hl.type_p || p_l[il]->ne[0] != hl.p_ne0 || rs_tensor_buft(p_l[il]) != hl.buft_p)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int32_t llama_memory_recurrent::restore_hydrated_part(
+        llama_seq_id seq_id,
+        const llama_recr_hydrated_part & part,
+        bool prevalidated,
+        llama_pinned_upload_ring * ext_uploader) {
+    if (!prevalidated) {
+        const int32_t vrc = validate_restore_hydrated_part(seq_id, part);
+        if (vrc != 0) {
+            return vrc;
+        }
+    }
+
+    seq_rm(seq_id, -1, -1);
+
+    const uint32_t n_pos_pe = hparams.n_pos_per_embd();
+    llama_batch_allocr balloc(n_pos_pe);
+    llama_ubatch ubatch = balloc.ubatch_reserve(1, 1);
+    const llama_pos last_pos = part.pos_offset + (llama_pos) part.n_tokens - 1;
+    ubatch.seq_id_unq[0] = seq_id;
+    for (uint32_t sec = 0; sec < n_pos_pe; ++sec) {
+        ubatch.pos[sec] = last_pos;
+    }
+    ubatch.n_seq_id[0] = 1;
+    ubatch.seq_id[0]   = &seq_id;
+
+    if (!find_slot(ubatch)) {
+        return -2;
+    }
+
+    const int32_t cell_id = cells[seq_id].tail;
+    if (cell_id < 0 || (uint32_t) cell_id >= size || !cells[cell_id].has_seq_id(seq_id)) {
+        seq_rm(seq_id, -1, -1);
+        return -1;
+    }
+
+    cells[cell_id].pos     = last_pos;
+    cells[cell_id].src     = cell_id;
+    cells[cell_id].src0    = cell_id;
+    cells[cell_id].rs_max  = 0;
+    cells[cell_id].rs_pend = 0;
+    cells[cell_id].rs_rep  = 0;
+    if (n_rs_seq != 0) {
+        set_rs_idx(seq_id, 0);
+    }
+
+    llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
+    if (!ext_uploader) {
+        ring.reset_batch_stats();
+    }
+
+    bool committed = false;
+    struct rollback_guard {
+        llama_memory_recurrent   * self;
+        llama_pinned_upload_ring * ring;
+        llama_seq_id               seq_id;
+        uint32_t                   cell_id;
+        bool                     & committed;
+        ~rollback_guard() noexcept {
+            if (!committed) {
+                ring->abort_and_sync();
+                try {
+                    self->state_clear(seq_id, cell_id, 1);
+                } catch (...) {
+                }
+            }
+        }
+    } guard { this, &ring, seq_id, (uint32_t) cell_id, committed };
+
+    size_t n_copy_pairs = 0;
+    for (const auto & hl : part.layers) {
+        n_copy_pairs += hl.p_tensor ? 3u : 2u;
+    }
+
+    ggml_init_params vparams = {
+        /*.mem_size   =*/ (n_copy_pairs + 4u) * ggml_tensor_overhead() + 4096u,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr view_ctx(ggml_init(vparams));
+    if (!view_ctx) {
+        return -1;
+    }
+
+    std::vector<const ggml_tensor *> srcs;
+    std::vector<ggml_tensor *>       dsts;
+    srcs.reserve(n_copy_pairs);
+    dsts.reserve(n_copy_pairs);
+
+    for (const auto & hl : part.layers) {
+        const uint32_t il = hl.layer_idx;
+        ggml_tensor * rv = ggml_view_1d(view_ctx.get(), r_l[il], hl.r_ne0, (size_t) cell_id * r_l[il]->nb[1]);
+        ggml_tensor * sv = ggml_view_1d(view_ctx.get(), s_l[il], (int64_t) hl.s_elems,
+                (size_t) cell_id * ggml_row_size(s_l[il]->type, hl.s_elems));
+        if (!rv || !sv || ggml_backend_view_init(rv) != GGML_STATUS_SUCCESS || ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS) {
+            return -1;
+        }
+        srcs.push_back(hl.r_tensor);
+        dsts.push_back(rv);
+        srcs.push_back(hl.s_tensor);
+        dsts.push_back(sv);
+
+        if (hl.p_tensor) {
+            ggml_tensor * pv = ggml_view_1d(view_ctx.get(), p_l[il], hl.p_ne0, (size_t) cell_id * p_l[il]->nb[1]);
+            if (!pv || ggml_backend_view_init(pv) != GGML_STATUS_SUCCESS) {
+                return -1;
+            }
+            srcs.push_back(hl.p_tensor);
+            dsts.push_back(pv);
+        }
+
+        if (rs_replay) {
+            for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
+                if (t != nullptr) {
+                    const size_t size_row = t->nb[1];
+                    ring.upload_zeros(t, (size_t) cell_id * size_row, size_row);
+                }
+            }
+        }
+    }
+
+    if (!srcs.empty()) {
+        llama_memory_copy_tensors_n(srcs.data(), dsts.data(), srcs.size());
+    }
+    if (rs_replay && !ext_uploader) {
+        ring.finish();
+    }
+
+    committed = true;
+    return 0;
+}
+
+llama_memory_recurrent::~llama_memory_recurrent() noexcept {
+    uploader.abort_and_sync();
+    downloader.abort_and_sync();
+    if (uploader.has_unconfirmed_dma() || downloader.has_unconfirmed_dma()) {
+        release_device_buffers_for_unconfirmed_dma();
+    }
+}
+
+void llama_memory_recurrent::release_device_buffers_for_unconfirmed_dma() noexcept {
+    ctxs_bufs.release_all_buffers();
+}
+
+int32_t llama_memory_recurrent::validate_hybrid_extract(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_recurrent_layer_mut_view * req_layers,
+        uint32_t n_layers,
+        uint32_t * out_data_row,
+        std::vector<llama_memory_byte_range> * out_dst_ranges) const {
+    if (!supports_hybrid_recurrent()) {
+        LLAMA_LOG_ERROR("%s: recurrent memory does not support hybrid state extraction\n", __func__);
+        return -1;
+    }
+    if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size) {
+        return -1;
+    }
+    if (pos_start != 0 || n_tokens == 0 || !req_layers || n_layers == 0) {
+        LLAMA_LOG_ERROR("%s: hybrid recurrent extraction requires pos_start==0, n_tokens>0, non-empty layers\n", __func__);
+        return -1;
+    }
+    if ((int64_t) pos_start + (int64_t) n_tokens > (int64_t) std::numeric_limits<llama_pos>::max()) {
+        return -1;
+    }
+
+    const int32_t cell_id = cells[seq_id].tail;
+    if (cell_id < 0 || (uint32_t) cell_id >= size || !cells[cell_id].has_seq_id(seq_id)) {
+        LLAMA_LOG_ERROR("%s: no active recurrent state for seq_id=%d\n", __func__, seq_id);
+        return -1;
+    }
+    const auto & cell = cells[cell_id];
+    const llama_pos expected_last_pos = pos_start + (llama_pos) n_tokens - 1;
+    if (cell.pos != expected_last_pos) {
+        LLAMA_LOG_ERROR("%s: recurrent state position mismatch for seq_id=%d (have %d, need %d)\n",
+                __func__, seq_id, cell.pos, expected_last_pos);
+        return -1;
+    }
+    if (rs_replay && cell.rs_pend != 0) {
+        LLAMA_LOG_ERROR("%s: cannot extract recurrent state for seq_id=%d while %u rs_replay tokens are uncommitted\n",
+                __func__, seq_id, cell.rs_pend);
+        return -1;
+    }
+
+    const uint32_t rs_plane = (n_rs_seq != 0 && !rs_replay) ? rs_idx[seq_id] : 0u;
+    const uint32_t base_row = cell.src >= 0 ? (uint32_t) cell.src : (uint32_t) cell_id;
+    const uint32_t data_row = rs_plane * size + base_row;
+
+    const uint32_t exp_r_elems = hparams.n_embd_r();
+    const uint32_t exp_s_elems = hparams.n_embd_s();
+    const uint32_t exp_p_elems = hparams.ple_conv_state();
+    if ((size_t) exp_r_elems > std::numeric_limits<size_t>::max() / sizeof(float) ||
+        (size_t) exp_s_elems > std::numeric_limits<size_t>::max() / sizeof(float) ||
+        (size_t) exp_p_elems > std::numeric_limits<size_t>::max() / sizeof(float)) {
+        return -1;
+    }
+    const size_t exp_r_bytes = (size_t) exp_r_elems * sizeof(float);
+    const size_t exp_s_bytes = (size_t) exp_s_elems * sizeof(float);
+    const size_t exp_p_bytes = (size_t) exp_p_elems * sizeof(float);
+
+    std::vector<llama_memory_byte_range> local_ranges;
+    auto & dst_ranges = out_dst_ranges ? *out_dst_ranges : local_ranges;
+    if (!out_dst_ranges) {
+        dst_ranges.reserve(std::min<size_t>(n_layers, 256u) * 3u);
+    }
+
+    std::unordered_set<uint32_t> seen_layers;
+    seen_layers.reserve(std::min<size_t>(n_layers, 256u));
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        if (!owns_layer(lv.layer_idx)) {
+            return -1;
+        }
+        if (!seen_layers.insert(lv.layer_idx).second) {
+            return -1;
+        }
+        const uint32_t il = lv.layer_idx;
+        if (lv.r_elems != exp_r_elems || lv.s_elems != exp_s_elems || !lv.r_f32 || !lv.s_f32) {
+            return -1;
+        }
+        if ((int64_t) data_row >= r_l[il]->ne[1] || (int64_t) data_row >= s_l[il]->ne[1]) {
+            return -1;
+        }
+        if (!llama_memory_append_writable_range(dst_ranges, lv.r_f32, exp_r_bytes) ||
+            !llama_memory_append_writable_range(dst_ranges, lv.s_f32, exp_s_bytes)) {
+            return -1;
+        }
+        const bool has_ple_layer = (p_l[il] != nullptr);
+        if (has_ple_layer) {
+            if (lv.p_elems != exp_p_elems || !lv.p_f32 || (int64_t) data_row >= p_l[il]->ne[1]) {
+                return -1;
+            }
+            if (!llama_memory_append_writable_range(dst_ranges, lv.p_f32, exp_p_bytes)) {
+                return -1;
+            }
+        } else {
+            if (lv.p_elems != 0 || lv.p_f32 != nullptr) {
+                return -1;
+            }
+        }
+    }
+    if (!out_dst_ranges && !llama_memory_ranges_pairwise_disjoint(dst_ranges)) {
+        LLAMA_LOG_ERROR("%s: overlapping caller recurrent output buffers are unsupported\n", __func__);
+        return -1;
+    }
+
+    if (out_data_row) {
+        *out_data_row = data_row;
+    }
+    return 0;
+}
+
+int32_t llama_memory_recurrent::seq_extract_hybrid(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_recurrent_layer_mut_view * req_layers,
+        uint32_t n_layers,
+        llama_pinned_download_ring * ext_downloader) const {
+    uint32_t data_row = 0;
+    const int32_t vrc = validate_hybrid_extract(seq_id, pos_start, n_tokens, req_layers, n_layers, &data_row);
+    if (vrc != 0) {
+        return vrc;
+    }
+
+    const uint32_t n_taps   = hparams.ssm_d_conv - 1;
+    const uint32_t r_elems  = hparams.n_embd_r();
+    const uint32_t conv_dim = r_elems / n_taps;
+    const uint32_t s_elems  = hparams.n_embd_s();
+    const uint32_t p_elems  = hparams.ple_conv_state();
+    const uint32_t n_win_p  = p_elems > 0 ? (hparams.ple_conv_kernel - 1) * hparams.ple_ngram_size : 0;
+    const uint32_t p_ch     = n_win_p > 0 ? p_elems / n_win_p : 0;
+    const bool     replay   = rs_replay;
+
+    llama_pinned_download_ring & dl = ext_downloader ? *ext_downloader : downloader;
+    if (!ext_downloader) {
+        dl.reset_batch_stats();
+    }
+
+    bool committed = false;
+    struct dl_guard {
+        llama_pinned_download_ring * dl;
+        bool own;
+        bool & committed;
+        ~dl_guard() noexcept {
+            if (own && !committed) {
+                dl->abort_and_sync();
+            }
+        }
+    } guard { &dl, !ext_downloader, committed };
+
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        const uint32_t il = lv.layer_idx;
+
+        // 1. Read conv state r_l[il]
+        ggml_tensor * r_tensor = r_l[il];
+        const int64_t r_ne0 = r_tensor->ne[0];
+        const size_t  r_row_bytes = r_tensor->nb[1];
+        const ggml_type rt = r_tensor->type;
+        float * r_dst = lv.r_f32;
+        if (!dl.download_1d_tiled(
+                r_tensor,
+                (size_t) data_row * r_row_bytes,
+                r_row_bytes,
+                1u,
+                [rt, r_ne0, r_elems, n_taps, conv_dim, replay, r_dst](const uint8_t * src, size_t, size_t) -> bool {
+                    std::vector<float> work_f32((size_t) r_ne0);
+                    if (!rs_convert_to_f32(rt, src, work_f32.data(), r_ne0)) {
+                        return false;
+                    }
+                    if (!replay) {
+                        // ggml [conv_dim, n_taps] -> canonical [n_taps, conv_dim]
+                        for (uint32_t tap = 0; tap < n_taps; ++tap) {
+                            for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+                                r_dst[(size_t) tap * conv_dim + ch] = work_f32[(size_t) ch * n_taps + tap];
+                            }
+                        }
+                    } else {
+                        // rs_replay stores [n_taps + n_pend, conv_dim] (channel fastest); first n_taps rows are committed window
+                        std::memcpy(r_dst, work_f32.data(), (size_t) r_elems * sizeof(float));
+                    }
+                    return true;
+                })) {
+            return -1;
+        }
+
+        // 2. Read recurrent state s_l[il] (range-splittable in block-aligned units)
+        ggml_tensor * s_tensor = s_l[il];
+        const size_t s_row_bytes = ggml_row_size(s_tensor->type, s_elems);
+        const ggml_type st = s_tensor->type;
+        const size_t s_blck = (size_t) ggml_blck_size(st);
+        const size_t s_unit_bytes = ggml_type_size(st);
+        if (s_blck == 0u || s_unit_bytes == 0u || (s_elems % s_blck) != 0u) {
+            return -1;
+        }
+        const size_t s_n_units = (size_t) s_elems / s_blck;
+        if (s_n_units * s_unit_bytes != s_row_bytes) {
+            return -1;
+        }
+        float * s_dst = lv.s_f32;
+        if (!dl.download_1d_tiled(
+                s_tensor,
+                (size_t) data_row * s_row_bytes,
+                s_unit_bytes,
+                s_n_units,
+                [st, s_blck, s_dst](const uint8_t * tile_src, size_t u_start, size_t u_count) -> bool {
+                    return rs_convert_to_f32(st, tile_src, s_dst + u_start * s_blck, (int64_t) (u_count * s_blck));
+                })) {
+            return -1;
+        }
+
+        // 3. Read PLE conv state p_l[il] if present
+        if (p_l[il] != nullptr) {
+            ggml_tensor * p_tensor = p_l[il];
+            const int64_t p_ne0 = p_tensor->ne[0];
+            const size_t  p_row_bytes = p_tensor->nb[1];
+            const ggml_type pt = p_tensor->type;
+            float * p_dst = lv.p_f32;
+            if (!dl.download_1d_tiled(
+                    p_tensor,
+                    (size_t) data_row * p_row_bytes,
+                    p_row_bytes,
+                    1u,
+                    [pt, p_ne0, p_elems, n_win_p, p_ch, replay, p_dst](const uint8_t * src, size_t, size_t) -> bool {
+                        std::vector<float> work_f32((size_t) p_ne0);
+                        if (!rs_convert_to_f32(pt, src, work_f32.data(), p_ne0)) {
+                            return false;
+                        }
+                        if (!replay) {
+                            for (uint32_t tap = 0; tap < n_win_p; ++tap) {
+                                for (uint32_t ch = 0; ch < p_ch; ++ch) {
+                                    p_dst[(size_t) tap * p_ch + ch] = work_f32[(size_t) ch * n_win_p + tap];
+                                }
+                            }
+                        } else {
+                            std::memcpy(p_dst, work_f32.data(), (size_t) p_elems * sizeof(float));
+                        }
+                        return true;
+                    })) {
+                return -1;
+            }
+        }
+    }
+
+    if (!ext_downloader) {
+        if (!dl.finish()) {
+            return -1;
+        }
+    }
+
+    committed = true;
+    return 0;
+}
+
+void llama_memory_recurrent::clear_seq_state(llama_seq_id seq_id) {
+    if (seq_id == -1) {
+        clear(true);
+        return;
+    }
+    if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size) {
+        return;
+    }
+    const int32_t tail_id = cells[seq_id].tail;
+    if (tail_id >= 0 && (uint32_t) tail_id < size &&
+        cells[tail_id].has_seq_id(seq_id) && cells[tail_id].seq_id.size() == 1) {
+        state_clear(seq_id, (uint32_t) tail_id, 1);
+    } else {
+        seq_rm(seq_id, -1, -1);
     }
 }
 

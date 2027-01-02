@@ -2,6 +2,7 @@
 #include "http.h"
 #include "server-http.h"
 #include "server-common.h"
+#include "server-mongrelkv.h"
 #include "ui.h"
 
 #include <cpp-httplib/httplib.h>
@@ -264,6 +265,7 @@ bool server_http_context::init_listener(const common_params & params) {
     srv.reset(new httplib::Server());
 #endif
 
+    srv->set_payload_max_length(mongrelkv_http_payload_max_bytes());
     srv->set_default_headers({{"Server", "llama.cpp"}});
     // srv->set_logger(log_server_request); // TODO @ngxson : this is too spamy, no very useful; improve it in the future
     srv->set_exception_handler([](const httplib::Request &, httplib::Response & res, const std::exception_ptr & ep) {
@@ -838,7 +840,7 @@ void server_http_context::get(const std::string & path, const server_http_contex
 void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler) const {
     handlers.emplace(path, handler);
     auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
-        std::string body = req.body;
+        std::string body;
         std::map<std::string, uploaded_file> files;
 
         if (req.is_multipart_form_data()) {
@@ -866,6 +868,8 @@ void server_http_context::post(const std::string & path, const server_http_conte
                     file.content_type,
                 };
             }
+        } else {
+            body = req.body;
         }
 
         server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
@@ -873,7 +877,7 @@ void server_http_context::post(const std::string & path, const server_http_conte
             get_headers(req),
             req.path,
             build_query_string(req),
-            body,
+            std::move(body),
             std::move(files),
             req.is_connection_closed
         });

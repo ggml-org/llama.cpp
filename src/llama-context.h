@@ -81,6 +81,9 @@ struct llama_context {
     // return true if the memory was updated
     bool memory_update(bool optimize);
 
+    // tri-state variant: 1 = updated, 0 = no update needed, -1 = error
+    int32_t memory_update_status(bool optimize);
+
     enum llama_pooling_type pooling_type() const;
 
     float * get_logits();
@@ -630,3 +633,18 @@ private:
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
 };
+
+bool llama_resolve_rope_params_layer(
+        const llama_model   & model,
+        const llama_cparams & cparams,
+        int32_t               il,
+        float               * out_freq_base,
+        float               * out_freq_scale,
+        uint32_t            * out_n_rot,
+        int32_t             * out_n_offs,
+        int32_t             * out_rope_type,
+        float               * out_ext_factor,
+        bool                * out_has_k_norm_after_rope,
+        float               * out_factors,
+        uint32_t              max_factors,
+        uint32_t            * out_n_factors);

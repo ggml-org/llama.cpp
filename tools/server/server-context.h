@@ -28,6 +28,11 @@ struct server_context_meta {
     bool has_cap_chat;
     bool has_cap_tts;
     bool has_audio_stream; // realtime transcription, see mtmd_support_audio_stream()
+    bool supports_mongrel_kv;
+    bool supports_mongrel_kv_hybrid;
+    std::string mongrel_kv_format;
+    std::vector<uint16_t> mongrel_kv_attn_layers;
+    std::vector<uint16_t> mongrel_kv_recr_layers;
     std::vector<std::string> tts_voices; // predefined voices of the audio generation model
     json json_ui_settings;
     int slot_n_ctx;
@@ -144,6 +149,8 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    server_http_context::handler_t post_mongrelkv_pages;
+    server_http_context::handler_t delete_mongrelkv_page;
 
     // to be used in router mode
     json get_model_info() const;
@@ -184,3 +191,6 @@ private:
     // call right before sleep to update the cached responses
     void update_cached_responses(bool is_sleeping);
 };
+
+// Fail-closed validation rejecting active thinking/reasoning controls on MongrelKV requests.
+bool server_mongrelkv_check_thinking_disabled(const json & body, std::string & err);

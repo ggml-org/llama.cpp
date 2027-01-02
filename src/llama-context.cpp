@@ -1525,12 +1525,22 @@ llama_memory_t llama_context::get_memory() const {
 }
 
 bool llama_context::memory_update(bool optimize) {
+    return memory_update_status(optimize) > 0;
+}
+
+int32_t llama_context::memory_update_status(bool optimize) {
     if (!memory) {
-        return false;
+        return 0;
     }
+
+    bool update_ok = true;
 
     {
         const auto mctx = memory->init_update(this, optimize);
+        if (!mctx) {
+            LLAMA_LOG_ERROR("%s: failed to initialize memory update context\n", __func__);
+            return -1;
+        }
         switch (mctx->get_status()) {
             case LLAMA_MEMORY_STATUS_SUCCESS:
                 {
@@ -1539,13 +1549,13 @@ bool llama_context::memory_update(bool optimize) {
             case LLAMA_MEMORY_STATUS_NO_UPDATE:
                 {
                     // no updates need to be performed
-                    return false;
+                    return 0;
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
             case LLAMA_MEMORY_STATUS_FAILED_COMPUTE:
                 {
                     LLAMA_LOG_ERROR("%s: failed to prepare memory update\n", __func__);
-                    return false;
+                    return -1;
                 }
         }
 
@@ -1563,6 +1573,7 @@ bool llama_context::memory_update(bool optimize) {
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+            update_ok = false;
         }
     }
 
@@ -1586,6 +1597,7 @@ bool llama_context::memory_update(bool optimize) {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
+            update_ok = false;
         }
 
         // the memory module can raise its worst case with an update
@@ -1599,7 +1611,7 @@ bool llama_context::memory_update(bool optimize) {
         }
     }
 
-    return true;
+    return update_ok ? 1 : -1;
 }
 
 enum llama_pooling_type llama_context::pooling_type() const {
@@ -5786,6 +5798,17 @@ void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
 }
 
+int32_t llama_context_memory_update(llama_context * ctx, bool optimize) {
+    if (!ctx) {
+        return -1;
+    }
+    try {
+        return ctx->memory_update_status(optimize);
+    } catch (...) {
+        return -1;
+    }
+}
+
 float * llama_get_logits(llama_context * ctx) {
     ctx->synchronize();
 
@@ -6086,6 +6109,247 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     }
 
     return mem->get_can_shift();
+}
+
+bool llama_resolve_rope_params_layer(
+        const llama_model   & model,
+        const llama_cparams & cparams,
+        int32_t               il,
+        float               * out_freq_base,
+        float               * out_freq_scale,
+        uint32_t            * out_n_rot,
+        int32_t             * out_n_offs,
+        int32_t             * out_rope_type,
+        float               * out_ext_factor,
+        bool                * out_has_k_norm_after_rope,
+        float               * out_factors,
+        uint32_t              max_factors,
+        uint32_t            * out_n_factors) {
+    if (il < 0 || (uint32_t) il >= model.hparams.n_layer_all || (uint32_t) il >= model.layers.size()) {
+        return false;
+    }
+    const llama_rope_params rp = model.get_rope_params(cparams, il);
+    const bool is_nope =
+        !model.hparams.has_rope((uint32_t) il) ||
+        llama_model_rope_type(&model) == LLAMA_ROPE_TYPE_NONE ||
+        rp.type == LLAMA_ROPE_TYPE_NONE ||
+        rp.n_rot == 0;
+
+    // Validate rp.factors BEFORE mutating any caller output pointer so errors stay atomic.
+    uint32_t n_factors = 0;
+    if (!is_nope && rp.factors != nullptr) {
+        if (rp.factors->type != GGML_TYPE_F32 || rp.factors->ne[0] <= 0 ||
+            !rp.factors->buffer || !rp.factors->data) {
+            return false;
+        }
+        n_factors = (uint32_t) rp.factors->ne[0];
+        if (out_factors != nullptr && max_factors < n_factors) {
+            if (out_n_factors) {
+                *out_n_factors = n_factors;
+            }
+            return false;
+        }
+        if (out_factors != nullptr) {
+            ggml_backend_tensor_get(rp.factors, out_factors, 0, (size_t) n_factors * sizeof(float));
+        }
+    }
+
+    if (out_freq_base)             { *out_freq_base             = rp.freq_base;  }
+    if (out_freq_scale)            { *out_freq_scale            = rp.freq_scale; }
+    if (out_n_rot)                 { *out_n_rot                 = is_nope ? 0u : rp.n_rot; }
+    if (out_n_offs)                { *out_n_offs                = is_nope ? 0  : rp.n_offs; }
+    if (out_rope_type)             { *out_rope_type             = is_nope ? (int32_t) LLAMA_ROPE_TYPE_NONE : (int32_t) rp.type; }
+    if (out_ext_factor)            { *out_ext_factor            = is_nope ? 0.0f : rp.ext_factor; }
+    if (out_has_k_norm_after_rope) { *out_has_k_norm_after_rope = is_nope ? false : (rp.k_norm != nullptr); }
+    if (out_n_factors)             { *out_n_factors             = n_factors;     }
+    return true;
+}
+
+bool llama_context_get_rope_params_layer(
+        const struct llama_context * ctx,
+        int32_t                      il,
+        float                      * out_freq_base,
+        float                      * out_freq_scale,
+        uint32_t                   * out_n_rot,
+        int32_t                    * out_n_offs,
+        int32_t                    * out_rope_type,
+        float                      * out_ext_factor,
+        bool                       * out_has_k_norm_after_rope,
+        float                      * out_factors,
+        uint32_t                     max_factors,
+        uint32_t                   * out_n_factors) {
+    if (!ctx) {
+        return false;
+    }
+    return llama_resolve_rope_params_layer(
+            ctx->get_model(), ctx->get_cparams(), il,
+            out_freq_base, out_freq_scale, out_n_rot, out_n_offs, out_rope_type,
+            out_ext_factor, out_has_k_norm_after_rope,
+            out_factors, max_factors, out_n_factors);
+}
+
+bool llama_memory_supports_sparse_kv(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    try {
+        return mem->supports_sparse_kv();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool llama_memory_get_kv_layer_types(
+        llama_memory_t   mem,
+        uint32_t         layer_idx,
+        enum ggml_type * out_type_k,
+        enum ggml_type * out_type_v,
+        bool           * out_v_trans) {
+    if (!mem) {
+        return false;
+    }
+
+    try {
+        return mem->get_kv_layer_types(layer_idx, out_type_k, out_type_v, out_v_trans);
+    } catch (...) {
+        return false;
+    }
+}
+
+int32_t llama_memory_seq_inject_sparse_kv(
+        llama_memory_t                     mem,
+        llama_seq_id                       seq_id,
+        llama_pos                          pos_offset,
+        uint32_t                           n_tokens,
+        const struct llama_kv_layer_view * layers,
+        uint32_t                           n_layers) {
+    if (!mem) {
+        return -1;
+    }
+
+    try {
+        return mem->seq_inject_sparse_kv(seq_id, pos_offset, n_tokens, layers, n_layers);
+    } catch (...) {
+        return -1;
+    }
+}
+
+int32_t llama_memory_seq_extract_sparse_kv(
+        llama_memory_t                         mem,
+        llama_seq_id                           seq_id,
+        llama_pos                              pos_start,
+        uint32_t                               n_tokens,
+        const struct llama_kv_layer_mut_view * layers,
+        uint32_t                               n_layers) {
+    if (!mem) {
+        return -1;
+    }
+
+    try {
+        return mem->seq_extract_sparse_kv(seq_id, pos_start, n_tokens, layers, n_layers);
+    } catch (...) {
+        return -1;
+    }
+}
+
+bool llama_memory_supports_hybrid_state(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    try {
+        return mem->supports_hybrid_state();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool llama_memory_has_idx_cache(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    try {
+        return mem->has_idx_cache();
+    } catch (...) {
+        return false;
+    }
+}
+
+int32_t llama_memory_seq_inject_hybrid_state(
+        llama_memory_t                         mem,
+        llama_seq_id                           seq_id,
+        llama_pos                              pos_offset,
+        uint32_t                               n_tokens,
+        const struct llama_hybrid_state_view * state) {
+    if (!mem) {
+        return -1;
+    }
+
+    try {
+        return mem->seq_inject_hybrid_state(seq_id, pos_offset, n_tokens, state);
+    } catch (...) {
+        return -1;
+    }
+}
+
+int32_t llama_memory_seq_extract_hybrid_state(
+        llama_memory_t                             mem,
+        llama_seq_id                               seq_id,
+        llama_pos                                  pos_start,
+        uint32_t                                   n_tokens,
+        const struct llama_hybrid_state_mut_view * state) {
+    if (!mem) {
+        return -1;
+    }
+
+    try {
+        return mem->seq_extract_hybrid_state(seq_id, pos_start, n_tokens, state);
+    } catch (...) {
+        return -1;
+    }
+}
+
+struct llama_memory_hydrated_snapshot * llama_memory_seq_capture_hydrated_snapshot(
+        llama_memory_t mem,
+        llama_seq_id   seq_id,
+        llama_pos      pos_offset,
+        uint32_t       n_tokens) {
+    if (!mem) {
+        return nullptr;
+    }
+
+    try {
+        return mem->capture_hydrated_snapshot(seq_id, pos_offset, n_tokens).release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+size_t llama_memory_hydrated_snapshot_nbytes(
+        const struct llama_memory_hydrated_snapshot * snapshot) {
+    return snapshot ? snapshot->total_bytes : 0u;
+}
+
+int32_t llama_memory_seq_restore_hydrated_snapshot(
+        llama_memory_t                                mem,
+        llama_seq_id                                  seq_id,
+        const struct llama_memory_hydrated_snapshot * snapshot) {
+    if (!mem || !snapshot) {
+        return -1;
+    }
+
+    try {
+        return mem->restore_hydrated_snapshot(seq_id, *snapshot);
+    } catch (...) {
+        return -1;
+    }
+}
+
+void llama_memory_hydrated_snapshot_free(
+        struct llama_memory_hydrated_snapshot * snapshot) {
+    delete snapshot;
 }
 
 // llama state API

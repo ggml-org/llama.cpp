@@ -626,6 +626,52 @@ extern "C" {
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
 
+    // Per-layer attention / RoPE geometry helpers (returns 0 / false / -1 when layer is out of range)
+    LLAMA_API float    llama_model_rope_freq_base     (const struct llama_model * model, int32_t il);
+    // Copies layer's per-pair RoPE frequency factors (if present) into out_factors.
+    // Returns number of factors written (>0), 0 if layer uses uniform 1.0 factors, or -1 on error.
+    LLAMA_API int32_t  llama_model_rope_freq_factors  (const struct llama_model * model, int32_t il, float * out_factors, uint32_t max_factors);
+    // Returns the layer's rotary dimension count. Note: returns 0 both for out-of-range layers and for valid pure-NoPE layers (n_rot == 0); use llama_context_get_rope_params_layer() to distinguish.
+    LLAMA_API uint32_t llama_model_n_rot_layer        (const struct llama_model * model, int32_t il);
+    LLAMA_API uint32_t llama_model_n_head_kv_layer    (const struct llama_model * model, int32_t il);
+    LLAMA_API uint32_t llama_model_n_embd_head_k_layer(const struct llama_model * model, int32_t il);
+    LLAMA_API bool     llama_model_is_swa_layer       (const struct llama_model * model, int32_t il);
+    LLAMA_API bool     llama_model_has_kv_layer       (const struct llama_model * model, int32_t il);
+    LLAMA_API bool     llama_model_is_recurrent_layer (const struct llama_model * model, int32_t il);
+    LLAMA_API bool     llama_model_is_ple_layer       (const struct llama_model * model, int32_t il);
+    LLAMA_API bool     llama_model_is_mla             (const struct llama_model * model);
+
+    // Hybrid / recurrent / QSA indexer / PLE metadata helpers (returns 0 / false when absent or null)
+    LLAMA_API uint32_t llama_model_n_embd_r           (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_n_embd_s           (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ple_conv_state_size(const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ssm_d_conv         (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ssm_d_inner        (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ssm_d_state        (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ssm_dt_rank        (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ssm_n_group        (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_indexer_head_size  (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_indexer_kpool      (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_hc_mult            (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ple_ngram_size     (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ple_conv_kernel    (const struct llama_model * model);
+    LLAMA_API bool     llama_model_has_ple            (const struct llama_model * model);
+
+    // Query effective runtime RoPE parameters for layer `il` on `ctx` (including overrides, per-pair factors, and post-RoPE K-norm flag). Returns true on success; leaves outputs unchanged on failure except *out_n_factors on overflow.
+    LLAMA_API bool llama_context_get_rope_params_layer(
+            const struct llama_context * ctx,
+            int32_t                      il,
+            float                      * out_freq_base,
+            float                      * out_freq_scale,
+            uint32_t                   * out_n_rot,
+            int32_t                    * out_n_offs,
+            int32_t                    * out_rope_type,
+            float                      * out_ext_factor,
+            bool                       * out_has_k_norm_after_rope,
+            float                      * out_factors,
+            uint32_t                     max_factors,
+            uint32_t                   * out_n_factors);
+
     // Returns the number of classifier outputs (only valid for classifier models)
     // Undefined behavior for non-classifier models
     LLAMA_API uint32_t llama_model_n_cls_out(const struct llama_model * model);
@@ -863,6 +909,167 @@ extern "C" {
 
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
+
+    // External sparse-layer KV state injection / extraction
+    struct llama_kv_layer_view {
+        uint32_t       layer_idx;
+        uint32_t       n_kv_heads;
+        uint32_t       head_dim;
+        const float  * k_f32;      // [n_tokens * n_kv_heads * head_dim] row-major, post-RoPE (used when k_raw == NULL or incompatible)
+        const float  * v_f32;      // [n_tokens * n_kv_heads * head_dim] row-major (used when v_raw == NULL, v_trans, or incompatible)
+        const void   * k_raw;      // optional pre-staged native-type K buffer [n_tokens, row_size(k_raw_type, n_kv_heads * head_dim)]
+        const void   * v_raw;      // optional pre-staged native-type V buffer [n_tokens, row_size(v_raw_type, n_kv_heads * head_dim)]
+        enum ggml_type k_raw_type; // ggml_type of k_raw (must match cache K type; supported: F16, BF16, Q8_0)
+        enum ggml_type v_raw_type; // ggml_type of v_raw (must match cache V type; supported: F16, BF16, Q8_0; requires !v_trans)
+    };
+
+    struct llama_kv_layer_mut_view {
+        uint32_t layer_idx;
+        uint32_t n_kv_heads;
+        uint32_t head_dim;
+        float  * k_f32; // [n_tokens * n_kv_heads * head_dim] row-major, post-RoPE
+        float  * v_f32; // [n_tokens * n_kv_heads * head_dim] row-major
+    };
+
+    // Check if the memory supports external KV storage import/export
+    LLAMA_API bool llama_memory_supports_sparse_kv(llama_memory_t mem);
+
+    // Query the K/V storage ggml_type and whether V is transposed for a canonical KV-owning layer.
+    // Returns true on success (writing any non-null output pointers), false otherwise (leaving outputs unchanged).
+    LLAMA_API bool llama_memory_get_kv_layer_types(
+            llama_memory_t   mem,
+            uint32_t         layer_idx,
+            enum ggml_type * out_type_k,
+            enum ggml_type * out_type_v,
+            bool           * out_v_trans);
+
+    // Replace seq_id KV state at [pos_offset, pos_offset + n_tokens) with post-RoPE K/V tensors for canonical KV-owning layers; fails closed on pending ops or invalid inputs. Returns 0 on success, -2 if KV is full, or -1 on error.
+    LLAMA_API int32_t llama_memory_seq_inject_sparse_kv(
+            llama_memory_t                     mem,
+            llama_seq_id                       seq_id,
+            llama_pos                          pos_offset,
+            uint32_t                           n_tokens,
+            const struct llama_kv_layer_view * layers,
+            uint32_t                           n_layers);
+
+    // Extract stored K/V tensors for selected canonical KV-owning layers of seq_id at [pos_start, pos_start + n_tokens) into caller-owned f32 buffers; fails closed on pending ops. Returns 0 on success, negative on error.
+    LLAMA_API int32_t llama_memory_seq_extract_sparse_kv(
+            llama_memory_t                         mem,
+            llama_seq_id                           seq_id,
+            llama_pos                              pos_start,
+            uint32_t                               n_tokens,
+            const struct llama_kv_layer_mut_view * layers,
+            uint32_t                               n_layers);
+
+    // External hybrid (attention KV + recurrent SSM/GDN + optional QSA indexer + optional PLE token history) state injection / extraction.
+    struct llama_recurrent_layer_view {
+        uint32_t      layer_idx;
+        uint32_t      r_elems; // == llama_model_n_embd_r
+        uint32_t      s_elems; // == llama_model_n_embd_s
+        uint32_t      p_elems; // == llama_model_ple_conv_state_size if is_ple_layer, else 0
+        const float * r_f32;   // canonical [d_conv - 1, conv_dim] row-major (invariant to rs_replay)
+        const float * s_f32;   // Mamba2: [n_head, head_dim, d_state]; GDN: [num_v_heads (GGUF-tiled), dv, dk]
+        const float * p_f32;   // canonical [(ple_conv_k - 1) * ple_ngram, hc * n_embd] iff is_ple_layer, else NULL
+    };
+
+    struct llama_recurrent_layer_mut_view {
+        uint32_t layer_idx;
+        uint32_t r_elems;
+        uint32_t s_elems;
+        uint32_t p_elems;
+        float  * r_f32;
+        float  * s_f32;
+        float  * p_f32;
+    };
+
+    struct llama_idx_layer_view {
+        uint32_t      layer_idx;
+        uint32_t      idx_dim;    // == llama_model_indexer_head_size
+        uint32_t      kpool;      // == llama_model_indexer_kpool
+        uint32_t      n_pool;     // == n_tokens / kpool (if pooled_f32 != NULL, else 0)
+        const float * k_raw_f32;  // optional [n_tokens * idx_dim]
+        const float * ring_f32;   // optional [64 * idx_dim] (MHSP trailing ring: entry (pos & 63); used when k_raw_f32 == NULL)
+        const float * pooled_f32; // optional [n_pool * idx_dim] (if non-NULL, skips re-pooling; if NULL, k_raw_f32 required)
+    };
+
+    struct llama_idx_layer_mut_view {
+        uint32_t layer_idx;
+        uint32_t idx_dim;
+        uint32_t kpool;
+        uint32_t n_pool;
+        float  * k_raw_f32;
+        float  * ring_f32;
+        float  * pooled_f32;
+    };
+
+    struct llama_hybrid_state_view {
+        const struct llama_kv_layer_view        * kv_layers;
+        uint32_t                                  n_kv_layers;
+        const struct llama_recurrent_layer_view * recr_layers;
+        uint32_t                                  n_recr_layers;
+        const struct llama_idx_layer_view       * idx_layers;    // required iff llama_memory_has_idx_cache(mem)
+        uint32_t                                  n_idx_layers;
+        const llama_token                       * tok_hist;      // required (== n_tokens) iff llama_model_has_ple(model)
+        uint32_t                                  n_tok_hist;
+    };
+
+    struct llama_hybrid_state_mut_view {
+        const struct llama_kv_layer_mut_view        * kv_layers;
+        uint32_t                                      n_kv_layers;
+        const struct llama_recurrent_layer_mut_view * recr_layers;
+        uint32_t                                      n_recr_layers;
+        const struct llama_idx_layer_mut_view       * idx_layers;
+        uint32_t                                      n_idx_layers;
+        llama_token                                 * tok_hist;  // optional output [n_tokens]
+        uint32_t                                      n_tok_hist;
+    };
+
+    // Check if the memory is a hybrid memory that supports atomic hybrid state import/export
+    LLAMA_API bool llama_memory_supports_hybrid_state(llama_memory_t mem);
+
+    // Check if the memory carries an allocated QSA indexer cache (e.g. qwen4exp)
+    LLAMA_API bool llama_memory_has_idx_cache(llama_memory_t mem);
+
+    // Atomically replace seq_id hybrid memory state (attention KV, recurrent SSM/GDN, optional QSA indexer, optional PLE token history) at [pos_offset, pos_offset + n_tokens); requires pos_offset == 0 with recurrent layers. Returns 0 on success, -2 if full, or -1 on error.
+    LLAMA_API int32_t llama_memory_seq_inject_hybrid_state(
+            llama_memory_t                         mem,
+            llama_seq_id                           seq_id,
+            llama_pos                              pos_offset,
+            uint32_t                               n_tokens,
+            const struct llama_hybrid_state_view * state);
+
+    // Extract stored hybrid memory state for seq_id at [pos_start, pos_start + n_tokens) into caller-owned f32 and token buffers; requires pos_start == 0 and exact tail match with recurrent layers. Returns 0 on success, negative on error.
+    LLAMA_API int32_t llama_memory_seq_extract_hybrid_state(
+            llama_memory_t                             mem,
+            llama_seq_id                               seq_id,
+            llama_pos                                  pos_start,
+            uint32_t                                   n_tokens,
+            const struct llama_hybrid_state_mut_view * state);
+
+    // Opaque device/native hydrated memory snapshot for fast warm D2D restoration without re-decoding or PCIe H2D.
+    struct llama_memory_hydrated_snapshot;
+
+    // Capture a read-only hydrated snapshot of seq_id covering [pos_offset, pos_offset + n_tokens) on the memory's native buffers.
+    // Returns NULL if unsupported or on error.
+    LLAMA_API struct llama_memory_hydrated_snapshot * llama_memory_seq_capture_hydrated_snapshot(
+            llama_memory_t mem,
+            llama_seq_id   seq_id,
+            llama_pos      pos_offset,
+            uint32_t       n_tokens);
+
+    // Total backing buffer footprint (bytes) owned by the hydrated snapshot.
+    LLAMA_API size_t llama_memory_hydrated_snapshot_nbytes(
+            const struct llama_memory_hydrated_snapshot * snapshot);
+
+    // Restore a previously captured hydrated snapshot into seq_id (allocating fresh cells for seq_id; zero slot aliasing).
+    // Returns 0 on success, -2 if KV/recurrent cells cannot be allocated, or -1 on error.
+    LLAMA_API int32_t llama_memory_seq_restore_hydrated_snapshot(
+            llama_memory_t                                mem,
+            llama_seq_id                                  seq_id,
+            const struct llama_memory_hydrated_snapshot * snapshot);
+
+    LLAMA_API void llama_memory_hydrated_snapshot_free(
+            struct llama_memory_hydrated_snapshot * snapshot);
 
     //
     // State / sessions
@@ -1158,6 +1365,10 @@ extern "C" {
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+
+    // Apply pending memory updates (for example, deferred KV stream copies or RoPE shifts) and optionally optimize the memory layout.
+    // Returns 1 if an update was performed, 0 if no update was needed, or < 0 on error.
+    LLAMA_API int32_t llama_context_memory_update(struct llama_context * ctx, bool optimize);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously

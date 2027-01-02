@@ -46,7 +46,7 @@ public:
     const layer_filter_cb & filter_attn_mmap = nullptr);
 
     // Defined out of line because kpool_layout is incomplete here.
-    ~llama_memory_hybrid_idx();
+    ~llama_memory_hybrid_idx() noexcept override;
 
     //
     // llama_memory_i
@@ -75,6 +75,38 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
+
+    bool supports_sparse_kv()    const override;
+    bool supports_hybrid_state() const override;
+    bool has_idx_cache()         const override;
+
+    int32_t seq_extract_sparse_kv(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_kv_layer_mut_view * layers,
+            uint32_t n_layers) const override;
+
+    int32_t seq_inject_hybrid_state(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_hybrid_state_view * state) override;
+
+    int32_t seq_extract_hybrid_state(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_hybrid_state_mut_view * state) const override;
+
+    std::unique_ptr<llama_memory_hydrated_snapshot> capture_hydrated_snapshot(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens) const override;
+
+    int32_t restore_hydrated_snapshot(
+            llama_seq_id seq_id,
+            const llama_memory_hydrated_snapshot & snap) override;
 
     //
     // llama_memory_hybrid_idx specific API
@@ -122,6 +154,9 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
 private:
+    // Verify attention and indexer streams/cells stay aligned after seq_rm(seq_id) before any Phase 2 mutation.
+    int32_t validate_mirrored_occupancy(llama_seq_id seq_id) const;
+
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);

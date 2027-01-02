@@ -500,6 +500,18 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
+    if (mkkv_injected) {
+        res["mongrel_kv_injected"]           = true;
+        res["mongrel_kv_n_tokens"]           = mkkv_n_tokens;
+        res["mongrel_kv_dequant_ms"]         = mkkv_dequant_ms;
+        res["mongrel_kv_inject_ms"]          = mkkv_inject_ms;
+        res["mongrel_kv_hydrated_hit"]       = mkkv_hydrated_hit;
+        res["mongrel_kv_hydrated_entries"]   = mkkv_hydrated_entries;
+        res["mongrel_kv_hydrated_bytes"]     = mkkv_hydrated_bytes;
+        res["mongrel_kv_hydrated_hits"]      = mkkv_hydrated_hits;
+        res["mongrel_kv_hydrated_misses"]    = mkkv_hydrated_misses;
+        res["mongrel_kv_hydrated_evictions"] = mkkv_hydrated_evictions;
+    }
     return response_fields.empty() ? res : json_get_nested_values(response_fields, res);
 }
 
@@ -548,6 +560,18 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
     }
+    if (mkkv_injected) {
+        res["mongrel_kv_injected"]           = true;
+        res["mongrel_kv_n_tokens"]           = mkkv_n_tokens;
+        res["mongrel_kv_dequant_ms"]         = mkkv_dequant_ms;
+        res["mongrel_kv_inject_ms"]          = mkkv_inject_ms;
+        res["mongrel_kv_hydrated_hit"]       = mkkv_hydrated_hit;
+        res["mongrel_kv_hydrated_entries"]   = mkkv_hydrated_entries;
+        res["mongrel_kv_hydrated_bytes"]     = mkkv_hydrated_bytes;
+        res["mongrel_kv_hydrated_hits"]      = mkkv_hydrated_hits;
+        res["mongrel_kv_hydrated_misses"]    = mkkv_hydrated_misses;
+        res["mongrel_kv_hydrated_evictions"] = mkkv_hydrated_evictions;
+    }
 
     return res;
 }
@@ -595,6 +619,18 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     }
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
+    }
+    if (mkkv_injected) {
+        res["mongrel_kv_injected"]           = true;
+        res["mongrel_kv_n_tokens"]           = mkkv_n_tokens;
+        res["mongrel_kv_dequant_ms"]         = mkkv_dequant_ms;
+        res["mongrel_kv_inject_ms"]          = mkkv_inject_ms;
+        res["mongrel_kv_hydrated_hit"]       = mkkv_hydrated_hit;
+        res["mongrel_kv_hydrated_entries"]   = mkkv_hydrated_entries;
+        res["mongrel_kv_hydrated_bytes"]     = mkkv_hydrated_bytes;
+        res["mongrel_kv_hydrated_hits"]      = mkkv_hydrated_hits;
+        res["mongrel_kv_hydrated_misses"]    = mkkv_hydrated_misses;
+        res["mongrel_kv_hydrated_evictions"] = mkkv_hydrated_evictions;
     }
 
     return res;
@@ -656,6 +692,18 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
 
     if (stats.is_set()) {
         deltas.back()["timings"] = stats.to_json();
+    }
+    if (mkkv_injected && !deltas.empty()) {
+        deltas.back()["mongrel_kv_injected"]           = true;
+        deltas.back()["mongrel_kv_n_tokens"]           = mkkv_n_tokens;
+        deltas.back()["mongrel_kv_dequant_ms"]         = mkkv_dequant_ms;
+        deltas.back()["mongrel_kv_inject_ms"]          = mkkv_inject_ms;
+        deltas.back()["mongrel_kv_hydrated_hit"]       = mkkv_hydrated_hit;
+        deltas.back()["mongrel_kv_hydrated_entries"]   = mkkv_hydrated_entries;
+        deltas.back()["mongrel_kv_hydrated_bytes"]     = mkkv_hydrated_bytes;
+        deltas.back()["mongrel_kv_hydrated_hits"]      = mkkv_hydrated_hits;
+        deltas.back()["mongrel_kv_hydrated_misses"]    = mkkv_hydrated_misses;
+        deltas.back()["mongrel_kv_hydrated_evictions"] = mkkv_hydrated_evictions;
     }
 
     // extra fields for debugging purposes

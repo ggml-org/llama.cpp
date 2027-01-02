@@ -2963,6 +2963,11 @@ ggml_backend_dev_t llama_model::dev_output() const {
     return pimpl->dev_output.dev;
 }
 
+void llama_model::set_dev_layers_for_test(ggml_backend_dev_t dev, uint32_t n_layer) {
+    pimpl->dev_layer.assign(n_layer, { dev, nullptr });
+    pimpl->dev_output = { dev, nullptr };
+}
+
 template<typename F>
 static bool buft_supported(ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev, F & fn) {
     ggml_init_params params = {
@@ -3409,6 +3414,158 @@ int32_t llama_model_n_head(const llama_model * model) {
 
 int32_t llama_model_n_head_kv(const llama_model * model) {
     return model->hparams.n_head_kv();
+}
+
+float llama_model_rope_freq_base(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return 0.0f;
+    }
+    return model->hparams.is_swa((uint32_t) il)
+        ? model->hparams.rope_freq_base_train_swa
+        : model->hparams.rope_freq_base_train;
+}
+
+int32_t llama_model_rope_freq_factors(
+        const struct llama_model * model,
+        int32_t il,
+        float * out_factors,
+        uint32_t max_factors) {
+    if (!model || il < 0 || (uint32_t) il >= model->layers.size()) {
+        return -1;
+    }
+    ggml_tensor * rope_freqs = model->layers[il].rope_freqs;
+    if (!rope_freqs) {
+        return 0;
+    }
+    if (rope_freqs->type != GGML_TYPE_F32 || rope_freqs->ne[0] <= 0) {
+        return -1;
+    }
+    if (!rope_freqs->buffer || !rope_freqs->data) {
+        return -1;
+    }
+    const uint32_t n = (uint32_t) rope_freqs->ne[0];
+    if (!out_factors || max_factors < n) {
+        return -1;
+    }
+    ggml_backend_tensor_get(rope_freqs, out_factors, 0, (size_t) n * sizeof(float));
+    return (int32_t) n;
+}
+
+uint32_t llama_model_n_rot_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return 0;
+    }
+    if (llama_model_rope_type(model) == LLAMA_ROPE_TYPE_NONE || !model->hparams.has_rope((uint32_t) il)) {
+        return 0;
+    }
+    return model->hparams.n_rot((uint32_t) il);
+}
+
+uint32_t llama_model_n_head_kv_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return 0;
+    }
+    return model->hparams.n_head_kv((uint32_t) il);
+}
+
+uint32_t llama_model_n_embd_head_k_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return 0;
+    }
+    return model->hparams.n_embd_head_k((uint32_t) il);
+}
+
+bool llama_model_is_swa_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return false;
+    }
+    return model->hparams.is_swa((uint32_t) il);
+}
+
+bool llama_model_has_kv_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return false;
+    }
+    return model->hparams.has_kv((uint32_t) il) &&
+           !model->hparams.is_recr((uint32_t) il) &&
+           model->hparams.n_head_kv((uint32_t) il) > 0;
+}
+
+bool llama_model_is_recurrent_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return false;
+    }
+    return model->hparams.is_recr((uint32_t) il);
+}
+
+bool llama_model_is_mla(const struct llama_model * model) {
+    if (!model) {
+        return false;
+    }
+    return model->hparams.is_mla();
+}
+
+bool llama_model_is_ple_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return false;
+    }
+    return model->hparams.is_ple((uint32_t) il);
+}
+
+uint32_t llama_model_n_embd_r(const struct llama_model * model) {
+    return model ? model->hparams.n_embd_r() : 0;
+}
+
+uint32_t llama_model_n_embd_s(const struct llama_model * model) {
+    return model ? model->hparams.n_embd_s() : 0;
+}
+
+uint32_t llama_model_ple_conv_state_size(const struct llama_model * model) {
+    return model ? model->hparams.ple_conv_state() : 0;
+}
+
+uint32_t llama_model_ssm_d_conv(const struct llama_model * model) {
+    return model ? model->hparams.ssm_d_conv : 0;
+}
+
+uint32_t llama_model_ssm_d_inner(const struct llama_model * model) {
+    return model ? model->hparams.ssm_d_inner : 0;
+}
+
+uint32_t llama_model_ssm_d_state(const struct llama_model * model) {
+    return model ? model->hparams.ssm_d_state : 0;
+}
+
+uint32_t llama_model_ssm_dt_rank(const struct llama_model * model) {
+    return model ? model->hparams.ssm_dt_rank : 0;
+}
+
+uint32_t llama_model_ssm_n_group(const struct llama_model * model) {
+    return model ? model->hparams.ssm_n_group : 0;
+}
+
+uint32_t llama_model_indexer_head_size(const struct llama_model * model) {
+    return model ? model->hparams.indexer_head_size : 0;
+}
+
+uint32_t llama_model_indexer_kpool(const struct llama_model * model) {
+    return model ? model->hparams.indexer_kpool : 0;
+}
+
+uint32_t llama_model_hc_mult(const struct llama_model * model) {
+    return model ? model->hparams.dsv4_hc_mult : 0;
+}
+
+uint32_t llama_model_ple_ngram_size(const struct llama_model * model) {
+    return model ? model->hparams.ple_ngram_size : 0;
+}
+
+uint32_t llama_model_ple_conv_kernel(const struct llama_model * model) {
+    return model ? model->hparams.ple_conv_kernel : 0;
+}
+
+bool llama_model_has_ple(const struct llama_model * model) {
+    return model ? (model->hparams.ple_n_heads > 0) : false;
 }
 
 int32_t llama_model_n_swa(const llama_model * model) {

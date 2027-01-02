@@ -45,7 +45,7 @@ public:
                const char * attn_mmap_dir = nullptr,
     const layer_filter_cb & filter_attn_mmap = nullptr);
 
-    ~llama_memory_hybrid() = default;
+    ~llama_memory_hybrid() noexcept override;
 
     //
     // llama_memory_i
@@ -82,6 +82,51 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    bool supports_sparse_kv()    const override;
+    bool supports_hybrid_state() const override;
+    bool has_idx_cache()         const override;
+
+    bool get_kv_layer_types(
+            uint32_t layer_idx,
+            ggml_type * out_type_k,
+            ggml_type * out_type_v,
+            bool * out_v_trans) const override;
+
+    int32_t seq_inject_sparse_kv(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * layers,
+            uint32_t n_layers) override;
+
+    int32_t seq_extract_sparse_kv(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_kv_layer_mut_view * layers,
+            uint32_t n_layers) const override;
+
+    int32_t seq_inject_hybrid_state(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_hybrid_state_view * state) override;
+
+    int32_t seq_extract_hybrid_state(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_hybrid_state_mut_view * state) const override;
+
+    std::unique_ptr<llama_memory_hydrated_snapshot> capture_hydrated_snapshot(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens) const override;
+
+    int32_t restore_hydrated_snapshot(
+            llama_seq_id seq_id,
+            const llama_memory_hydrated_snapshot & snap) override;
+
     //
     // llama_memory_hybrid specific API
     //
@@ -94,6 +139,13 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+
+protected:
+    const llama_hparams & get_hparams() const { return hparams; }
+
+    // Declared after mem_attn/mem_recr so C++ destroys the shared DMA rings before tensor owners.
+    mutable llama_pinned_upload_ring uploader;
+    mutable llama_pinned_download_ring downloader;
 };
 
 class llama_memory_hybrid_context : public llama_memory_context_i {

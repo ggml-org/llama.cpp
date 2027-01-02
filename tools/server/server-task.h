@@ -12,6 +12,8 @@
 #include "server-common.h"
 #include "mtmd-helper.h"
 
+struct mongrelkv_stored_page;
+
 
 enum server_task_type {
     SERVER_TASK_TYPE_COMPLETION,
@@ -278,6 +280,20 @@ struct server_task {
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
 
+    // optional sparse-layer MongrelKV page injected before prompt tokens mutable so server_slot::reset() can release the blob before moving task into task_prev
+    mutable std::shared_ptr<const mongrelkv_stored_page> mkkv_page;
+    std::string mkkv_page_path;
+    int32_t     mkkv_pos_offset            = 0;
+    int32_t     mkkv_captured_token_origin = 0;
+    std::string mkkv_isolation_salt;
+    std::string mkkv_expected_sha256;
+    bool        mkkv_has_expected_crc32    = false;
+    uint32_t    mkkv_expected_crc32        = 0;
+
+    bool has_mongrel_kv() const {
+        return mkkv_page != nullptr;
+    }
+
     server_task() = default;
 
     server_task(server_task_type type) : type(type) {}
@@ -373,9 +389,9 @@ struct server_task {
         return id_parent != -1;
     }
 
-    // embedding and rerank tasks always process their whole prompt, their state is never reused
+    // embedding, rerank, and MongrelKV-injected tasks never reuse or retain slot KV state
     bool is_stateless() const {
-        return type == SERVER_TASK_TYPE_EMBEDDING || type == SERVER_TASK_TYPE_RERANK;
+        return type == SERVER_TASK_TYPE_EMBEDDING || type == SERVER_TASK_TYPE_RERANK || has_mongrel_kv();
     }
 };
 
@@ -476,6 +492,18 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
     anthropic_stream_state anthropic_state;
+
+    // optional MongrelKV injection telemetry (omitted from JSON unless mkkv_injected == true)
+    bool     mkkv_injected           = false;
+    uint32_t mkkv_n_tokens           = 0;
+    double   mkkv_dequant_ms         = 0.0;
+    double   mkkv_inject_ms          = 0.0;
+    bool     mkkv_hydrated_hit       = false;
+    size_t   mkkv_hydrated_entries   = 0;
+    size_t   mkkv_hydrated_bytes     = 0;
+    uint64_t mkkv_hydrated_hits      = 0;
+    uint64_t mkkv_hydrated_misses    = 0;
+    uint64_t mkkv_hydrated_evictions = 0;
 
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
