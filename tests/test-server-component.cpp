@@ -2387,6 +2387,137 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_oaicompat_chat_params_thinking(testing & t) {
+    const char * thinking_tmpl =
+        "{%- for message in messages -%}"
+        "{%- if message.role == 'assistant' and message.reasoning_content -%}<think>{{ message.reasoning_content }}</think>{%- endif -%}"
+        "{{ message.role }}:{{ message.content }}"
+        "{%- endfor -%}"
+        "ENABLE_THINKING={{ enable_thinking | default('UNSET') }};"
+        "EFFORT={{ reasoning_effort | default('UNSET') }};"
+        "{%- if add_generation_prompt -%}assistant:{%- if enable_thinking -%}<think>{%- endif -%}{%- endif -%}";
+    const char * plain_tmpl =
+        "{%- for message in messages -%}{{ message.role }}:{{ message.content }}{%- endfor -%}assistant:";
+
+    auto make_opt = [](const char * tmpl) {
+        server_chat_params opt{};
+        opt.tmpls     = common_chat_templates_init(nullptr, tmpl);
+        opt.use_jinja = true;
+        return opt;
+    };
+    server_chat_params thinking_opt = make_opt(thinking_tmpl);
+    server_chat_params plain_opt    = make_opt(plain_tmpl);
+    auto reset_thinking = [&](bool enable_thinking = true) -> server_chat_params & {
+        thinking_opt.enable_thinking = enable_thinking;
+        thinking_opt.chat_template_kwargs.clear();
+        return thinking_opt;
+    };
+    auto make_body = []() {
+        return json{{"messages", json::array({json{{"role", "user"}, {"content", "hello"}}})}};
+    };
+    auto parse = [](const server_chat_params & opt, json body, common_chat_session & session) {
+        std::vector<raw_buffer> files;
+        return oaicompat_chat_params_parse(nullptr, body, opt, files, session);
+    };
+
+    t.test("enable_thinking_types", [&](testing & t) {
+        const std::pair<json, const char *> cases[] = {
+            {json("yes"), "string"}, {json(1), "number"}, {json(0), "number"}, {json(1.5), "number"},
+            {json(nullptr), "null"}, {json::array(), "array"}, {json::object(), "object"},
+        };
+        for (const auto & tc : cases) {
+            json body = make_body();
+            body["chat_template_kwargs"] = json{{"enable_thinking", tc.first}};
+            common_chat_session session;
+            std::string err;
+            try {
+                parse(reset_thinking(), body, session);
+            } catch (const std::invalid_argument & e) {
+                err = e.what();
+            }
+            const std::string expected = std::string("invalid type for \"enable_thinking\" (expected boolean, got ") + tc.second + ")";
+            t.assert_equal(std::string("reject ") + tc.second + " " + tc.first.dump(), expected, err);
+        }
+        for (bool target : {false, true}) {
+            common_chat_session session;
+            json body = make_body();
+            body["chat_template_kwargs"] = json{{"enable_thinking", target}};
+            parse(reset_thinking(!target), body, session);
+            t.assert_true(target ? "true overrides false default" : "false overrides true default",
+                session.prompt().str().find(target ? "ENABLE_THINKING=True;" : "ENABLE_THINKING=False;") != std::string::npos);
+        }
+    });
+
+    t.test("reasoning_effort_precedence", [&](testing & t) {
+        for (const char * effort : {"none", "off"}) {
+            for (bool from_default : {false, true}) {
+                auto & opt = reset_thinking();
+                json body = make_body();
+                body["reasoning_effort"] = effort;
+                if (from_default) {
+                    opt.chat_template_kwargs["enable_thinking"] = "true";
+                } else {
+                    body["chat_template_kwargs"] = json{{"enable_thinking", true}};
+                }
+                common_chat_session session;
+                parse(opt, body, session);
+                const std::string prompt = session.prompt().str();
+                t.assert_true(std::string(from_default ? "default" : "request") + " kwarg overridden by " + effort,
+                    prompt.find("ENABLE_THINKING=False;") != std::string::npos && prompt.find("<think>") == std::string::npos);
+            }
+        }
+        common_chat_session session;
+        json body = make_body();
+        body["chat_template_kwargs"] = json{{"enable_thinking", true}, {"reasoning_effort", "off"}};
+        parse(reset_thinking(false), body, session);
+        const std::string prompt = session.prompt().str();
+        t.assert_true("kwarg enable_thinking kept with kwarg reasoning_effort=off",
+            prompt.find("ENABLE_THINKING=True;") != std::string::npos && prompt.find("EFFORT=off;") != std::string::npos);
+    });
+
+    t.test("reasoning_budget_gating", [&](testing & t) {
+        const char * keys[] = {
+            "reasoning_budget_tokens", "reasoning_budget_start_tag", "reasoning_budget_end_tags",
+            "reasoning_budget_end_tag", "reasoning_budget_message", "reasoning_control",
+        };
+        auto budget_body = [&]() {
+            json body = make_body();
+            body["reasoning_budget_tokens"]    = 42;
+            body["reasoning_budget_start_tag"] = "<bogus>";
+            body["reasoning_budget_end_tags"]  = json::array({"</bogus>"});
+            body["reasoning_budget_end_tag"]   = "</bogus>";
+            body["reasoning_budget_message"]   = "stop";
+            body["reasoning_control"]          = true;
+            body["temperature"]                = 0.5;
+            return body;
+        };
+        common_chat_session plain_session;
+        plain_opt.reasoning_budget = -1;
+        const json plain_params = parse(plain_opt, budget_body(), plain_session);
+        t.assert_true("plain template has empty thinking_end_tags", plain_session.thinking_end_tags().empty());
+        for (const char * key : keys) {
+            t.assert_true(std::string("plain template drops ") + key, !plain_params.contains(key));
+        }
+        t.assert_equal("unrelated param kept", 0.5, plain_params.at("temperature").get<double>());
+
+        plain_opt.reasoning_budget = 128;
+        json bad_body = make_body();
+        bad_body["reasoning_budget_tokens"] = "abc";
+        common_chat_session bad_session;
+        t.assert_true("plain template drops bad reasoning_budget_tokens",
+            !parse(plain_opt, bad_body, bad_session).contains("reasoning_budget_tokens"));
+
+        common_chat_session think_session;
+        const json think_params = parse(reset_thinking(), budget_body(), think_session);
+        t.assert_true("thinking template has thinking_end_tags", !think_session.thinking_end_tags().empty());
+        t.assert_equal("thinking template keeps budget", 42, think_params.at("reasoning_budget_tokens").get<int>());
+        t.assert_equal("thinking template keeps session start tag", think_session.thinking_start_tag(), think_params.at("reasoning_budget_start_tag").get<std::string>());
+        t.assert_true("thinking template keeps session end tags", think_params.at("reasoning_budget_end_tags") == json(think_session.thinking_end_tags()));
+        t.assert_equal("thinking template keeps message", std::string("stop"), think_params.at("reasoning_budget_message").get<std::string>());
+        t.assert_true("thinking template keeps control", think_params.at("reasoning_control").get<bool>());
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -2434,6 +2565,7 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("oaicompat_chat_params_thinking",  test_oaicompat_chat_params_thinking);
 
     return t.summary();
 }
