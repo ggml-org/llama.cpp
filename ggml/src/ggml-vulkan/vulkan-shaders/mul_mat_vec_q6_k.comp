@@ -108,8 +108,12 @@ void compute_outputs(const uint first_row, const uint num_rows) {
     const uint row_groups = mmv_row_groups(num_blocks_per_row, it_size, num_rows);
     if (row_groups > 1) {
         const uint rs = ix / num_blocks_per_row;
-        [[unroll]] for (uint c = 0; c < NUM_COLS; c += COL_CHUNK)
-            calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, ix % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups, row_groups, true, c);
+        if (COL_CHUNK >= NUM_COLS) {
+            calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, ix % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups, row_groups, true, 0);
+        } else {
+            [[unroll]] for (uint c = 0; c < NUM_COLS; c += COL_CHUNK)
+                calc_superblock(a_offset, b_offset, itid, ix, ql_offset, qh_offset, s_offset, y_offset, ix % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups, row_groups, true, c);
+        }
         reduce_result_row_groups(temp, row_groups, rs, d_offset, first_row, tid);
         return;
     }
