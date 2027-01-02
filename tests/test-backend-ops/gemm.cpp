@@ -1,4 +1,5 @@
 #include "common.h"
+#include "../test-quant-edge.h"
 
 #include <algorithm>
 #include <cstring>
@@ -569,6 +570,43 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_W4A4";
+    }
+};
+
+struct test_mul_mat_kquant_edge : public test_mul_mat {
+    test_mul_mat_kquant_edge(ggml_type type_a, int64_t m = 16, int64_t n = 4, int64_t k = QK_K)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {
+        GGML_ASSERT(type_a == GGML_TYPE_Q4_K || type_a == GGML_TYPE_Q5_K ||
+                    type_a == GGML_TYPE_Q4_1 || type_a == GGML_TYPE_Q5_1);
+        GGML_ASSERT(k % ggml_blck_size(type_a) == 0);
+    }
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",kquant_edge=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                const int64_t blck = ggml_blck_size(type_a);
+                const int64_t n_blocks = ggml_nelements(t) / blck;
+                const int64_t blocks_per_row = t->ne[0] / blck;
+                std::vector<uint8_t> buf(ggml_nbytes(t), 0);
+
+                if (type_a == GGML_TYPE_Q4_K) {
+                    init_q4_k_edge_blocks((block_q4_K *) buf.data(), n_blocks, blocks_per_row, false);
+                } else if (type_a == GGML_TYPE_Q5_K) {
+                    init_q5_k_edge_blocks((block_q5_K *) buf.data(), n_blocks, blocks_per_row, false);
+                } else if (type_a == GGML_TYPE_Q4_1) {
+                    init_q4_1_edge_blocks((block_q4_1 *) buf.data(), n_blocks, blocks_per_row, false);
+                } else {
+                    init_q5_1_edge_blocks((block_q5_1 *) buf.data(), n_blocks, blocks_per_row, false);
+                }
+                ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -1544,6 +1582,31 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // sides of that boundary, including an odd row count above it for the row-pair tail.
     for (int64_t m : {6271, 6272, 6273}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 2, 1024, { 1, 1 }, { 1, 1 }));
+    }
+
+    // Q4_K/Q5_K/Q4_1/Q5_1 zero-scale and FP16 offset-overflow edge cases
+    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_1, GGML_TYPE_Q5_1 }) {
+        for (int n : { 1, 4 }) {
+            test_cases.emplace_back(new test_mul_mat_kquant_edge(type_a, 16, n, QK_K));
+        }
+    }
+
+    // Split boundary (max_elem_size = 65535) and multi-dim batch/broadcast cases for native antiquant types
+    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+        for (int64_t m : { 65535, 65536 }) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 2, QK_K, { 1, 1 }, { 1, 1 }));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 65536, 2, QK_K, { 1, 1 }, { 1, 1 }));
+    for (ggml_type type_a : { GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1 }) {
+        for (int64_t m : { 65535, 65536 }) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 2, QK4_NL, { 1, 1 }, { 1, 1 }));
+        }
+    }
+    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL,
+                              GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1 }) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 32, 4, QK_K, { 2, 3 }, { 2, 2 }));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 32, 4, QK_K, { 2, 1 }, { 1, 2 }));
     }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));

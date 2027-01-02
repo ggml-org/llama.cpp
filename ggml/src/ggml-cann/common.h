@@ -109,6 +109,70 @@ std::optional<std::string> get_env_as_lowercase(const std::string & name);
 bool                       parse_bool(const std::string & value);
 int                        parse_integer(const std::string & value);
 
+#define GGML_CANN_MATMUL_MAX_ELEM_SIZE 65535
+
+enum class cann_quant_kind {
+    NONE,
+    ANTIQUANT_INT4_SYM,     // Q4_0
+    ANTIQUANT_INT4_AFFINE,  // Q4_K, Q4_1
+    ANTIQUANT_INT8_SYM,     // Q8_0, Q5_0, IQ4_XS, IQ4_NL
+    ANTIQUANT_INT8_AFFINE,  // Q5_K, Q5_1
+    DEQUANT_F16,            // Q6_K, Q3_K, Q2_K, IQ3_S, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS
+};
+
+inline cann_quant_kind ggml_cann_quant_kind_of(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+            return cann_quant_kind::ANTIQUANT_INT4_SYM;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q4_1:
+            return cann_quant_kind::ANTIQUANT_INT4_AFFINE;
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+            return cann_quant_kind::ANTIQUANT_INT8_SYM;
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q5_1:
+            return cann_quant_kind::ANTIQUANT_INT8_AFFINE;
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+            return cann_quant_kind::DEQUANT_F16;
+        default:
+            return cann_quant_kind::NONE;
+    }
+}
+
+inline bool ggml_cann_quant_is_antiquant(cann_quant_kind kind) {
+    return kind == cann_quant_kind::ANTIQUANT_INT4_SYM ||
+           kind == cann_quant_kind::ANTIQUANT_INT4_AFFINE ||
+           kind == cann_quant_kind::ANTIQUANT_INT8_SYM ||
+           kind == cann_quant_kind::ANTIQUANT_INT8_AFFINE;
+}
+
+inline bool ggml_cann_quant_is_int4(cann_quant_kind kind) {
+    return kind == cann_quant_kind::ANTIQUANT_INT4_SYM ||
+           kind == cann_quant_kind::ANTIQUANT_INT4_AFFINE;
+}
+
+inline bool ggml_cann_quant_has_offset(cann_quant_kind kind) {
+    return kind == cann_quant_kind::ANTIQUANT_INT4_AFFINE ||
+           kind == cann_quant_kind::ANTIQUANT_INT8_AFFINE;
+}
+
+inline bool ggml_cann_dequant_f16_enabled() {
+    static const bool enabled = parse_bool(get_env_as_lowercase("GGML_CANN_QUANT_DEQUANT_F16").value_or("on"));
+    return enabled;
+}
+
 /**
  * @brief Abstract base class for memory pools used by CANN.
  */

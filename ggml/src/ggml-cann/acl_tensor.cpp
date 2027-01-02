@@ -39,14 +39,23 @@ aclDataType ggml_cann_type_mapping(ggml_type type) {
             return ACL_INT16;
         case GGML_TYPE_I32:
             return ACL_INT32;
-        case GGML_TYPE_Q4_0:
-            return ACL_INT4;
-        case GGML_TYPE_Q8_0:
-            return ACL_INT8;
         case GGML_TYPE_I64:
             return ACL_INT64;
         default:
-            return ACL_DT_UNDEFINED;
+            switch (ggml_cann_quant_kind_of(type)) {
+                case cann_quant_kind::ANTIQUANT_INT4_SYM:
+                case cann_quant_kind::ANTIQUANT_INT4_AFFINE:
+                    return ACL_INT4;
+                case cann_quant_kind::ANTIQUANT_INT8_SYM:
+                case cann_quant_kind::ANTIQUANT_INT8_AFFINE:
+                    return ACL_INT8;
+                case cann_quant_kind::DEQUANT_F16:
+                    // Per-16 scale or codebook formats dequantize to f16 at upload.
+                    return ggml_cann_dequant_f16_enabled() ? ACL_FLOAT16 : ACL_DT_UNDEFINED;
+                case cann_quant_kind::NONE:
+                default:
+                    return ACL_DT_UNDEFINED;
+            }
     }
 }
 
