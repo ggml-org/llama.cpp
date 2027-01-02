@@ -145,7 +145,10 @@ int entry_point(struct ggml_et_rms_norm_params * params, void * env) {
         }
     } else {
         // Intra-row: threads within each shire cooperate on rows via L2 SCP.
-        // L2 SCP + barrier are shire-local, so use shire-local thread index.
+        // when dst overlaps src0 only shire 0 runs to avoid cross-shire races.
+        if (ggml_tensors_overlap(dst, src0) && thread_id >= shire_threads) {
+            return 0;
+        }
         int shire_tid       = thread_id % shire_threads;  // 0..63 within this shire
         int threads_per_row = shire_threads / total_rows;
         int my_row          = shire_tid / threads_per_row;

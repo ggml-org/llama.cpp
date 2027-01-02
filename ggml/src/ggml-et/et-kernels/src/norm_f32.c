@@ -151,7 +151,11 @@ int entry_point(struct ggml_et_norm_params * params, void * env) {
             }
         }
     } else {
-        // Intra-row: threads within each shire cooperate via L2 SCP.
+        // Intra-row: threads within each shire cooperate on rows via L2 SCP.
+        // when dst overlaps src0 only shire 0 runs to avoid cross-shire races.
+        if (ggml_tensors_overlap(dst, src0) && thread_id >= shire_threads) {
+            return 0;
+        }
         // Two reductions needed: sum (for mean), then variance sum.
         int shire_tid       = thread_id % shire_threads;
         int threads_per_row = shire_threads / total_rows;

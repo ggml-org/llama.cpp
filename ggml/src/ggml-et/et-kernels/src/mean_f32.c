@@ -138,6 +138,10 @@ int entry_point(struct ggml_et_mean_params * params, void * env) {
         }
         // Shire co-work
     } else {
+        // When dst overlaps src0 only shire 0 runs to avoid cross-shire races.
+        if (ggml_tensors_overlap(dst, src0) && thread_id >= shire_threads) {
+            return 0;
+        }
         int shire_tid       = thread_id % shire_threads;
         int threads_per_row = shire_threads / total_rows;
         int my_row          = shire_tid / threads_per_row;
