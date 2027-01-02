@@ -2739,7 +2739,25 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     const int16_t r2 = ne12/ne02;
     const int16_t r3 = ne13/ne03;
 
-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv(lib, op);
+    // single-token decode: add up to two f32 vectors (bias row, residual) in the mat-vec store
+    const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MV_ADD);
+
+    const ggml_tensor * dst  = op;
+    const ggml_tensor * bias = nullptr;
+    const ggml_tensor * res  = nullptr;
+
+    if (n_fuse > 1) {
+        const ggml_tensor * add0 = ctx->node(idx + 1);
+        bias = add0->src[0] == op ? add0->src[1] : add0->src[0];
+        dst  = add0;
+        if (n_fuse > 2) {
+            const ggml_tensor * add1 = ctx->node(idx + 2);
+            res = add1->src[0] == add0 ? add1->src[1] : add1->src[0];
+            dst = add1;
+        }
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_epi(lib, op, bias != nullptr, res != nullptr);
 
     const int nr0 = pipeline.nr0;
     const int nr1 = pipeline.nr1;
@@ -2773,7 +2791,9 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(bias ? bias : dst), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res  ? res  : dst), 5);
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
@@ -2787,7 +2807,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0*nsg - 1)/(nr0*nsg)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
     }
 
-    return 1;
+    return n_fuse;
 }
 
 // apply the weight scale of a MUL_MAT or MUL_MAT_ID built by ggml_mul_mat_ext / ggml_mul_mat_id_ext

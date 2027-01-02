@@ -843,6 +843,92 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
+
+// ---- mat-vec add epilogue ---------------------------------------------------
+
+// MUL_MAT + ADD [+ ADD] with one src1 row: the mat-vec kernels add up to two f32 vectors (a bias row or a residual) in the
+// store, so the ADDs need no dispatch of their own (single-token decode)
+static bool ggml_metal_mul_mv_add_type_ok(const struct ggml_tensor * mm) {
+    const ggml_tensor * src0 = mm->src[0];
+
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            return src0->ne[0] >= 32;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// the other operand of an ADD that reads prev: an f32 vector that is either one row (bias) or the shape of prev (residual)
+static const struct ggml_tensor * ggml_metal_mul_mv_add_operand(const struct ggml_tensor * prev, const struct ggml_tensor * add) {
+    if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 || (add->src[0] == prev) == (add->src[1] == prev)) {
+        return NULL;
+    }
+
+    const ggml_tensor * other = add->src[0] == prev ? add->src[1] : add->src[0];
+
+    const bool ok = other->type == GGML_TYPE_F32 && ggml_is_contiguous(other) && other->ne[0] == prev->ne[0] &&
+        (ggml_nrows(other) == 1 || ggml_are_same_shape(other, prev));
+
+    return ok ? other : NULL;
+}
+
+static bool ggml_metal_fusion_check_mul_mv_add(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+
+    const int n_ops = (int) fusion->ops.size();
+
+    const ggml_tensor * mm = nodes[0];
+
+    if (ggml_get_src_scale(mm, 0) != nullptr || ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+        return false;
+    }
+    if (!ggml_metal_mul_mv_add_type_ok(mm) || mm->src[1]->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(mm) || ggml_is_transposed(mm->src[0]) || ggml_is_transposed(mm->src[1]) ||
+        mm->src[0]->ne[2] != 1 || mm->src[0]->ne[3] != 1 || mm->src[1]->ne[2] != 1 || mm->src[1]->ne[3] != 1) {
+        return false;
+    }
+
+    for (int j = 1; j < n_ops; ++j) {
+        if (ggml_metal_mul_mv_add_operand(nodes[j - 1], nodes[j]) == NULL || !ggml_is_contiguous(nodes[j])) {
+            return false;
+        }
+    }
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    // the encoder must take the plain mat-vec path: one src1 row and no MMA
+    if (mm->src[1]->ne[1] != 1 || ggml_metal_op_mul_mat_use_mma(mm)) {
+        return false;
+    }
+
+    const ggml_tensor * dst = nodes[n_ops - 1];
+
+    return !ggml_metal_fusion_overlap(dst, mm->src[0]) && !ggml_metal_fusion_overlap(dst, mm->src[1]);
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -893,6 +979,7 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 };
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_mul_mv_add_2 = { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
@@ -943,6 +1030,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
+
+    { GGML_METAL_FUSION_MUL_MV_ADD, ops_mul_mv_add_2, {}, false, ggml_metal_fusion_check_mul_mv_add },
+    { GGML_METAL_FUSION_MUL_MV_ADD, ops_mul_mat_add,     {}, false, ggml_metal_fusion_check_mul_mv_add },
 };
 
 // ---- alloc deps -----------------------------------------------------------
