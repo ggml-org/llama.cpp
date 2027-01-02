@@ -854,9 +854,17 @@ public:
     llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
-    // distance from the token to the cell, extent for the empty, future and more distant cells
-    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
-    ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+    // cell and token positions, only used when distances are materialized in the graph (flash attention off)
+    ggml_tensor * self_kv_pos      = nullptr; // F32 [n_kv,     1,               1, n_stream]
+    ggml_tensor * self_kv_pos_swa  = nullptr; // F32 [n_kv_swa, 1,               1, n_stream]
+    ggml_tensor * self_q_pos       = nullptr; // F32 [1,        n_batch/n_stream, 1, n_stream]
+
+    // distance from the token to the cell, clamped to [0, extent]
+    // the empty, future and other-sequence cells are masked, so their distance does not matter
+    // with flash attention the distances are evaluated from compact positions inside the kernel:
+    // F32 [n_kv + n_batch/n_stream, n_stream], otherwise I32 [n_kv, n_batch]
+    ggml_tensor * self_rel_pos     = nullptr;
+    ggml_tensor * self_rel_pos_swa = nullptr;
 
     const uint32_t extent;
     const uint32_t extent_swa;

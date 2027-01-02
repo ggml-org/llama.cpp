@@ -1664,7 +1664,7 @@ static constexpr uint32_t FA_FLAG_TILE_REUSE_GROUPED = 16384;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
-                                                  uint32_t bias_bins, uint32_t gqa_tok, bool use_fp8) {
+                                                  uint32_t bias_bins, uint32_t gqa_tok, bool use_fp8, uint32_t rel_pos) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
 
@@ -1682,7 +1682,7 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
-    return vk_fa_pipeline_state{hsk, hsv, params.block_rows, params.block_cols, params.d_split, params.row_split, params.shmem_staging, params.path, params.workgroup_size, subgroup_size, aligned, f32acc, flags, params.limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok};
+    return vk_fa_pipeline_state{hsk, hsv, params.block_rows, params.block_cols, params.d_split, params.row_split, params.shmem_staging, params.path, params.workgroup_size, subgroup_size, aligned, f32acc, flags, params.limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok, rel_pos};
 }
 
 // d_split packs the number of tiles fed by one K load and by one P load
@@ -1750,6 +1750,7 @@ static std::vector<uint32_t> get_fa_spec_constants(const vk_device& device, cons
         /*16 BiasBins        */ state.bias_bins,
         /*17 GQA_TOK         */ state.gqa_tok,
         /*18 FP8_K           */ (state.flags & FA_FLAG_FP8) ? device->coopmat_fp8_k : 16u,
+        /*19 REL_POS         */ state.rel_pos,
     };
 }
 
@@ -11624,6 +11625,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
     const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
     const uint32_t bias_bins = bias_indexed ? (uint32_t)bias->ne[0] : 0;
+    const bool     rel_pos   = bias_indexed && bias_idxs->type == GGML_TYPE_F32;
 
     const uint32_t HSK = nek0;
     const uint32_t HSV = nev0;
@@ -12019,7 +12021,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc || tuning_params.tile_reuse,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
-                                                                   bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE);
+                                                                   bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE, rel_pos ? 1u : 0u);
     if (tuning_params.tile_reuse && gqa_ratio > 1) {
         fa_pipeline_state.flags |= FA_FLAG_TILE_REUSE_GROUPED;
     }
@@ -12039,7 +12041,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     vk_pipeline pipeline = nullptr;
 
-    bool xe_fa_opt = !use_sparse && fp8.mode == FA_FP8_NONE && (xe_fa_decode ? xe_fa_candidate : xe_fa_prefill && (use_dequant_kv || (xe_fa_candidate && !kv_rows)));
+    bool xe_fa_opt = !use_sparse && !rel_pos && fp8.mode == FA_FP8_NONE && (xe_fa_decode ? xe_fa_candidate : xe_fa_prefill && (use_dequant_kv || (xe_fa_candidate && !kv_rows)));
     bool xe_fa_use_2phases = false;
     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
     vk_pipeline xe_fa_pipeline = nullptr;

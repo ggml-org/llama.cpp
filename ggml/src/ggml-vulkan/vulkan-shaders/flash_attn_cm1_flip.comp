@@ -443,11 +443,10 @@ void main() {
         {
             uint32_t bq, bh;
             if (USE_BIAS && myrow < p.nem1 && fa_bias_row(sg * 16 + lr, bq, bh)) {
-                const uint32_t ioff = bq * p.KV + col0;
                 const uint32_t toff = (bq * p.neq2 + bh) * BiasBins;
                 uint32_t bin[FL_CPL];
                 [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
-                    bin[k] = k < valid_cols ? uint32_t(data_bias_idx[ioff + k]) : 0;
+                    bin[k] = k < valid_cols ? fa_bias_bin(bq, col0 + k) : 0;
                 }
                 [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
                     bv[k] = data_bias_table[toff + bin[k]];

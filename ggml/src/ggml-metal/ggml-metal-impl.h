@@ -493,6 +493,12 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    // compact relative-position bias (rel_pos): F32 bias bins indexed by clamped key-query distance
+    int32_t  rel_n_keys;
+    int32_t  rel_extent;
+    uint64_t nb_bias1;
+    uint64_t nb_bias2;
+    uint64_t nb_rel_pos;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -529,6 +535,12 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_kv_max_padded;
+    // compact relative-position bias (rel_pos): F32 bias bins indexed by clamped key-query distance
+    int32_t  rel_n_keys;
+    int32_t  rel_extent;
+    uint64_t nb_bias1;
+    uint64_t nb_bias2;
+    uint64_t nb_rel_pos;
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {

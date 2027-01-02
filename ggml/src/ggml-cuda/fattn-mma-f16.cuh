@@ -520,7 +520,50 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_bias_bins(
     constexpr int rows_per_warp = warp_size/chunks_per_row;
     constexpr int stride_j = nwarps*rows_per_warp;
 
-    const unsigned int tile_bins_32 = ggml_cuda_cvta_generic_to_shared(flash_attn_ext_f16_tile_bins<ncols1, nbatch_fa>(tile_mask));
+    int * const tile_bins = flash_attn_ext_f16_tile_bins<ncols1, nbatch_fa>(tile_mask);
+
+    if (bias.rel_pos) {
+        // evaluate the clamped distance per key into shared memory: same tile-bin layout as the
+        // precomputed index path, without materializing the dense [n_kv, n_tokens] index matrix.
+        // the key positions only depend on the key index, so hoist them out of the query loop
+        const int i = 4*(threadIdx.x % chunks_per_row);
+        const int k_base = k_VKQ_0 + i;
+        float kp[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            kp[t] = k_base + t < bias.n_keys ? bias.rel_pos[k_base + t] : -1e9f;
+        }
+#pragma unroll
+        for (int j1 = 0; j1 < ncols1; j1 += stride_j) {
+            const int j_sram = j1 + threadIdx.y*rows_per_warp + threadIdx.x/chunks_per_row;
+
+            if (j1 + stride_j > ncols1 && j_sram >= ncols1) {
+                break;
+            }
+
+            const int j_vram = fastmodulo(j0 + j_sram, ne01);
+            const float qp = bias.rel_pos[bias.n_keys + j_vram];
+            int * const dst = tile_bins + j_sram*(nbatch_fa + 4);
+
+            const float k_max = fmaxf(fmaxf(kp[0], kp[1]), fmaxf(kp[2], kp[3]));
+            if (qp - k_max >= float(bias.rel_pos_extent)) {
+                // far chunk: every key is in the constant floor bucket
+                dst[i + 0] = bias.rel_pos_extent;
+                dst[i + 1] = bias.rel_pos_extent;
+                dst[i + 2] = bias.rel_pos_extent;
+                dst[i + 3] = bias.rel_pos_extent;
+                continue;
+            }
+
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                dst[i + t] = ggml_flash_attn_ext_rel_pos_bin(qp, kp[t], bias.rel_pos_extent);
+            }
+        }
+        return;
+    }
+
+    const unsigned int tile_bins_32 = ggml_cuda_cvta_generic_to_shared(tile_bins);
 
 #pragma unroll
     for (int j1 = 0; j1 < ncols1; j1 += stride_j) {
@@ -1003,11 +1046,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
                     (mask_h, tile_mask, stride_mask, kb0_next*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
             }
-            if constexpr (bias_indexed) {
-                flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0_next*nbatch_fa, jt*ncols1, ne01);
-            }
             flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
                 (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0_next*nbatch_fa, k_VKQ_sup, indices);
+            if constexpr (bias_indexed) {
+                // after the async loads so this overlap with the K transfer
+                flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0_next*nbatch_fa, jt*ncols1, ne01);
+            }
         }
     }
     (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
@@ -1440,11 +1484,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
                 (mask_h, tile_mask, stride_mask, kb0*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
         }
+        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+            (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0*nbatch_fa, k_VKQ_sup, indices);
         if constexpr (bias_indexed) {
             flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0*nbatch_fa, jt*ncols1, ne01);
         }
-        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
-            (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0*nbatch_fa, k_VKQ_sup, indices);
     }
 
     // kb0_start is always < kb0_stop so the last iter can be executed unconditionally.

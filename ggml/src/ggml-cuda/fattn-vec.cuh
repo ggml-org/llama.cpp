@@ -112,6 +112,13 @@ static __global__ void flash_attn_ext_vec(
     const int sequence = blockIdx.z / ne02;
     const int head = blockIdx.z - sequence*ne02;
     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head) : bias;
+    float qpos[ncols];
+    if constexpr (bias_indexed) {
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            qpos[j] = head_bias.rel_pos && ic0 + j < int(ne01.z) ? head_bias.rel_pos[head_bias.n_keys + ic0 + j] : 0.0f;
+        }
+    }
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     Q += s03*sequence + s02* head              + s01*ic0;
     K += s13*sequence + s12*(head / gqa_ratio);
@@ -327,7 +334,7 @@ static __global__ void flash_attn_ext_vec(
         for (int j = 0; j < ncols; ++j) {
             if constexpr (bias_indexed) {
                 const int k = k_VKQ_0 + tid;
-                const float m = head_bias.add(__half2float(maskh[j*ne11 + tid]), ic0 + j, k);
+                const float m = head_bias.add(__half2float(maskh[j*ne11 + tid]), ic0 + j, k, qpos[j]);
                 KQ_reg[j] += slope*m;
                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
             }

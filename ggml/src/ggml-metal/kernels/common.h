@@ -81,6 +81,12 @@ static inline float ue4m3_to_fp32(uint8_t x) {
     return e == 0 ? m*(1.0f/512.0f) : as_type<float>((uint32_t) (((e + 120) << 23) | (m << 20)));
 }
 
+// bin of the compact relative-position bias: the clamped distance for a (query position, key position) pair
+static inline int ggml_metal_fa_rel_pos_bin(float qp, float kp, int extent) {
+    const int dist = (int) (qp - kp);
+    return (uint32_t) dist < (uint32_t) extent ? dist : extent;
+}
+
 // OCP FP8 E4M3 -> IEEE 754 half bit patterns (all 256 encodings are exact in fp16)
 constexpr constant static uint16_t kvalues_f8_e4m3_h[256] = {
     0x0000, 0x1800, 0x1C00, 0x1E00, 0x2000, 0x2100, 0x2200, 0x2300, 0x2400, 0x2480, 0x2500, 0x2580, 0x2600, 0x2680, 0x2700, 0x2780,

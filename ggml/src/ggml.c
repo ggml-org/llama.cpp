@@ -5732,6 +5732,16 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     if (bias->ne[2] != q->ne[1]*q->ne[3]) {
         return false;
     }
+    if (bias_idxs->type == GGML_TYPE_F32) {
+        // compact positional bias: one F32 row per stream with mask->ne[0] cell positions followed by q->ne[1] query positions
+        if (!ggml_is_contiguous(bias_idxs) || !ggml_is_matrix(bias_idxs)) {
+            return false;
+        }
+        if (bias_idxs->ne[0] != mask->ne[0] + q->ne[1] || bias_idxs->ne[1] != q->ne[3]) {
+            return false;
+        }
+        return true;
+    }
     if (bias_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_idxs) || !ggml_is_matrix(bias_idxs)) {
         return false;
     }

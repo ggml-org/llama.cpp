@@ -2277,17 +2277,55 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
-void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
-    GGML_ASSERT(dst->type == GGML_TYPE_I32);
-    const int64_t n_kv = dst->ne[0];
-    std::vector<int32_t> data(n_kv * ubatch->n_tokens);
-    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
-        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
+void llama_kv_cache::set_input_kv_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t n_kv     = dst->ne[0];
+    const int64_t n_stream = dst->ne[3];
+    GGML_ASSERT(n_stream > 0);
+    GGML_ASSERT(ubatch->n_tokens % n_stream == 0);
+    const int64_t n_tps    = ubatch->n_tokens/n_stream;
+
+    std::vector<float> data(n_kv*n_stream);
+
+    for (int64_t s = 0; s < n_stream; ++s) {
+        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[s*n_tps][0]));
         for (int64_t j = 0; j < n_kv; ++j) {
-            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
-            data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
+            // empty cells are masked; -1e9f puts them in the floor bucket after the distance clamp, like the FA path
+            data[s*n_kv + j] = cells.is_empty(j) ? -1e9f : (float) cells.pos_get(j);
         }
     }
+
+    ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+}
+
+// packed relative-attention positions: F32 [n_kv + n_tps, n_stream], one row per stream with
+// the n_kv cell positions followed by the n_tps query positions
+void llama_kv_cache::set_input_rel_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t n_row    = dst->ne[0];
+    const int64_t n_stream = dst->ne[1];
+    GGML_ASSERT(n_stream > 0);
+    GGML_ASSERT(ubatch->n_tokens % n_stream == 0);
+    const int64_t n_tps    = ubatch->n_tokens/n_stream;
+    const int64_t n_kv     = n_row - n_tps;
+    GGML_ASSERT(n_kv >= 0);
+
+    std::vector<float> data(n_row*n_stream);
+
+    for (int64_t s = 0; s < n_stream; ++s) {
+        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[s*n_tps][0]));
+        for (int64_t j = 0; j < n_kv; ++j) {
+            data[s*n_row + j] = cells.is_empty(j) ? -1e9f : (float) cells.pos_get(j);
+        }
+        for (int64_t i = 0; i < n_tps; ++i) {
+            const llama_pos pos = ubatch->pos[s*n_tps + i];
+            GGML_ASSERT(pos >= 0 && pos < (1 << 24));
+            data[s*n_row + n_kv + i] = (float) pos;
+        }
+    }
+
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
@@ -3431,8 +3469,12 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
     kv->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, sinfos[i_cur], kpool, n_kv);
 }
 
-void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
-    kv->set_input_relative_pos(dst, ubatch, extent);
+void llama_kv_cache_context::set_input_kv_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_kv_pos(dst, ubatch);
+}
+
+void llama_kv_cache_context::set_input_rel_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_rel_pos(dst, ubatch);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

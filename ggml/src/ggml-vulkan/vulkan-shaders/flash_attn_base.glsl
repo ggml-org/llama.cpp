@@ -25,6 +25,8 @@ layout (constant_id = 16) const uint32_t BiasBins = 0;
 layout (constant_id = 17) const uint32_t GQA_TOK = 1;
 // Native fp8 FA variants: K dimension of the fp8 coopmat MMA (16 or 32)
 layout (constant_id = 18) const uint32_t FP8_K = 16;
+// Indexed bias index source: 0 = dense I32 [KV, queries], 1 = compact F32 positions [KV + nem1, streams]
+layout (constant_id = 19) const uint32_t REL_POS = 0;
 
 const bool USE_MASK_OPT    = (Flags & 1) != 0;
 const bool MASK_ENABLE     = (Flags & 2) != 0;
@@ -311,8 +313,22 @@ bool fa_bias_row(const in uint32_t r, out uint32_t query, out uint32_t head) {
     return i * Br + r < N;
 }
 
+uint32_t fa_bias_bin(const in uint32_t query, const in uint32_t kv_col) {
+    if (REL_POS != 0) {
+        // compact positions: one F32 row per stream, KV key positions then nem1 query positions
+        // same clamp as ggml_flash_attn_ext_rel_pos_bin in ggml-impl.h
+        const uint32_t stream = query / p.nem1;
+        const uint32_t base   = stream * (p.KV + p.nem1);
+        const float kp = intBitsToFloat(data_bias_idx[base + kv_col]);
+        const float qp = intBitsToFloat(data_bias_idx[base + p.KV + (query - stream * p.nem1)]);
+        const int dist = int(qp - kp);
+        return uint(dist) < (BiasBins - 1) ? uint(dist) : (BiasBins - 1);
+    }
+    return uint(data_bias_idx[query * p.KV + kv_col]);
+}
+
 float fa_bias(const in uint32_t query, const in uint32_t head, const in uint32_t kv_col) {
-    const uint32_t bin = uint32_t(data_bias_idx[query * p.KV + kv_col]);
+    const uint32_t bin = fa_bias_bin(query, kv_col);
     return data_bias_table[(query * p.neq2 + head) * BiasBins + bin];
 }
 
