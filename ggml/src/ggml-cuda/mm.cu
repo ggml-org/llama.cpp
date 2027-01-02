@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
+#include "eq.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
 #include "fusion.cuh"
@@ -509,6 +510,20 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (scale_fold) {
         fusion.x_scale   = ggml_get_src_scale(dst, 0);
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+    }
+
+    // EQ5..EQ8 have a second set of values that MMQ does not support
+    if (ggml_is_eq(src0->type) && (src0->type > GGML_TYPE_EQ4 || ggml_nrows(src1) <= EQ_MAX_NCOLS_OVER_MMQ ||
+            !ggml_cuda_should_use_mmq(src0->type, ggml_cuda_info().devices[ctx.device].cc, ne11, /*n_experts =*/ 0))) {
+        const bool scale_applied = ggml_get_src_scale(dst, 0) != NULL;
+        if (dst->type != GGML_TYPE_F32) {
+            ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
+                ggml_cuda_mul_mat_eq(ctx, src0, src1, dst_f32);
+            });
+            return scale_applied;
+        }
+        ggml_cuda_mul_mat_eq(ctx, src0, src1, dst);
+        return scale_applied;
     }
 
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.

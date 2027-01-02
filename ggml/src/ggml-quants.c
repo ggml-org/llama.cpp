@@ -2,6 +2,7 @@
 #include "ggml-common.h"
 
 #include "ggml-quants.h"
+#include "ggml-eq.h"
 #include "ggml-impl.h"
 #include "ggml-cpu/ggml-cpu-impl.h"
 #include "ggml-cpu.h"
@@ -2553,6 +2554,80 @@ void quantize_row_ptq1_0_ref(const float * GGML_RESTRICT x, block_ptq1_0 * GGML_
         x += 4*sizeof(y->qh);
     }
 }
+
+// ======================== EQ1..EQ8, see ggml-eq.h
+
+static const uint32_t ggml_eq_codebook[GGML_EQ_N_STATES] = GGML_EQ_CODEBOOK;
+
+// UE4M3, the top bit is ignored
+float ggml_eq_scale(uint8_t x) {
+    const int e = (x >> 3) & 15;
+    const int m = x & 7;
+    return e == 0 ? ldexpf((float) m, -9) : ldexpf((float) (8 + m), e - 10);
+}
+
+static inline uint32_t ggml_eq_read_u32(const uint8_t * p) {
+    return (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;
+}
+
+void ggml_eq_decode_word(const uint8_t * GGML_RESTRICT bank, int planes, int g, int8_t * GGML_RESTRICT q) {
+    const uint8_t * words = bank + 1 + GGML_EQ_INIT_SIZE(planes);
+
+    int acc[32] = { 0 };
+    for (int k = 0; k < planes; ++k) {
+        uint32_t state;
+        if (g == 0) {
+            const int bit = 10*k;
+            state = ((uint32_t) bank[1 + bit/8] | (uint32_t) bank[2 + bit/8] << 8) >> (bit%8);
+        } else {
+            state = ggml_eq_read_u32(words + 32*k + 4*(g - 1));
+        }
+        const uint64_t stream = (uint64_t) (state & 0x3ff) << 32 | ggml_eq_read_u32(words + 32*k + 4*g);
+        for (int s = 0; s < 8; ++s) {
+            const uint32_t window = (uint32_t) (stream >> (28 - 4*s)) & 0x3fff;
+            const uint32_t points = ggml_eq_codebook[window & 0x3ff];
+            for (int j = 0; j < 4; ++j) {
+                const int v = (int) ((points >> (8*j)) & 0xff) - 8;
+                acc[4*s + j] = 2*acc[4*s + j] + ((window >> (10 + j)) & 1 ? -v : v);
+            }
+        }
+    }
+    for (int i = 0; i < 32; ++i) {
+        q[i] = (int8_t) acc[i];
+    }
+}
+
+static void dequantize_row_eq(const uint8_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k, int bits) {
+    assert(k % QK_EQ == 0);
+    const int    planes0    = bits <= 4 ? bits : 4;
+    const int    planes1    = bits - planes0;
+    const size_t block_size = GGML_EQ_BLOCK_SIZE(bits);
+
+    for (int64_t i = 0; i < k/QK_EQ; ++i, x += block_size) {
+        const float d0 = ggml_eq_scale(x[0]);
+        const float d1 = planes1 ? d0*ggml_eq_scale(x[GGML_EQ_BANK1])/(float) (64 << planes1) : 0.0f;
+        for (int g = 0; g < 8; ++g) {
+            int8_t q0[32];
+            int8_t q1[32] = { 0 };
+            ggml_eq_decode_word(x, planes0, g, q0);
+            if (planes1) {
+                ggml_eq_decode_word(x + GGML_EQ_BANK1, planes1, g, q1);
+            }
+            for (int j = 0; j < 32; ++j) {
+                *y++ = d0*q0[j] + d1*q1[j];
+            }
+        }
+    }
+}
+
+void dequantize_row_eq1(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_eq((const uint8_t *) x, y, k, 1); }
+void dequantize_row_eq2(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_eq((const uint8_t *) x, y, k, 2); }
+void dequantize_row_eq3(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_eq((const uint8_t *) x, y, k, 3); }
+void dequantize_row_eq4(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_eq((const uint8_t *) x, y, k, 4); }
+void dequantize_row_eq5(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_eq((const uint8_t *) x, y, k, 5); }
+void dequantize_row_eq6(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_eq((const uint8_t *) x, y, k, 6); }
+void dequantize_row_eq7(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_eq((const uint8_t *) x, y, k, 7); }
+void dequantize_row_eq8(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_eq((const uint8_t *) x, y, k, 8); }
 
 void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_PTQ1_0 == 0);
@@ -5807,6 +5882,25 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_TQ2_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_tq2_0, data, nb);
+            } break;
+        case GGML_TYPE_EQ1:
+        case GGML_TYPE_EQ2:
+        case GGML_TYPE_EQ3:
+        case GGML_TYPE_EQ4:
+        case GGML_TYPE_EQ5:
+        case GGML_TYPE_EQ6:
+        case GGML_TYPE_EQ7:
+        case GGML_TYPE_EQ8:
+            {
+                const uint8_t * q     = (const uint8_t *) data;
+                const bool      bank1 = type >= GGML_TYPE_EQ5;
+                for (size_t i = 0; i < nb; ++i, q += ggml_type_size(type)) {
+                    // the one NaN of UE4M3
+                    if ((q[0] & 0x7f) == 0x7f || (bank1 && (q[GGML_EQ_BANK1] & 0x7f) == 0x7f)) {
+                        fprintf(stderr, "ggml_validate_row_data: found nan scale at block %zu\n", i);
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_PTQ1_0:
             {

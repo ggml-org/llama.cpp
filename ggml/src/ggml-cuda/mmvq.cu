@@ -25,7 +25,8 @@ int ggml_cuda_mmvq_get_mmid_max_batch(ggml_type type, int cc) {
 }
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
-    if (!ggml_is_quantized(type) || ne11 > MMVQ_MAX_BATCH_SIZE) {
+    // the EQ types have their own kernel
+    if (!ggml_is_quantized(type) || ggml_is_eq(type) || ne11 > MMVQ_MAX_BATCH_SIZE) {
         return false;
     }
     return ggml_cuda_mmvq_get_config(type, ne11, GGML_CUDA_MMVQ_K_DEFAULT, cc).type != GGML_TYPE_COUNT;

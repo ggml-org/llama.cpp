@@ -419,6 +419,46 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_EQ1] = {
+        .vec_dot                  = ggml_vec_dot_eq1_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_EQ2] = {
+        .vec_dot                  = ggml_vec_dot_eq2_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_EQ3] = {
+        .vec_dot                  = ggml_vec_dot_eq3_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_EQ4] = {
+        .vec_dot                  = ggml_vec_dot_eq4_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_EQ5] = {
+        .vec_dot                  = ggml_vec_dot_eq5_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_EQ6] = {
+        .vec_dot                  = ggml_vec_dot_eq6_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_EQ7] = {
+        .vec_dot                  = ggml_vec_dot_eq7_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_EQ8] = {
+        .vec_dot                  = ggml_vec_dot_eq8_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_PTQ1_0] = {
         .from_float               = quantize_row_ptq1_0,
         .vec_dot                  = ggml_vec_dot_ptq1_0_q8_0,

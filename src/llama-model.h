@@ -838,6 +838,14 @@ struct llama_model {
 
     llama_weight_scales w_scales;
 
+    // the scales of an EQ weight as stored: one for the tensor and one per row
+    struct eq_scales {
+        ggml_tensor * weight;
+        ggml_tensor * scale;
+        ggml_tensor * row_scale;
+    };
+    std::vector<eq_scales> w_eq_scales;
+
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 
@@ -1188,6 +1196,9 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // make the w_scales tensors of the EQ weights
+    void load_tensors_eq_scales();
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

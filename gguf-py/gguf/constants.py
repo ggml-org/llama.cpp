@@ -7948,6 +7948,15 @@ class GGMLQuantizationType(IntEnum):
     Q2_0    = 42
     F8_E4M3 = 43
     PTQ1_0  = 143
+    # Magnitude Elastic
+    EQ1     = 10101
+    EQ2     = 10102
+    EQ3     = 10103
+    EQ4     = 10104
+    EQ5     = 10105
+    EQ6     = 10106
+    EQ7     = 10107
+    EQ8     = 10108
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -8209,6 +8218,14 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
     GGMLQuantizationType.F8_E4M3: (1, 1),
     GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
+    GGMLQuantizationType.EQ1:     (256, 35),
+    GGMLQuantizationType.EQ2:     (256, 68),
+    GGMLQuantizationType.EQ3:     (256, 101),
+    GGMLQuantizationType.EQ4:     (256, 134),
+    GGMLQuantizationType.EQ5:     (256, 169),
+    GGMLQuantizationType.EQ6:     (256, 202),
+    GGMLQuantizationType.EQ7:     (256, 235),
+    GGMLQuantizationType.EQ8:     (256, 268),
 }
 
 
