@@ -1954,6 +1954,34 @@ static void test_filters(testing & t) {
         "foo\n\nbar|foo\n\nbar|foo\n\nbar"
     );
 
+    test_template(t, "indent empty string",
+        "[{{ ''|indent(2) }}][{{ ''|indent(2, blank=true) }}][{{ ''|indent(2, first=true) }}][{{ ''|indent(2, first=true, blank=true) }}][{{ ''|indent('>>>>', first=true) }}][{{ ''|indent(0, first=true) }}]",
+        json::object(),
+        "[][][  ][  ][>>>>][]"
+    );
+
+    test_template(t, "indent with boolean width",
+        "[{{ data|indent(true) }}][{{ data|indent(false) }}]",
+        {{ "data", "foo\nbar" }},
+        "[foo\n bar][foo\nbar]"
+    );
+
+    test_template(t, "indent normalizes crlf and cr newlines",
+        "[{{ crlf|indent(2) }}][{{ cr|indent(2) }}][{{ crlf_only|indent(2, first=true, blank=true) }}][{{ crlf_trail|indent(2, blank=true) }}]",
+        {{"crlf", "a\r\nb"}, {"cr", "a\rb"}, {"crlf_only", "\r\n"}, {"crlf_trail", "a\r\n"}},
+        "[a\n  b][a\n  b][  \n  ][a\n  ]"
+    );
+
+    test_template_error(t, "indent rejects invalid width type",
+        "{{ 'foo\\nbar'|indent(none) }}",
+        "width must be an integer or string"
+    );
+
+    test_template_error(t, "indent rejects unexpected keyword argument",
+        "{{ 'foo\\nbar'|indent(2, bogus=true) }}",
+        "unexpected keyword argument"
+    );
+
     test_template(t, "chained filters",
         "{{ '  HELLO  '|trim|lower }}",
         json::object(),

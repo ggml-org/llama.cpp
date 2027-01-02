@@ -8,6 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <cctype>
 #include <cfloat>
 #include <cmath>
@@ -1228,6 +1229,7 @@ const func_builtins & value_string_t::get_builtins() const {
         }},
         {"tojson", tojson},
         {"indent", [](const func_args &args) -> value {
+            args.ensure_kwargs({"width", "first", "blank"});
             args.ensure_count(1, 4);
             value val_input  = args.get_pos(0);
             value val_width  = args.get_kwarg_or_pos("width", 1);
@@ -1237,7 +1239,9 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("indent() first argument must be a string");
             }
             std::string indent;
-            if (is_val<value_int>(val_width)) {
+            if (val_width->is_undefined()) {
+                indent = "    ";
+            } else if (is_val<value_int>(val_width) || is_val<value_bool>(val_width)) {
                 const int64_t width = val_width->as_int();
                 if (width > 0) {
                     indent.assign(static_cast<size_t>(width), ' ');
@@ -1245,27 +1249,34 @@ const func_builtins & value_string_t::get_builtins() const {
             } else if (is_val<value_string>(val_width)) {
                 indent = val_width->as_string().str();
             } else {
-                indent = "    ";
+                throw raised_exception("indent() width must be an integer or string, got " + val_width->type());
             }
             std::string indented;
-            std::string input = val_input->as_string().str();
-            std::istringstream iss = std::istringstream(input);
-            std::string line;
+            const std::string input = val_input->as_string().str();
+            size_t pos = 0;
             bool is_first_line = true;
-            while (std::getline(iss, line)) {
+            while (true) {
+                const size_t line_start = pos;
+                while (pos < input.size() && input[pos] != '\n' && input[pos] != '\r') {
+                    ++pos;
+                }
+                const std::string_view line(input.data() + line_start, pos - line_start);
                 if (!is_first_line) {
                     indented.push_back('\n');
                 }
                 if (is_first_line ? first : (!line.empty() || blank)) {
                     indented += indent;
                 }
-                indented += line;
+                indented.append(line);
                 is_first_line = false;
-            }
-            if (!input.empty() && input.back() == '\n') {
-                indented.push_back('\n');
-                if (blank) {
-                    indented += indent;
+
+                if (pos >= input.size()) {
+                    break;
+                }
+                if (input[pos] == '\r' && pos + 1 < input.size() && input[pos + 1] == '\n') {
+                    pos += 2;
+                } else {
+                    ++pos;
                 }
             }
 
