@@ -2541,6 +2541,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                           l_warptile_mmqid, m_warptile_mmqid, s_warptile_mmqid,
                           l_warptile_mmqid_int, m_warptile_mmqid_int, s_warptile_mmqid_int,
                           l_warptile_mmqid_int_k, m_warptile_mmqid_int_k, s_warptile_mmqid_int_k;
+    bool mmid_tall_s_tile = false;
     std::array<uint32_t, 3> l_wg_denoms, m_wg_denoms, s_wg_denoms,
                             l_mmq_wg_denoms, m_mmq_wg_denoms, s_mmq_wg_denoms,
                             l_mmq_wg_denoms_k, m_mmq_wg_denoms_k, s_mmq_wg_denoms_k,
@@ -2675,6 +2676,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         l_warptile_mmqid_int_k = { 128,                     128, 128, 32, mul_mat_mm_warp_16 * 2, 64, 1, 4, 4, 1, mul_mat_mm_warp_16 };
         m_warptile_mmqid_int_k = { 128,                      64,  64, 32, mul_mat_mm_warp_16,     32, 1, 2, 2, 1, mul_mat_mm_warp_16 };
         s_warptile_mmqid_int_k = { mul_mat_subgroup_size_32, 32,  32, 32, mul_mat_s_warptile_wm_16, 32, 1, 2, 1, 1, mul_mat_subgroup_size_16 };
+
+        // MoE prefill gives each expert few rows, so most columns of the 64x64 mul_mat_id tile are empty. Use a tall 128x32 s tile instead.
+        if ((device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2) && !device->coopmat_support) {
+            mmid_tall_s_tile = true;
+            s_warptile_id    = { 128, 128, 32, 16, mul_mat_mm_warp_16, 32, 2, tm_m, tn_m, tk_m, mul_mat_mm_warp_16 };
+            s_warptile_mmqid = { 128, 128, 32, 32, mul_mat_mm_warp_8,  32, 2, tm_m, tn_m, tk_m, mul_mat_mm_warp_8 };
+        }
 
         // chip specific tuning
         if (device->architecture == AMD_GCN) {
@@ -3803,8 +3811,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
         };
 
-        std::vector<vk_tile_config> tc_id = {{s_warptile_id, s_wg_denoms, s_align}, {m_warptile_id, m_wg_denoms, m_align}, {l_warptile_id, l_wg_denoms, l_align}};
-        std::vector<vk_tile_config> tc_mmqid = {{s_warptile_mmqid, s_mmq_wg_denoms, s_align}, {m_warptile_mmqid, m_mmq_wg_denoms, m_align}, {l_warptile_mmqid, l_mmq_wg_denoms, l_align}};
+        const std::array<uint32_t, 3> s_id_wg_denoms     = mmid_tall_s_tile ? std::array<uint32_t, 3>{ s_warptile_id[1],    s_warptile_id[2],    1 } : s_wg_denoms;
+        const std::array<uint32_t, 3> s_id_mmq_wg_denoms = mmid_tall_s_tile ? std::array<uint32_t, 3>{ s_warptile_mmqid[1], s_warptile_mmqid[2], 1 } : s_mmq_wg_denoms;
+        std::vector<vk_tile_config> tc_id = {{s_warptile_id, s_id_wg_denoms, s_align}, {m_warptile_id, m_wg_denoms, m_align}, {l_warptile_id, l_wg_denoms, l_align}};
+        std::vector<vk_tile_config> tc_mmqid = {{s_warptile_mmqid, s_id_mmq_wg_denoms, s_align}, {m_warptile_mmqid, m_mmq_wg_denoms, m_align}, {l_warptile_mmqid, l_mmq_wg_denoms, l_align}};
 
         if (device->fp16) {
             // FP16 subgroup path - with dot2 runtime selection
@@ -4054,6 +4064,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             return last;
         };
         device->matmul_id_tile_selector = device->matmul_tile_selector;
+        if (mmid_tall_s_tile) {
+            device->matmul_id_tile_selector = [selector = device->matmul_id_tile_selector](ggml_type type_b, uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
+                                                                                           const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
+                // few rows per expert: the tall s tile has fewer empty columns than the m tile
+                const auto & s = configs[0].unaligned->wg_denoms;
+                if (type_b != GGML_TYPE_Q8_1 && rows_per_expert != 0 && rows_per_expert <= 2 * s[1] && m >= s[0]) return 0;
+                return selector(type_b, m, n, rows_per_expert, shader_core_count, configs);
+            };
+        }
         if (cm1_int_xe2) {
             device->matmul_tile_selector = [selector = device->matmul_tile_selector](ggml_type type_b, uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
                                                                                      const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
