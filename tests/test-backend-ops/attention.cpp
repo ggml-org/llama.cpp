@@ -1335,6 +1335,23 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 64, 1, 232, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
+        // Short lists with duplicate picks, multiple output blocks and a partial last block.
+        test_cases.emplace_back(new test_top_k_rows(type, 256, 4, 13, 16, 3, true, 6, 1, 190));
+        test_cases.emplace_back(new test_top_k_rows(type, 512, 4, 128, 64, 3, true, 1, 1, 1));
+        test_cases.emplace_back(new test_top_k_rows(type, 512, 4, 128, 65, 3, true, 1, 1, 1));
+        test_cases.emplace_back(new test_top_k_rows(type, 1024, 4, 256, 192, 3, true, 5, 1, 1));
+        test_cases.emplace_back(new test_top_k_rows(type, 1024, 4, 256, 193, 3, true, 5, 1, 1));
+        // Signed ordering with repeated picks, and both sides of the single-row/batch dispatch.
+        test_cases.emplace_back(new test_top_k_rows(type, 300, 4, 37, 65, 3, true, 6, 1, 7));
+        test_cases.emplace_back(new test_top_k_rows(type, 4096, 4, 1024, 511, 3, true, 4, 1, 1));
+        test_cases.emplace_back(new test_top_k_rows(type, 4096, 4, 1024, 513, 3, true, 5, 1, 1));
+        test_cases.emplace_back(new test_top_k_rows(type, 8192, 0, 0, 4097, 3, false, 5, 1, 5));
+
+        // Partial words and groups, 128k context, and masks too large for shared memory.
+        test_cases.emplace_back(new test_top_k_rows(type, 1028, 4, 257, 33, 3, true, 19, 1, 9, false, 9));
+        test_cases.emplace_back(new test_top_k_rows(type, 1028, 4, 257, 33, 3, true, 35, 1, 7, false, 17));
+        test_cases.emplace_back(new test_top_k_rows(type, 131328, 4, 32832, 512, 3, true, 16, 1, 2024, true, 8));
+        test_cases.emplace_back(new test_top_k_rows(type, 131073, 0, 0, 64, 3, false, 20, 1, 16, false, 16));
     }
 
 #if 0
