@@ -283,3 +283,20 @@ def test_mtp_draft_matches_target():
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
     assert res.body["tokens"] == tokens_no_draft
+
+
+def test_mtp_repeated_request_is_identical():
+    # the MTP drafter keeps no state from an earlier request, so a repeated request drafts and samples the same tokens
+    global server
+    server = ServerPreset.small_test()
+    server.spec_type = "draft-mtp"
+    server.start()
+    req = {"prompt": "<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n", "n_predict": 128, "temperature": 1.0, "seed": 44, "ignore_eos": True, "cache_prompt": False, "return_tokens": True}
+    res_a = server.make_request("POST", "/completion", data=req)
+    assert res_a.status_code == 200
+    assert res_a.body["timings"]["draft_n"] > 0
+    res_b = server.make_request("POST", "/completion", data=req)
+    assert res_b.status_code == 200
+    assert res_b.body["tokens"] == res_a.body["tokens"]
+    assert res_b.body["timings"]["draft_n"] == res_a.body["timings"]["draft_n"]
+    assert res_b.body["timings"]["draft_n_accepted"] == res_a.body["timings"]["draft_n_accepted"]
