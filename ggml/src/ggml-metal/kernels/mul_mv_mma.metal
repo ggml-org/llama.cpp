@@ -462,8 +462,8 @@ template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt1_rt1")]] kernel mul_mv_mma_t
 template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<2, 1, mul_mv_mma_q8_0>;
 template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_blk<4, 1, mul_mv_mma_q8_0>;
 
-// q5_K scale and min of sub-block j from the 12 packed bytes, held as 3 words
-inline float2 mul_mv_mma_q5_K_scale_min(thread const uint * w, short j) {
+// q4_K/q5_K scale and min of sub-block j from the 12 packed bytes, held as 3 words
+inline float2 mul_mv_mma_k4_scale_min(thread const uint * w, short j) {
     if (j < 4) {
         return float2((w[0] >> 8*j) & 63, (w[1] >> 8*j) & 63);
     }
@@ -471,45 +471,93 @@ inline float2 mul_mv_mma_q5_K_scale_min(thread const uint * w, short j) {
     return float2(((w[2] >> k) & 0xF) | (((w[0] >> (k + 6)) & 3) << 4), ((w[2] >> (k + 4)) & 0xF) | (((w[1] >> (k + 6)) & 3) << 4));
 }
 
-// the A fragments of one qs/qh word: lo holds the 5-bit quants q of the low-nibble sub-block of a pair, hi holds 16*q of the high-nibble sub-block.
-// step e0 takes bytes 0 and 2 of the word, step e1 takes bytes 1 and 3; hs holds the qh bits of the pair.
-inline void mul_mv_mma_q5_K_frags(uint q, uint hs, thread half2 * lo, thread half2 * hi) {
-    const ushort2 qw = as_type<ushort2>(q);
-    const ushort2 hw = as_type<ushort2>(hs);
+// the per-type parts of kernel_mul_mv_mma_k4_f32 for q4_K and q5_K pairs of 32-weight sub-blocks:
+// lo holds the quants q of the low-nibble sub-block, hi holds 16*q of the high-nibble sub-block.
+// step e0 takes bytes 0 and 2 of a word, step e1 takes bytes 1 and 3.
+struct mul_mv_mma_q4_K {
+    typedef block_q4_K block;
 
-    lo[0] = mul_mv_mma_1024_plus((qw        & 0x000F) | ((hw << 4) & 0x0010)) - mma_f16_1024;
-    lo[1] = mul_mv_mma_1024_plus(((qw >> 8) & 0x000F) | ((hw >> 4) & 0x0010)) - mma_f16_1024;
-    hi[0] = mul_mv_mma_1024_plus((qw        & 0x00F0) | ((hw << 7) & 0x0100)) - mma_f16_1024;
-    hi[1] = mul_mv_mma_1024_plus(((qw >> 8) & 0x00F0) | ((hw >> 1) & 0x0100)) - mma_f16_1024;
-}
+    struct a_data {
+        uint2 q;
+        uint  sc[3];
+        uint  dm;
+    };
 
-struct mul_mv_mma_q5_K_a {
-    uint2 q;
-    uint2 h;
-    uint  sc[3];
-    uint  dm;
+    static void load_a(device const block * xb, short p, short fn, thread a_data & a) {
+        device const uint * sp = (device const uint *) xb->scales;
+
+        a.q     = *((device const uint2 *) (xb->qs + 32*p) + fn/2);
+        a.sc[0] = sp[0];
+        a.sc[1] = sp[1];
+        a.sc[2] = sp[2];
+        a.dm    = *((device const uint *) xb);
+    }
+
+    static void frags_word(uint q, thread half2 * lo, thread half2 * hi) {
+        const ushort2 qw = as_type<ushort2>(q);
+
+        lo[0] = mul_mv_mma_1024_plus( qw       & 0x000F) - mma_f16_1024;
+        lo[1] = mul_mv_mma_1024_plus((qw >> 8) & 0x000F) - mma_f16_1024;
+        hi[0] = mul_mv_mma_1024_plus( qw       & 0x00F0) - mma_f16_1024;
+        hi[1] = mul_mv_mma_1024_plus((qw >> 8) & 0x00F0) - mma_f16_1024;
+    }
+
+    static void frags(thread const a_data & a, short p, thread half2 (&out)[2][2][2]) {
+        (void) p;
+        frags_word(a.q.x, out[0][0], out[1][0]);
+        frags_word(a.q.y, out[0][1], out[1][1]);
+    }
 };
 
-template<short NT>
-inline void load_q5_K_mma_a(device const block_q5_K * const x[NT], int ip, short fn, thread mul_mv_mma_q5_K_a * a) {
+struct mul_mv_mma_q5_K {
+    typedef block_q5_K block;
+
+    struct a_data {
+        uint2 q;
+        uint2 h;
+        uint  sc[3];
+        uint  dm;
+    };
+
+    static void load_a(device const block * xb, short p, short fn, thread a_data & a) {
+        device const uint * sp = (device const uint *) xb->scales;
+
+        a.q     = *((device const uint2 *) (xb->qs + 32*p) + fn/2);
+        a.h     = *((device const uint2 *) xb->qh + fn/2);
+        a.sc[0] = sp[0];
+        a.sc[1] = sp[1];
+        a.sc[2] = sp[2];
+        a.dm    = *((device const uint *) xb);
+    }
+
+    static void frags_word(uint q, uint hs, thread half2 * lo, thread half2 * hi) {
+        const ushort2 qw = as_type<ushort2>(q);
+        const ushort2 hw = as_type<ushort2>(hs);
+
+        lo[0] = mul_mv_mma_1024_plus((qw        & 0x000F) | ((hw << 4) & 0x0010)) - mma_f16_1024;
+        lo[1] = mul_mv_mma_1024_plus(((qw >> 8) & 0x000F) | ((hw >> 4) & 0x0010)) - mma_f16_1024;
+        hi[0] = mul_mv_mma_1024_plus((qw        & 0x00F0) | ((hw << 7) & 0x0100)) - mma_f16_1024;
+        hi[1] = mul_mv_mma_1024_plus(((qw >> 8) & 0x00F0) | ((hw >> 1) & 0x0100)) - mma_f16_1024;
+    }
+
+    static void frags(thread const a_data & a, short p, thread half2 (&out)[2][2][2]) {
+        frags_word(a.q.x, a.h.x >> 2*p, out[0][0], out[1][0]);
+        frags_word(a.q.y, a.h.y >> 2*p, out[0][1], out[1][1]);
+    }
+};
+
+template<typename K, short NT>
+inline void load_k4_mma_a(device const typename K::block * const x[NT], int ip, short fn, thread typename K::a_data * a) {
     constexpr short pairs = QK_K/64;
 
     FOR_UNROLL (short t = 0; t < NT; ++t) {
-        device const block_q5_K * xb = x[t] + ip/pairs;
-        device const uint * sp = (device const uint *) xb->scales;
-
-        a[t].q     = *((device const uint2 *) (xb->qs + 32*(ip%pairs)) + fn/2);
-        a[t].h     = *((device const uint2 *) xb->qh + fn/2);
-        a[t].sc[0] = sp[0];
-        a[t].sc[1] = sp[1];
-        a[t].sc[2] = sp[2];
-        a[t].dm    = *((device const uint *) xb);
+        K::load_a(x[t] + ip/pairs, ip%pairs, fn, a[t]);
     }
 }
 
 // xs[rt][e][h]: src1 values of sub-block h of the pair, for the steps (b, b + 1) and (b + 4, b + 5)
 template<short RT>
-inline void load_q5_K_mma_b(device const float2 * const y[RT][2], int ip, thread float2 (*xs)[2][2][2]) {
+inline void load_k4_mma_b(device const float2 * const y[RT][2], int ip, thread float2 (*xs)[2][2][2]) {
     FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
         FOR_UNROLL (short e = 0; e < 2; ++e) {
             FOR_UNROLL (short h = 0; h < 2; ++h) {
@@ -520,10 +568,10 @@ inline void load_q5_K_mma_b(device const float2 * const y[RT][2], int ip, thread
     }
 }
 
-// few-row mat-mat for q5_K over pairs of 32-weight sub-blocks, laid out like mul_mv_mma_q4_0: A lane (m, j) holds qs and qh bytes 4*j .. 4*j + 7 of a pair (j even).
+// few-row mat-mat for q4_K and q5_K over pairs of 32-weight sub-blocks, laid out like mul_mv_mma_q4_0: A lane (m, j) holds qs (and qh for q5_K) bytes 4*j .. 4*j + 7 of a pair (j even).
 // the 1/16 of the in-place high nibbles and the sub-block scales go into the accumulation; the mins are removed with the src1 sums.
-template<short NT, short RT>
-kernel void kernel_mul_mv_mma_q5_K_f32(
+template<short NT, short RT, typename K>
+kernel void kernel_mul_mv_mma_k4_f32(
         constant ggml_metal_kargs_mul_mv_ext & args,
         device const char * src0,
         device const char * src1,
@@ -540,9 +588,9 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
 
     const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
 
-    device const block_q5_K * x[NT];
+    device const typename K::block * x[NT];
     FOR_UNROLL (short t = 0; t < NT; ++t) {
-        x[t] = (device const block_q5_K *) mul_mv_mma_src0_row(tile, args, src0, t);
+        x[t] = (device const typename K::block *) mul_mv_mma_src0_row(tile, args, src0, t);
     }
 
     // B lane k = fm holds src1 values b, b + 1, b + 4, b + 5 of each sub-block, b = 8*(k/2) + 2*(k%2)
@@ -557,17 +605,17 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
 
     const int np = FC_mul_mv_mma_ne00/64;
 
-    mul_mv_mma_q5_K_a an[NT];
+    typename K::a_data an[NT];
     float2 xn[RT][2][2][2];
 
     const int ip0 = min((int) sgitg, np - 1);
-    load_q5_K_mma_a<NT>(x, ip0, tile.fn, an);
-    load_q5_K_mma_b<RT>(y, ip0, xn);
+    load_k4_mma_a<K, NT>(x, ip0, tile.fn, an);
+    load_k4_mma_b<RT>(y, ip0, xn);
 
     for (int ip = sgitg; ip < np; ip += NSG) {
         const short p = ip%pairs;
 
-        mul_mv_mma_q5_K_a ac[NT];
+        typename K::a_data ac[NT];
         float2 xs[RT][2][2][2];
         FOR_UNROLL (short t = 0; t < NT; ++t) {
             ac[t] = an[t];
@@ -582,8 +630,8 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
         }
 
         const int ipn = min(ip + NSG, np - 1);
-        load_q5_K_mma_a<NT>(x, ipn, tile.fn, an);
-        load_q5_K_mma_b<RT>(y, ipn, xn);
+        load_k4_mma_a<K, NT>(x, ipn, tile.fn, an);
+        load_k4_mma_b<RT>(y, ipn, xn);
 
         float c[RT][2][2];
         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
@@ -600,12 +648,11 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
 
         FOR_UNROLL (short t = 0; t < NT; ++t) {
             const float2 dm  = float2(as_type<half2>(ac[t].dm));
-            const float2 sm0 = mul_mv_mma_q5_K_scale_min(ac[t].sc, 2*p + 0);
-            const float2 sm1 = mul_mv_mma_q5_K_scale_min(ac[t].sc, 2*p + 1);
+            const float2 sm0 = mul_mv_mma_k4_scale_min(ac[t].sc, 2*p + 0);
+            const float2 sm1 = mul_mv_mma_k4_scale_min(ac[t].sc, 2*p + 1);
 
             half2 a[2][2][2];
-            mul_mv_mma_q5_K_frags(ac[t].q.x, ac[t].h.x >> 2*p, a[0][0], a[1][0]);
-            mul_mv_mma_q5_K_frags(ac[t].q.y, ac[t].h.y >> 2*p, a[0][1], a[1][1]);
+            K::frags(ac[t], p, a);
 
             FOR_UNROLL (short hh = 0; hh < 2; ++hh) {
                 simdgroup_float8x8 mp[RT];
@@ -642,12 +689,16 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
     mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
 }
 
-template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<1, 1>;
-template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<2, 1>;
-template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<4, 1>;
-template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<1, 2>;
-template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<2, 2>;
-template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<4, 2>;
+template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_k4_f32<1, 1, mul_mv_mma_q4_K>;
+template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_k4_f32<2, 1, mul_mv_mma_q4_K>;
+template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_k4_f32<4, 1, mul_mv_mma_q4_K>;
+
+template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_k4_f32<1, 1, mul_mv_mma_q5_K>;
+template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_k4_f32<2, 1, mul_mv_mma_q5_K>;
+template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_k4_f32<4, 1, mul_mv_mma_q5_K>;
+template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_k4_f32<1, 2, mul_mv_mma_q5_K>;
+template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_k4_f32<2, 2, mul_mv_mma_q5_K>;
+template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_k4_f32<4, 2, mul_mv_mma_q5_K>;
 
 // few-row mat-mat for any type with a 16-weight dequantizer: a lane dequantizes 16 consecutive weights of a 64-weight chunk once for all src1 rows.
 // MMA step s at MMA-k index j reads chunk weight 16*(j/2) + 8*(j%2) + s.
@@ -745,12 +796,15 @@ template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt1_rt2")]] kernel mul_mv_mma_t
 template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 2, block_q8_0, 2, dequantize_q8_0>;
 template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 2, block_q8_0, 2, dequantize_q8_0>;
 
+template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 2, block_q4_K, QK_NL, dequantize_q4_K>;
+template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 2, block_q4_K, QK_NL, dequantize_q4_K>;
+template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 2, block_q4_K, QK_NL, dequantize_q4_K>;
+
 MUL_MV_MMA_GEN("f32",  float4x4,   1,     dequantize_f32)
 MUL_MV_MMA_GEN("f16",  half4x4,    1,     dequantize_f16)
 MUL_MV_MMA_GEN("q4_1", block_q4_1, 2,     dequantize_q4_1)
 MUL_MV_MMA_GEN("q5_0", block_q5_0, 2,     dequantize_q5_0)
 MUL_MV_MMA_GEN("q5_1", block_q5_1, 2,     dequantize_q5_1)
-MUL_MV_MMA_GEN("q4_K", block_q4_K, QK_NL, dequantize_q4_K)
 MUL_MV_MMA_GEN("q6_K", block_q6_K, QK_NL, dequantize_q6_K)
 
 #if defined(GGML_METAL_HAS_BF16)
