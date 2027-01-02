@@ -82,12 +82,36 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
 
+// Returns true if prec specifies a requirement at least as precise as min_prec (smaller enum value = higher precision).
+static bool ggml_cuda_prec_at_least(const ggml_prec prec, const ggml_prec min_prec) {
+    return prec != GGML_PREC_UNDEFINED && prec <= min_prec;
+}
+
 // the output type of the cuBLAS GEMM for a compute type: F32 or the compute type (the BF16 GEMM writes a BF16 dst directly)
-static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, const ggml_type type_dst, const int cc) {
+static ggml_type ggml_cuda_cublas_preferred_type(
+        const ggml_type compute_type, const ggml_type type_dst, const ggml_prec prec_acc, const int cc, const bool prefer_fp32_acc, const int64_t ne10) {
     switch (compute_type) {
         case GGML_TYPE_F16:
-            return cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+            if (ggml_cuda_prec_at_least(prec_acc, GGML_PREC_BF16)) {
+                return GGML_TYPE_F32;
+            }
+            if (GGML_CUDA_CC_IS_CDNA(cc)) {
+                // On CDNA (e.g. MI100), F16->F16 with FP32 accumulation uses faster Tensile kernels for larger K,
+                // while F16->F32 avoids the conversion overhead for small K.
+                return ne10 > 128 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+            }
+            if (cc == GGML_CUDA_CC_VOLTA || cc == GGML_CUDA_CC_DP4A || prefer_fp32_acc || GGML_CUDA_CC_IS_RDNA4(cc)) {
+                return GGML_TYPE_F32;
+            }
+            // On GeForce (Ampere+), small K is output-bandwidth-bound so writing F32 directly avoids F16->F32 conversion overhead.
+            if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && ne10 <= 512) {
+                return GGML_TYPE_F32;
+            }
+            return GGML_TYPE_F16;
         case GGML_TYPE_BF16:
+            if (ggml_cuda_prec_at_least(prec_acc, GGML_PREC_TF32)) {
+                return type_dst == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+            }
             return type_dst == GGML_TYPE_BF16 || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_CDNA(cc) ?
                 GGML_TYPE_BF16 : GGML_TYPE_F32;
         default:
@@ -186,8 +210,14 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     }
 
     char * dst_ptr = (char *) dst->data;
+    const size_t dst_ts = ggml_type_size(dst->type);
     size_t nbd2 = dst->nb[2];
     size_t nbd3 = dst->nb[3];
+
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const ggml_prec prec_acc  = ggml_prec_get_acc(dst);
+    const ggml_prec prec_src0 = ggml_prec_get_src(dst, 0);
+    const ggml_prec prec_src1 = ggml_prec_get_src(dst, 1);
 
     cublasComputeType_t cu_compute_type = traits::compute_type;
     cudaDataType_t cu_data_type = traits::data_type;
@@ -201,7 +231,23 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         cu_data_type = batched_mul_mat_traits<GGML_TYPE_F32>::data_type;
         alpha = batched_mul_mat_traits<GGML_TYPE_F32>::get_alpha();
         beta = batched_mul_mat_traits<GGML_TYPE_F32>::get_beta();
+    } else if (compute_type == GGML_TYPE_F16 &&
+            (ggml_cuda_prec_at_least(prec_acc, GGML_PREC_BF16) ||
+             GGML_CUDA_CC_IS_CDNA(cc) || (GGML_CUDA_CC_IS_RDNA2(cc) && (ne12 > 1 || ne13 > 1)))) {
+        // CDNA MFMA requires FP32 accumulation (HIPBLAS_COMPUTE_16F falls back to slow non-MFMA kernels).
+        // RDNA2 batched F16 GEMM is also much faster with HIPBLAS_COMPUTE_32F than HIPBLAS_COMPUTE_16F.
+        cu_compute_type = batched_mul_mat_traits<GGML_TYPE_F32>::compute_type;
+        alpha = batched_mul_mat_traits<GGML_TYPE_F32>::get_alpha();
+        beta = batched_mul_mat_traits<GGML_TYPE_F32>::get_beta();
     }
+
+    const bool use_default_math = compute_type == GGML_TYPE_F32 &&
+        ((prec_src0 == GGML_PREC_F32 && src0->type == GGML_TYPE_F32) ||
+         (prec_src1 == GGML_PREC_F32 && src1->type == GGML_TYPE_F32));
+    if (use_default_math) {
+        CUBLAS_CHECK(cublasSetMathMode(cublas_h, CUBLAS_DEFAULT_MATH));
+    }
+    const auto cu_algo = use_default_math ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
 
     bool scale_alpha = false;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
@@ -246,7 +292,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                            src1_ptr, cu_data_type_b, s11,
                     beta,   dst_ptr, cu_data_type,   ldc,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    cu_algo));
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
@@ -262,11 +308,24 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 beta,   dst_ptr, cu_data_type,   ldc, ne1*ldc, // strideC
                 ne12*ne13,
                 cu_compute_type,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                cu_algo));
+    } else if (ne02 == 1 && ne03 == 1 && is_src1_cont_2 && GGML_CUDA_CC_IS_AMD(cc)) {
+        // src0 is a single matrix broadcast across strided batches; use strideA = 0.
+        const int64_t smb = ne12 == 1 ? s13 : s12;
+        const int64_t smc = (ne12 == 1 ? nbd3 : nbd2) / dst_ts;
+        CUBLAS_CHECK(
+        cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                ne01, ne11, ne10,
+                alpha, src0_ptr, cu_data_type_a, s01, 0,   // strideA
+                       src1_ptr, cu_data_type_b, s11, smb, // strideB
+                beta,   dst_ptr, cu_data_type,   ldc, smc, // strideC
+                ne12*ne13,
+                cu_compute_type,
+                cu_algo));
     } else if (r2 == 1 && ne03 == 1 && ne02 > 1 && is_src0_cont_2 && is_src1_cont_2) {
         // src0 is broadcast across dim 3 only and src0, src1 are contiguous across dim 2
         // use one cublasGemmStridedBatchedEx per dim 3 index
-        const int64_t stride_c = nbd2 / ggml_type_size(dst->type);
+        const int64_t stride_c = nbd2 / dst_ts;
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             CUBLAS_CHECK(
             cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -276,7 +335,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     beta,   dst_ptr + i13*nbd3, cu_data_type,   ldc, stride_c, // strideC
                     ne12,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    cu_algo));
         }
     } else {
         const size_t nb02_eff = s02 * sizeof(cuda_t);
@@ -326,7 +385,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ldc,
                     ne23,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    cu_algo));
         } else {
             for (int64_t i13 = 0; i13 < ne13; ++i13) {
                 const int64_t i03 = i13 / r3;
@@ -350,11 +409,15 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                            b_i, cu_data_type_b, s11,
                                     beta,  c_i, cu_data_type,   ldc,
                                     cu_compute_type,
-                                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                    cu_algo));
                     }
                 }
             }
         }
+    }
+
+    if (use_default_math) {
+        CUBLAS_CHECK(cublasSetMathMode(cublas_h, CUBLAS_TF32_TENSOR_OP_MATH));
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
@@ -395,14 +458,18 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
 // returns true if the GEMM applied the weight scale of dst
 static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const ggml_prec prec = ggml_prec_get_acc(dst);
+    const bool prefer_fp32_acc = ggml_cuda_info().devices[ctx.device].prefer_fp32_acc;
+    const ggml_prec prec_acc  = ggml_prec_get_acc(dst);
+    const ggml_prec prec_src0 = ggml_prec_get_src(dst, 0);
+    const ggml_prec prec_src1 = ggml_prec_get_src(dst, 1);
+
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
+        if (prefer_fp32_acc || (ggml_cuda_prec_at_least(prec_acc, GGML_PREC_BF16) && fast_bf16_hardware_available(cc))) {
             compute_type = GGML_TYPE_BF16;
         }
-    } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
+    } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc) && cc != GGML_CUDA_CC_DP4A) {
         compute_type = GGML_TYPE_F32;
     } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
         if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
@@ -412,11 +479,19 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             compute_type = GGML_TYPE_F32;
         }
     }
-    // F16 is the only compute type that can not satisfy a request for BF16
-    if (prec == GGML_PREC_BF16 && compute_type == GGML_TYPE_F16) {
-        compute_type = fast_bf16_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
-    } else if (prec == GGML_PREC_F32) {
+
+    // Do not downcast src0 or src1 below their requested precision.
+    // F32 and TF32 both require GGML_TYPE_F32 inputs; ggml_cuda_mul_mat_cublas_impl disables TF32 only for GGML_PREC_F32.
+    const bool need_f32_src =
+        (ggml_cuda_prec_at_least(prec_src0, GGML_PREC_TF32) && src0->type == GGML_TYPE_F32) ||
+        (ggml_cuda_prec_at_least(prec_src1, GGML_PREC_TF32) && src1->type == GGML_TYPE_F32);
+    const bool need_bf16_src =
+        (ggml_cuda_prec_at_least(prec_src0, GGML_PREC_BF16) && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16)) ||
+        (ggml_cuda_prec_at_least(prec_src1, GGML_PREC_BF16) && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16));
+    if (need_f32_src) {
         compute_type = GGML_TYPE_F32;
+    } else if (need_bf16_src && compute_type == GGML_TYPE_F16) {
+        compute_type = fast_bf16_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
     }
 
     const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
@@ -438,7 +513,7 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 
     // if the GEMM writes another type than dst, it writes a temporary tensor that is then converted into dst;
     // the temporary tensor takes this function again so that the F32 GEMM below is chunked for it as well
-    const ggml_type type_cublas = ggml_cuda_cublas_preferred_type(compute_type, dst->type, cc);
+    const ggml_type type_cublas = ggml_cuda_cublas_preferred_type(compute_type, dst->type, prec_acc, cc, prefer_fp32_acc, src1->ne[0]);
     if (type_cublas != dst->type) {
         bool scale_applied = false;
         ggml_cuda_mul_mat_via_type(ctx, dst, type_cublas, [&](ggml_tensor * dst_cublas) {
@@ -711,8 +786,14 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(nb12 % nb11 == 0);
     GGML_ASSERT(nb2  % nb1  == 0);
 
-    const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
+    const ggml_prec prec_src1 = ggml_prec_get_src(dst, 1);
+    ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc) && cc != GGML_CUDA_CC_DP4A)
         || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type) ? GGML_TYPE_F32 : src0->type;
+    if (ggml_cuda_prec_at_least(prec_src1, GGML_PREC_TF32) && src1->type == GGML_TYPE_F32) {
+        type_src1_sorted = GGML_TYPE_F32;
+    } else if (ggml_cuda_prec_at_least(prec_src1, GGML_PREC_BF16) && type_src1_sorted == GGML_TYPE_F16) {
+        type_src1_sorted = fast_bf16_hardware_available(cc) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+    }
     const ggml_type type_dst_sorted  = GGML_TYPE_F32;
     const size_t ts_src1_sorted = ggml_type_size(type_src1_sorted);
     const size_t ts_dst_sorted  = ggml_type_size(type_dst_sorted);
@@ -830,7 +911,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
         dst_slice.data   = dst_data_cur;
 
-        ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+        if (ggml_cuda_prec_at_least(prec_src1, GGML_PREC_BF16) ||
+                (prec_src1 == GGML_PREC_F16 && (ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type)))) {
+            ggml_cuda_mul_mat_cublas(ctx, &src0_slice, &src1_slice, &dst_slice);
+        } else {
+            ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+        }
         CUDA_CHECK(cudaGetLastError());
 
         src1_data_cur += src1_slice.nb[2];
