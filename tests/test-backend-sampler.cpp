@@ -34,6 +34,7 @@ struct test_params {
 
 static llama_model_ptr load_model(const test_args & args) {
     auto mparams = llama_model_default_params();
+    mparams.load_mtp = args.test == "test_mtp_catch_up";
 
     ggml_backend_dev_t devs[2] = { nullptr, nullptr };
 
@@ -2219,6 +2220,78 @@ static void test_top_k_from_logits(const test_params & params) {
     }
 }
 
+// Run with --test test_mtp_catch_up --model <Qwen MTP head>. Requesting the final
+// catch-up row forces the full layer and gives a reference for the cache-only path.
+static void test_mtp_catch_up(const test_params & params) {
+    auto * model = params.model.get();
+    GGML_ASSERT(model && llama_model_n_layer_nextn(model) == 1);
+    const size_t width = llama_model_n_embd_nextn(model);
+    std::vector<float> h(width);
+    for (size_t i = 0; i < width; ++i) {
+        h[i] = std::sin(0.1f*i);
+    }
+
+    auto run = [&](bool full, std::vector<llama_token> & candidates) {
+        llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(10));
+        auto cp = llama_context_default_params();
+        cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        cp.n_ctx    = 512;
+        cp.n_batch  = cp.n_ubatch = 64;
+        cp.no_perf  = false;
+        llama_context_ptr ctx(llama_init_from_model(model, cp));
+        GGML_ASSERT(ctx && llama_set_sampler(ctx.get(), 0, chain.get()));
+        llama_set_embeddings_nextn(ctx.get(), true, true);
+
+        std::vector<float> result;
+        llama_pos pos = 0;
+        common_batch batch(ctx.get());
+        // Cross the first Qwen4Exp pool size change at 256 tokens.
+        for (int step = 0; step < 108; ++step) {
+            const bool draft = step % 2 != 0;
+            const int n = draft ? 1 : 4;
+            batch.clear();
+            for (int i = 0; i < n; ++i, ++pos) {
+                const int idx = batch.add(10 + pos, pos, 0, draft || (full && i == n - 1));
+                GGML_ASSERT(batch.set_embd_state(idx, { h.data(), 1, width }));
+            }
+            GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+            if (draft) {
+                const float * hidden = llama_get_embeddings_nextn_ith(ctx.get(), 0);
+                const float * logits = llama_get_sampled_logits_ith(ctx.get(), 0);
+                const llama_token * ids = llama_get_sampled_candidates_ith(ctx.get(), 0);
+                GGML_ASSERT(hidden && logits && ids);
+                GGML_ASSERT(llama_get_sampled_logits_count_ith(ctx.get(), 0) == 10);
+                GGML_ASSERT(llama_get_sampled_candidates_count_ith(ctx.get(), 0) == 10);
+                result.insert(result.end(), hidden, hidden + width);
+
+                // Backend top-k can return the same candidates in a different order.
+                std::map<llama_token, float> top;
+                for (int i = 0; i < 10; ++i) {
+                    top.emplace(ids[i], logits[i]);
+                }
+                GGML_ASSERT(top.size() == 10);
+                for (const auto & entry : top) {
+                    result.push_back(entry.second);
+                    candidates.push_back(entry.first);
+                }
+            }
+        }
+        GGML_ASSERT(llama_perf_context(ctx.get()).n_reused > 0);
+        return result;
+    };
+
+    std::vector<llama_token> ids_ref, ids_cur;
+    const auto ref = run(true,  ids_ref);
+    const auto cur = run(false, ids_cur);
+    GGML_ASSERT(ids_ref == ids_cur);
+    GGML_ASSERT(ref.size() == cur.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        GGML_ASSERT(std::abs(ref[i] - cur[i]) <= 1e-4f*(1.0f + std::abs(ref[i])));
+    }
+    printf("MTP catch-up and backend graph reuse test PASSED\n");
+}
+
 struct backend_test_case {
     std::string name;
     void (*fn)(const test_params &);
@@ -2227,6 +2300,7 @@ struct backend_test_case {
 
 // note: test names are "test_<suffix>" and match the function implementing them
 static const backend_test_case BACKEND_TESTS[] = {
+    { "test_mtp_catch_up",          test_mtp_catch_up,          false },
     // single sampler
     { "test_greedy",                 test_greedy,                 true },
     { "test_greedy_filtered",        test_greedy_filtered,        true },
