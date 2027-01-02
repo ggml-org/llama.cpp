@@ -25,6 +25,14 @@
 
 #define UNUSED GGML_UNUSED
 
+// A super-block scale that is nonzero in fp32 can still round to zero when converted to fp16 (below the smallest fp16 subnormal, 2^-24). Storing zero silently erases the whole block even though the format can represent it: flooring the scale to the smallest nonzero fp16 value and rescaling the per-group sub-scales by the same ratio keeps the encoded products intact.
+static float ggml_quants_floor_fp16_nonzero(float v) {
+    if (v != 0.f && GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(v)) == 0.f) {
+        return copysignf(0x1p-24f, v);
+    }
+    return v;
+}
+
 // index of the nearest kvalues_iq4nl value, with mid[k] = (values[k] + values[k+1])/2
 // for this table it matches a binary search with the tie rule x - values[k] < values[k+1] - x for every float x
 static inline int best_index_iq4nl(const float * GGML_RESTRICT mid, float x) {
@@ -1494,8 +1502,10 @@ void quantize_row_q4_K_ref(const float * GGML_RESTRICT x, block_q4_K * GGML_REST
             }
         }
 
-        float inv_scale = max_scale > 0 ? 63.f/max_scale : 0.f;
-        float inv_min   = max_min   > 0 ? 63.f/max_min   : 0.f;
+        const float d_all = ggml_quants_floor_fp16_nonzero(max_scale/63.f);
+        const float d_min = ggml_quants_floor_fp16_nonzero(max_min/63.f);
+        float inv_scale = d_all > 0 ? 1.f/d_all : 0.f;
+        float inv_min   = d_min > 0 ? 1.f/d_min : 0.f;
         for (int j = 0; j < QK_K/32; ++j) {
             uint8_t ls = nearest_int(inv_scale*scales[j]);
             uint8_t lm = nearest_int(inv_min*mins[j]);
@@ -1510,8 +1520,8 @@ void quantize_row_q4_K_ref(const float * GGML_RESTRICT x, block_q4_K * GGML_REST
                 y[i].scales[j-0] |= ((lm >> 4) << 6);
             }
         }
-        y[i].d = GGML_FP32_TO_FP16(max_scale/63.f);
-        y[i].dmin = GGML_FP32_TO_FP16(max_min/63.f);
+        y[i].d = GGML_FP32_TO_FP16(d_all);
+        y[i].dmin = GGML_FP32_TO_FP16(d_min);
 
         uint8_t sc, m;
         for (int j = 0; j < QK_K/32; ++j) {
@@ -1595,6 +1605,18 @@ static void quantize_row_q4_K_impl(const float * GGML_RESTRICT x, block_q4_K * G
 
         float d_block = make_qp_quants(QK_K/32, 63, scales, Ls, sw);
         float m_block = make_qp_quants(QK_K/32, 63, mins,   Lm, sw);
+        const float d_block_floored = ggml_quants_floor_fp16_nonzero(d_block);
+        if (d_block_floored != d_block) {
+            const float ratio = d_block/d_block_floored;
+            for (int j = 0; j < QK_K/32; ++j) Ls[j] = MIN(63, nearest_int(ratio*Ls[j]));
+            d_block = d_block_floored;
+        }
+        const float m_block_floored = ggml_quants_floor_fp16_nonzero(m_block);
+        if (m_block_floored != m_block) {
+            const float ratio = m_block/m_block_floored;
+            for (int j = 0; j < QK_K/32; ++j) Lm[j] = MIN(63, nearest_int(ratio*Lm[j]));
+            m_block = m_block_floored;
+        }
         for (int j = 0; j < QK_K/32; ++j) {
             uint8_t ls = Ls[j];
             uint8_t lm = Lm[j];
@@ -1681,8 +1703,10 @@ void quantize_row_q5_K_ref(const float * GGML_RESTRICT x, block_q5_K * GGML_REST
             }
         }
 
-        float inv_scale = max_scale > 0 ? 63.f/max_scale : 0.f;
-        float inv_min   = max_min   > 0 ? 63.f/max_min   : 0.f;
+        const float d_all = ggml_quants_floor_fp16_nonzero(max_scale/63.f);
+        const float d_min = ggml_quants_floor_fp16_nonzero(max_min/63.f);
+        float inv_scale = d_all > 0 ? 1.f/d_all : 0.f;
+        float inv_min   = d_min > 0 ? 1.f/d_min : 0.f;
         for (int j = 0; j < QK_K/32; ++j) {
             uint8_t ls = nearest_int(inv_scale*scales[j]);
             uint8_t lm = nearest_int(inv_min*mins[j]);
@@ -1697,8 +1721,8 @@ void quantize_row_q5_K_ref(const float * GGML_RESTRICT x, block_q5_K * GGML_REST
                 y[i].scales[j-0] |= ((lm >> 4) << 6);
             }
         }
-        y[i].d = GGML_FP32_TO_FP16(max_scale/63.f);
-        y[i].dmin = GGML_FP32_TO_FP16(max_min/63.f);
+        y[i].d = GGML_FP32_TO_FP16(d_all);
+        y[i].dmin = GGML_FP32_TO_FP16(d_min);
 
         uint8_t sc, m;
         for (int j = 0; j < QK_K/32; ++j) {
@@ -1801,6 +1825,18 @@ static void quantize_row_q5_K_impl(const float * GGML_RESTRICT x, block_q5_K * G
 
         float d_block = make_qp_quants(QK_K/32, 63, scales, Ls, sw);
         float m_block = make_qp_quants(QK_K/32, 63, mins,   Lm, sw);
+        const float d_block_floored = ggml_quants_floor_fp16_nonzero(d_block);
+        if (d_block_floored != d_block) {
+            const float ratio = d_block/d_block_floored;
+            for (int j = 0; j < QK_K/32; ++j) Ls[j] = MIN(63, nearest_int(ratio*Ls[j]));
+            d_block = d_block_floored;
+        }
+        const float m_block_floored = ggml_quants_floor_fp16_nonzero(m_block);
+        if (m_block_floored != m_block) {
+            const float ratio = m_block/m_block_floored;
+            for (int j = 0; j < QK_K/32; ++j) Lm[j] = MIN(63, nearest_int(ratio*Lm[j]));
+            m_block = m_block_floored;
+        }
 
         for (int j = 0; j < QK_K/32; ++j) {
             uint8_t ls = Ls[j];
@@ -1909,7 +1945,11 @@ void quantize_row_q6_K_ref(const float * GGML_RESTRICT x, block_q6_K * GGML_REST
         }
 
         float iscale = -128.f/max_scale;
-        y[i].d = GGML_FP32_TO_FP16(1/iscale);
+        const float d_all = ggml_quants_floor_fp16_nonzero(1/iscale);
+        if (d_all != 1/iscale) {
+            iscale = 1.f/d_all;
+        }
+        y[i].d = GGML_FP32_TO_FP16(d_all);
         for (int ib = 0; ib < QK_K/16; ++ib) {
             y[i].scales[ib] = MIN(127, nearest_int(iscale*scales[ib]));
         }
@@ -2023,7 +2063,11 @@ static void quantize_row_q6_K_impl(const float * GGML_RESTRICT x, block_q6_K * G
         }
 
         float iscale = -128.f/max_scale;
-        y[i].d = GGML_FP32_TO_FP16(1/iscale);
+        const float d_all = ggml_quants_floor_fp16_nonzero(1/iscale);
+        if (d_all != 1/iscale) {
+            iscale = 1.f/d_all;
+        }
+        y[i].d = GGML_FP32_TO_FP16(d_all);
         for (int ib = 0; ib < QK_K/16; ++ib) {
             y[i].scales[ib] = MIN(127, nearest_int(iscale*scales[ib]));
         }
