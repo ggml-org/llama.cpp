@@ -281,9 +281,6 @@ static std::unordered_map<char, std::string> GRAMMAR_LITERAL_ESCAPES = {
     {'\r', "\\r"}, {'\n', "\\n"}, {'"', "\\\""}, {'-', "\\-"}, {']', "\\]"}, {'\\', "\\\\"}
 };
 
-static std::unordered_set<char> NON_LITERAL_SET = {'|', '.', '(', ')', '[', ']', '{', '}', '*', '+', '?', '^', '$'};
-static std::unordered_set<char> ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS = {'^', '$', '.', '[', ']', '(', ')', '|', '{', '}', '*', '+', '?'};
-
 static std::string replacePattern(const std::string & input, const std::regex & regex, const std::function<std::string(const std::smatch  &)> & replacement) {
     std::smatch match;
     std::string result;
@@ -328,31 +325,246 @@ std::string gbnf_format_rule_name(const std::string & name) {
     return out;
 }
 
-static size_t gbnf_escape_length(const std::string & pattern, size_t pos) {
-    if (pos + 1 >= pattern.length() || pattern[pos] != '\\') {
-        return 0;
+struct codepoint_set {
+    static constexpr uint32_t MAX_CODEPOINT = 0x10FFFF;
+
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+
+    bool empty() const { return ranges.empty(); }
+
+    void add(uint32_t cp) { add(cp, cp); }
+
+    void add(const codepoint_set & other) {
+        ranges.insert(ranges.end(), other.ranges.begin(), other.ranges.end());
     }
-    size_t n_hex = 0;
-    switch (pattern[pos + 1]) {
-        case 'x': n_hex = 2; break;
-        case 'u': n_hex = 4; break;
-        case 'U': n_hex = 8; break;
-        // keep in sync with parse_char() in src/llama-grammar.cpp
-        case 't': case 'r': case 'n': case '\\': case '"': case '[': case ']': case '-':
-            return 2;
+
+    void add(uint32_t lo, uint32_t hi) {
+        if (lo > hi || lo > MAX_CODEPOINT) {
+            return;
+        }
+        ranges.emplace_back(lo, std::min(hi, MAX_CODEPOINT));
+    }
+
+    // Must be called after building the set to sort and merge intervals.
+    void normalize() {
+        if (ranges.size() <= 1) {
+            return;
+        }
+        std::sort(ranges.begin(), ranges.end());
+        size_t w = 0;
+        for (size_t i = 1; i < ranges.size(); i++) {
+            if (ranges[i].first <= ranges[w].second + 1) {
+                ranges[w].second = std::max(ranges[w].second, ranges[i].second);
+            } else {
+                ranges[++w] = ranges[i];
+            }
+        }
+        ranges.resize(w + 1);
+    }
+
+    void remove(uint32_t lo, uint32_t hi) {
+        if (lo > hi || ranges.empty()) {
+            return;
+        }
+        std::vector<std::pair<uint32_t, uint32_t>> next;
+        next.reserve(ranges.size() + 1);
+        for (const auto & r : ranges) {
+            if (r.second < lo || r.first > hi) {
+                next.push_back(r);
+            } else {
+                if (r.first < lo) {
+                    next.emplace_back(r.first, lo - 1);
+                }
+                if (hi < r.second) {
+                    next.emplace_back(hi + 1, r.second);
+                }
+            }
+        }
+        ranges = std::move(next);
+    }
+
+    bool contains(uint32_t cp) const {
+        auto it = std::upper_bound(
+            ranges.begin(), ranges.end(), cp,
+            [](uint32_t v, const std::pair<uint32_t, uint32_t> & r) { return v < r.first; });
+        if (it == ranges.begin()) {
+            return false;
+        }
+        --it;
+        return cp <= it->second;
+    }
+
+    codepoint_set complement() const {
+        codepoint_set res;
+        uint32_t cur = 0;
+        for (const auto & r : ranges) {
+            if (cur < r.first) {
+                res.ranges.emplace_back(cur, r.first - 1);
+            }
+            if (r.second == MAX_CODEPOINT) {
+                return res;
+            }
+            cur = r.second + 1;
+        }
+        if (cur <= MAX_CODEPOINT) {
+            res.ranges.emplace_back(cur, MAX_CODEPOINT);
+        }
+        return res;
+    }
+};
+
+static bool parse_shorthand_char_set(char esc, codepoint_set & out) {
+    codepoint_set base;
+    switch (esc) {
+        case 'd':
+        case 'D':
+            base.add('0', '9');
+            break;
+        case 'w':
+        case 'W':
+            base.add('0', '9');
+            base.add('A', 'Z');
+            base.add('_');
+            base.add('a', 'z');
+            break;
+        case 's':
+        case 'S':
+            // ECMA-262 WhiteSpace + LineTerminator
+            base.add(0x09, 0x0D);
+            base.add(' ');
+            base.add(0x00A0);
+            base.add(0x1680);
+            base.add(0x2000, 0x200A);
+            base.add(0x2028, 0x2029);
+            base.add(0x202F);
+            base.add(0x205F);
+            base.add(0x3000);
+            base.add(0xFEFF);
+            break;
         default:
-            return 0;
+            return false;
     }
-    if (pos + 2 + n_hex > pattern.length()) {
-        return 0;
+    base.normalize();
+    out = (esc == 'D' || esc == 'W' || esc == 'S') ? base.complement() : std::move(base);
+    return true;
+}
+
+// Format a single code point inside a GBNF [...] / [^...] character class.
+static std::string format_gbnf_class_char(uint32_t cp, bool escape_caret) {
+    if (cp == '\\') { return "\\\\"; }
+    if (cp == ']')  { return "\\]"; }
+    if (cp == '-')  { return "\\-"; }
+    if (cp == '^' && escape_caret) { return "\\x5E"; }
+    if (cp >= 0x20 && cp <= 0x7E) {
+        return std::string(1, static_cast<char>(cp));
     }
-    for (size_t i = pos + 2; i < pos + 2 + n_hex; i++) {
-        char h = pattern[i];
-        if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) {
-            return 0;
+    char buf[16];
+    if (cp <= 0xFF) {
+        snprintf(buf, sizeof(buf), "\\x%02X", cp);
+    } else if (cp <= 0xFFFF) {
+        snprintf(buf, sizeof(buf), "\\u%04X", cp);
+    } else {
+        snprintf(buf, sizeof(buf), "\\U%08X", cp);
+    }
+    return buf;
+}
+
+static std::string format_gbnf_class(const codepoint_set & s, bool negated) {
+    std::string out = negated ? "[^" : "[";
+    bool first = true;
+    for (const auto & r : s.ranges) {
+        out += format_gbnf_class_char(r.first, !negated && first);
+        first = false;
+        if (r.first < r.second) {
+            out += '-';
+            out += format_gbnf_class_char(r.second, false);
         }
     }
-    return 2 + n_hex;
+    out += ']';
+    return out;
+}
+
+static constexpr std::pair<uint32_t, char> JSON_SHORT_ESCAPES[] = {
+    { '"',  '"'  },
+    { '\\', '\\' },
+    { 0x08, 'b'  },
+    { 0x0C, 'f'  },
+    { 0x0A, 'n'  },
+    { 0x0D, 'r'  },
+    { 0x09, 't'  },
+};
+
+static char json_short_escape(uint32_t cp) {
+    for (const auto & kv : JSON_SHORT_ESCAPES) {
+        if (kv.first == cp) {
+            return kv.second;
+        }
+    }
+    return 0;
+}
+
+// Convert decoded Unicode code points to JSON-string GBNF:
+//   - U+0020..U+10FFFF excluding '"' and '\' -> raw code point
+//   - '"', '\', '\b', '\f', '\n', '\r', '\t' -> 2-char JSON escape
+//   - other U+0000..U+001F                   -> \u00XX (case-insensitive hex)
+static std::string json_char_set_to_gbnf(const codepoint_set & decoded, bool wrap) {
+    codepoint_set raw = decoded;
+    raw.remove(0x00, 0x1F);
+    raw.remove('"', '"');
+    raw.remove('\\', '\\');
+
+    std::vector<std::string> alts;
+
+    if (!raw.empty()) {
+        if (raw.ranges.back().second == codepoint_set::MAX_CODEPOINT) {
+            // Emit a negated class [^...] when the set reaches MAX_CODEPOINT (e.g. '.' or negated classes)
+            codepoint_set neg = raw.complement();
+            alts.push_back(format_gbnf_class(neg, /* negated = */ true));
+        } else {
+            alts.push_back(format_gbnf_class(raw, /* negated = */ false));
+        }
+    }
+
+    std::vector<std::string> esc_parts;
+
+    codepoint_set short_esc_chars;
+    for (const auto & kv : JSON_SHORT_ESCAPES) {
+        if (decoded.contains(kv.first)) {
+            short_esc_chars.add(static_cast<uint32_t>(static_cast<unsigned char>(kv.second)));
+        }
+    }
+    if (!short_esc_chars.empty()) {
+        short_esc_chars.normalize();
+        esc_parts.push_back(format_gbnf_class(short_esc_chars, false));
+    }
+
+    for (uint32_t hi = 0; hi <= 1; hi++) {
+        codepoint_set lo_hex;
+        for (uint32_t lo = 0; lo < 16; lo++) {
+            uint32_t cp = (hi << 4) | lo;
+            if (json_short_escape(cp) != 0 || !decoded.contains(cp)) {
+                continue;
+            }
+            if (lo < 10) {
+                lo_hex.add('0' + lo);
+            } else {
+                lo_hex.add('A' + (lo - 10));
+                lo_hex.add('a' + (lo - 10));
+            }
+        }
+        if (!lo_hex.empty()) {
+            lo_hex.normalize();
+            esc_parts.push_back(format_literal(std::string("u00") + static_cast<char>('0' + hi)) + " " + format_gbnf_class(lo_hex, false));
+        }
+    }
+
+    if (!esc_parts.empty()) {
+        std::string rhs = esc_parts.size() == 1 ? esc_parts[0] : "(" + string_join(esc_parts, " | ") + ")";
+        alts.push_back(format_literal("\\") + " " + rhs);
+    }
+
+    std::string out = string_join(alts, " | ");
+    return (wrap && (alts.size() > 1 || raw.empty())) ? "(" + out + ")" : out;
 }
 
 class common_chat_schema_converter {
@@ -445,19 +657,127 @@ private:
         auto to_rule = [&](const literal_or_rule & ls) {
             auto is_literal = ls.second;
             auto s = ls.first;
-            return is_literal ? "\"" + s + "\"" : s;
+            return is_literal ? format_literal(s) : s;
         };
+
+        static const std::unordered_set<char> LITERAL_ESCAPES = {
+            '\\', '"', '/', '-', '[', ']', '^',
+            '$', '.', '(', ')', '|', '{', '}', '*', '+', '?',
+        };
+
+        auto decode_regex_escape = [&](size_t & pos, bool in_char_class) -> uint32_t {
+            if (pos + 1 >= length) {
+                throw invalid_pattern("trailing backslash");
+            }
+            const char * unsupported_prefix = in_char_class ? "unsupported escape in character class: " : "unsupported escape: ";
+            char esc = sub_pattern[pos + 1];
+            size_t n_hex = 0;
+
+            switch (esc) {
+                case 'x': n_hex = 2; break;
+                case 'u': n_hex = 4; break;
+                case 'U': n_hex = 8; break;
+                case 't': pos += 2; return 0x09;
+                case 'r': pos += 2; return 0x0D;
+                case 'n': pos += 2; return 0x0A;
+                case 'v': pos += 2; return 0x0B;
+                case 'f': pos += 2; return 0x0C;
+                case 'b':
+                    if (in_char_class) {
+                        pos += 2;
+                        return 0x08;
+                    }
+                    throw unsupported_pattern("unsupported escape: \\b");
+                default:
+                    if (LITERAL_ESCAPES.count(esc)) {
+                        pos += 2;
+                        return static_cast<uint32_t>(static_cast<unsigned char>(esc));
+                    }
+                    throw unsupported_pattern(std::string(unsupported_prefix) + sub_pattern.substr(pos, 2));
+            }
+
+            if (pos + 2 + n_hex > length) {
+                throw unsupported_pattern(std::string(unsupported_prefix) + sub_pattern.substr(pos, 2));
+            }
+
+            uint32_t val = 0;
+            for (size_t k = pos + 2; k < pos + 2 + n_hex; k++) {
+                char h = sub_pattern[k];
+                uint32_t digit = 0;
+                if (h >= '0' && h <= '9') {
+                    digit = h - '0';
+                } else if (h >= 'a' && h <= 'f') {
+                    digit = 10 + (h - 'a');
+                } else if (h >= 'A' && h <= 'F') {
+                    digit = 10 + (h - 'A');
+                } else {
+                    throw unsupported_pattern(std::string(unsupported_prefix) + sub_pattern.substr(pos, 2));
+                }
+                val = (val << 4) | digit;
+            }
+
+            if (val > codepoint_set::MAX_CODEPOINT) {
+                throw invalid_pattern("code point out of Unicode range");
+            }
+
+            pos += 2 + n_hex;
+            return val;
+        };
+
+        auto decode_regex_atom = [&](size_t & pos, bool in_char_class) -> uint32_t {
+            uint32_t cp = 0;
+            if (sub_pattern[pos] == '\\') {
+                cp = decode_regex_escape(pos, in_char_class);
+            } else {
+                auto res = common_parse_utf8_codepoint(sub_pattern, pos);
+                if (res.status != utf8_parse_result::SUCCESS || res.codepoint > codepoint_set::MAX_CODEPOINT) {
+                    throw invalid_pattern("invalid UTF-8 in pattern");
+                }
+                pos += res.bytes_consumed;
+                cp = res.codepoint;
+            }
+            if (cp >= 0xD800 && cp <= 0xDFFF) {
+                throw unsupported_pattern("surrogate code point in pattern");
+            }
+            return cp;
+        };
+
+        auto encode_json_literal_cp = [&](uint32_t cp) -> literal_or_rule {
+            if (char esc = json_short_escape(cp)) {
+                return { std::string("\\") + esc, true };
+            }
+
+            if (cp < 0x20) {
+                char hi_c = static_cast<char>('0' + (cp >> 4));
+                uint32_t lo = cp & 0xF;
+                if (lo < 10) {
+                    return { std::string("\\u00") + hi_c + static_cast<char>('0' + lo), true };
+                }
+                char up = static_cast<char>('A' + (lo - 10));
+                char dn = static_cast<char>('a' + (lo - 10));
+                return { "(" + format_literal(std::string("\\u00") + hi_c) + " [" + up + dn + "])", false };
+            }
+            if (cp == 0x7F) {
+                return { "\"\\x7F\"", false };
+            }
+
+            return { common_unicode_cpt_to_utf8(cp), true };
+        };
+
         std::function<literal_or_rule()> transform = [&]() -> literal_or_rule {
             std::vector<literal_or_rule> seq;
 
             auto get_dot = [&]() {
-                std::string rule;
+                codepoint_set s;
                 if (_dotall) {
-                    rule = "[\\U00000000-\\U0010FFFF]";
+                    s.add(0, codepoint_set::MAX_CODEPOINT);
                 } else {
-                    rule = "[^\\x0A\\x0D]";
+                    s.add(0, 0x09);
+                    s.add(0x0B, 0x0C);
+                    s.add(0x0E, codepoint_set::MAX_CODEPOINT);
                 }
-                return _add_rule("dot", rule);
+                s.normalize();
+                return _add_rule("dot", json_char_set_to_gbnf(s, /* wrap = */ false));
             };
 
             // Joins the sequence, merging consecutive literals together.
@@ -523,27 +843,59 @@ private:
                 } else if (c == '^' || c == '$') {
                     throw unsupported_pattern("anchor inside the pattern");
                 } else if (c == '[') {
-                    std::string square_brackets = std::string(1, c);
                     i++;
+                    bool is_negated = false;
+                    if (i < length && sub_pattern[i] == '^') {
+                        is_negated = true;
+                        i++;
+                    }
+                    codepoint_set cls;
                     while (i < length && sub_pattern[i] != ']') {
-                        if (sub_pattern[i] == '\\') {
-                            auto escape_length = gbnf_escape_length(sub_pattern, i);
-                            if (escape_length == 0) {
-                                throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(i, 2));
+                        codepoint_set sh;
+                        if (sub_pattern[i] == '\\' && i + 1 < length && parse_shorthand_char_set(sub_pattern[i + 1], sh)) {
+                            i += 2;
+                            cls.add(sh);
+                            if (i < length && sub_pattern[i] == '-' && i + 1 < length && sub_pattern[i + 1] != ']') {
+                                cls.add('-');
+                                i++;
                             }
-                            square_brackets += sub_pattern.substr(i, escape_length);
-                            i += escape_length;
-                        } else {
-                            square_brackets += sub_pattern[i];
+                            continue;
+                        }
+                        uint32_t lo = decode_regex_atom(i, /* in_char_class = */ true);
+                        if (i < length && sub_pattern[i] == '-' && i + 1 < length && sub_pattern[i + 1] != ']') {
                             i++;
+                            if (sub_pattern[i] == '\\' && i + 1 < length && parse_shorthand_char_set(sub_pattern[i + 1], sh)) {
+                                cls.add(lo);
+                                cls.add('-');
+                                continue;
+                            }
+                            uint32_t hi = decode_regex_atom(i, /* in_char_class = */ true);
+                            if (lo > hi) {
+                                throw invalid_pattern("invalid character range");
+                            }
+                            cls.add(lo, hi);
+                        } else {
+                            cls.add(lo);
                         }
                     }
                     if (i >= length) {
                         throw invalid_pattern("unterminated character class");
                     }
-                    square_brackets += ']';
                     i++;
-                    seq.emplace_back(square_brackets, false);
+                    if (cls.empty()) {
+                        throw unsupported_pattern("empty character class");
+                    }
+                    cls.normalize();
+                    if (is_negated) {
+                        cls = cls.complement();
+                        if (cls.empty()) {
+                            throw unsupported_pattern("empty negated character class");
+                        }
+                    }
+                    if (cls.ranges.front().first >= 0xD800 && cls.ranges.back().second <= 0xDFFF) {
+                        throw unsupported_pattern("surrogate code point in pattern");
+                    }
+                    seq.emplace_back(json_char_set_to_gbnf(cls, /* wrap = */ true), false);
                 } else if (c == '|') {
                     seq.emplace_back("|", false);
                     i++;
@@ -600,50 +952,23 @@ private:
                         sub = sub_id;
                     }
                     seq.back().first = build_repetition(
-                        sub_is_literal ? "\"" + sub + "\"" : sub,
+                        sub_is_literal ? format_literal(sub) : sub,
                         min_times,
                         max_times,
                         ""
                     );
                     seq.back().second = false;
                 } else {
-                    std::string literal;
-                    auto is_non_literal = [&](char c) {
-                        return NON_LITERAL_SET.find(c) != NON_LITERAL_SET.end();
-                    };
-                    while (i < length) {
-                        if (sub_pattern[i] == '\\') {
-                            if (i == length - 1) {
-                                throw invalid_pattern("trailing backslash");
-                            }
-                            char next = sub_pattern[i + 1];
-                            if (ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.find(next) != ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.end()) {
-                                i++;
-                                literal += sub_pattern[i];
-                                i++;
-                            } else {
-                                auto escape_length = gbnf_escape_length(sub_pattern, i);
-                                if (escape_length == 0) {
-                                    throw unsupported_pattern("unsupported escape: " + sub_pattern.substr(i, 2));
-                                }
-                                literal += sub_pattern.substr(i, escape_length);
-                                i += escape_length;
-                            }
-                        } else if (sub_pattern[i] == '"') {
-                            literal += "\\\"";
-                            i++;
-                        } else if (!is_non_literal(sub_pattern[i]) &&
-                                (i == length - 1 || literal.empty() || sub_pattern[i + 1] == '.' || !is_non_literal(sub_pattern[i + 1]))) {
-                            literal += sub_pattern[i];
-                            i++;
-                        } else {
-                            break;
-                        }
-                    }
-                    if (literal.empty()) { // nothing was consumed, ex. a stray ']' or '}'
+                    if (c == ']' || c == '}') {
                         throw unsupported_pattern(std::string("unsupported character: ") + c);
                     }
-                    seq.emplace_back(literal, true);
+                    codepoint_set shorthand;
+                    if (c == '\\' && i + 1 < length && parse_shorthand_char_set(sub_pattern[i + 1], shorthand)) {
+                        i += 2;
+                        seq.emplace_back(json_char_set_to_gbnf(shorthand, /* wrap = */ true), false);
+                    } else {
+                        seq.push_back(encode_json_literal_cp(decode_regex_atom(i, /* in_char_class = */ false)));
+                    }
                 }
             }
             return join_seq();

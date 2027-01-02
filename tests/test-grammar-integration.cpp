@@ -1695,6 +1695,68 @@ static void test_json_schema() {
             std::string(126, '[') + R"("a")" + std::string(126, ']'),
         }
     );
+
+    // JSON string patterns (quote framing, escapes, classes, shorthands)
+    test_schema(
+        "pattern dot framing and escapes",
+        R"""({
+            "type": "object",
+            "properties": { "s": { "type": "string", "pattern": "^.+$" } },
+            "required": ["s"],
+            "additionalProperties": false
+        })""",
+        {
+            R"""({"s": "hello"})""",
+            R"""({"s": "a\"b\\c\td\u0000\u001f"})""",
+        },
+        {
+            R"""({"s": "Hello", "mood": "happy"})""",
+            R"""({"s": "a"}}]]"})""",
+            R"""({"s": "a\nb"})""",
+            R"""({"s": "a\rb"})""",
+            R"""({"s": "a\u000ab"})""",
+        }
+    );
+
+    test_schema(
+        "pattern character classes and Unicode",
+        R"""({
+            "type": "object",
+            "properties": {
+                "neg": { "type": "string", "pattern": "^[^\"\\t ]+$" },
+                "rng": { "type": "string", "pattern": "^[ -~]+$" },
+                "uni": { "type": "string", "pattern": "^[\\t\\^一-龥\\U0001F600-\\U0001F64F]+$" }
+            },
+            "required": ["neg", "rng", "uni"],
+            "additionalProperties": false
+        })""",
+        {
+            R"""({"neg": "x\\y\nz", "rng": "a\"b\\c ~", "uni": "\t^你好😀"})""",
+        },
+        {
+            R"""({"neg": "a\"b", "rng": "ok", "uni": "^"})""",
+            R"""({"neg": "a\tb", "rng": "ok", "uni": "^"})""",
+            R"""({"neg": "ok", "rng": "a"b", "uni": "^"})""",
+            R"""({"neg": "ok", "rng": "a\nb", "uni": "^"})""",
+            R"""({"neg": "ok", "rng": "ok", "uni": "a"})""",
+        }
+    );
+
+    test_schema(
+        "pattern shorthands and escaped literals",
+        R"""({ "type": "string", "pattern": "^\\d{2}\\s[\\w.-]+\\S\"+\\\\\\n$" })""",
+        {
+            R"""("42 a_1.b-c!\"\"\\\n")""",
+            R"""("09\tz_9\b\"\\\n")""",
+            "\"42\xC2\xA0" R"""(a_1!\"\\\n")""",
+        },
+        {
+            R"""("42 a_1\t\"\\\n")""",
+            R"""("42 a_1)""" "\xC2\xA0" R"""(\"\\\n")""",
+            R"""("42 a_1!"\\\n")""",
+            std::string(R"("42 a_1!\"\\)") + "\n\"",
+        }
+    );
 }
 
 int main() {
