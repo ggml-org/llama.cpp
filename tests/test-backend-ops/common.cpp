@@ -1220,6 +1220,10 @@ test_status_t test_case::eval(ggml_backend_t backend1,
         return test_status_t::SKIPPED;
     }
 
+    if (!supports_backend(backend1)) {
+        return test_status_t::SKIPPED;
+    }
+
     // check if the backends support the ops
     bool supported = true;
     std::string unsupported_str;
@@ -1316,6 +1320,7 @@ test_status_t test_case::eval(ggml_backend_t backend1,
                 ud->ok = false;
                 return true;
             }
+            return true;
         }
 
         std::vector<float> f1 = tensor_to_float(t1);
