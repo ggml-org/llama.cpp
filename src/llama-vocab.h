@@ -5,6 +5,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <memory>
 
@@ -204,6 +205,12 @@ struct llama_vocab {
             const std::string & raw_text,
                          bool   add_special,
                          bool   parse_special = false) const;
+
+    // parse_special is always on, but control/unknown tokens overlapping a protected [start, end) byte range stay plain text
+    std::vector<llama_token> tokenize_protected(
+            const std::string & raw_text,
+                         bool   add_special,
+            const std::vector<std::pair<int32_t, int32_t>> & protected_ranges) const;
 
     // does not write null-terminator to buf
     int32_t token_to_piece(

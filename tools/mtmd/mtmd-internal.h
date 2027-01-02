@@ -1,5 +1,8 @@
 #pragma once
 
+#include <utility>
+#include <vector>
+
 #include "mtmd.h"
 
 #include <string>
@@ -15,6 +18,8 @@ struct mtmd_internal_part {
     const mtmd_bitmap * bitmap;
     // only used for text parts
     bool parse_special = false;
+    // control/unknown tokens overlapping these [start, end) byte ranges of text stay plain text
+    std::vector<std::pair<int32_t, int32_t>> protected_ranges;
 };
 
 // [QWEN_VIDEO] merged parts are erased from `parts`, so one group always maps to one part

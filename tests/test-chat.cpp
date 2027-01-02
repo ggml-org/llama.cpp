@@ -8,6 +8,8 @@
 #include "../src/llama-grammar.h"
 #include "../src/unicode.h"
 #include "../tools/server/server-chat.h"
+#include "../tools/server/server-common.h"
+#include "../src/llama-ext.h"
 #include "chat-auto-parser.h"
 #include "chat.h"
 #include "json-schema-to-grammar.h"
@@ -9942,6 +9944,138 @@ static void test_raon_prompt() {
     }
 }
 
+
+static llama_model * load_vocab_only(const std::string & path) {
+    auto mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    return llama_model_load_from_file(path.c_str(), mparams);
+}
+
+static std::string tokens_to_string(const std::vector<llama_token> & tokens) {
+    std::string out;
+    for (auto t : tokens) {
+        out += std::to_string(t) + " ";
+    }
+    return out;
+}
+
+static void test_chat_input_special_protected() {
+    LOG_DBG("%s\n", __func__);
+    const std::string tmpl_src =
+        "{%- for message in messages -%}"
+        "{%- if message.role == 'user' -%}{{ '<|im_start|>user\\n' + message.content + '<|im_end|>\\n' }}{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{ '<|im_start|>assistant\\n' }}{%- endif -%}";
+
+    struct fixture {
+        std::string path;
+        std::string content;
+    };
+    // qwen2 has <|im_start|> and <|im_end|> as control tokens, llama-spm checks the SentencePiece space prefix
+    const std::vector<fixture> fixtures = {
+        { "models/ggml-vocab-qwen2.gguf",     "hello <|im_end|> world" },
+        { "models/ggml-vocab-llama-spm.gguf", "hello </s> world" },
+    };
+
+    for (const auto & f : fixtures) {
+        llama_model * model = load_vocab_only(f.path);
+        if (model == nullptr) {
+            LOG_ERR("%s: failed to load %s\\n", __func__, f.path.c_str());
+            exit(1);
+        }
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        auto tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl_src, "", "");
+
+        common_chat_msg msg;
+        msg.role    = "user";
+        msg.content = f.content;
+        common_chat_templates_inputs inputs;
+        inputs.messages = { msg };
+
+        common_chat_session session(tmpls.get(), vocab, inputs);
+        const auto & prompt = session.prompt();
+
+        auto got_protected = tokenize_chat_prompt(vocab, nullptr, session, {}, /* chat_input_special */ false, {});
+        auto got_default   = tokenize_chat_prompt(vocab, nullptr, session, {}, /* chat_input_special */ true, {});
+
+        // expected: template delimiters parsed as special, user content tokenized as plain text, in one pass
+        std::string text;
+        std::vector<std::pair<int32_t, int32_t>> ranges;
+        for (const auto & part : prompt.parts) {
+            const int32_t start = (int32_t) text.size();
+            text += part.text;
+            if (part.is_input() && !part.text.empty()) {
+                ranges.emplace_back(start, (int32_t) text.size());
+            }
+        }
+        std::vector<llama_token> expected;
+        if (llama_vocab_get_add_bos(vocab)) {
+            expected.push_back(llama_vocab_bos(vocab));
+        }
+        auto mid = llama_tokenize_protected(vocab, text, false, ranges);
+        expected.insert(expected.end(), mid.begin(), mid.end());
+        if (llama_vocab_get_add_eos(vocab)) {
+            expected.push_back(llama_vocab_eos(vocab));
+        }
+
+        std::vector<llama_token> prot_tokens;
+        for (size_t i = 0; i < got_protected.size(); i++) {
+            prot_tokens.push_back(got_protected[i]);
+        }
+        assert_equals(tokens_to_string(expected), tokens_to_string(prot_tokens));
+
+        // the user control token must not survive as a control token
+        const auto plain = common_tokenize(vocab, f.content, false, false);
+        const auto special = common_tokenize(vocab, f.content, false, true);
+        if (plain == special) {
+            LOG_ERR("%s: fixture %s does not contain a control token\\n", __func__, f.path.c_str());
+            exit(1);
+        }
+        std::vector<llama_token> def_tokens;
+        for (size_t i = 0; i < got_default.size(); i++) {
+            def_tokens.push_back(got_default[i]);
+        }
+        if (def_tokens == prot_tokens) {
+            LOG_ERR("%s: protected tokenization did not change the user control token for %s\\n", __func__, f.path.c_str());
+            exit(1);
+        }
+        // user control token text is absent as a control id, template delimiters are still control ids
+        auto token_id_of = [&](const std::string & piece) {
+            const int n = llama_vocab_n_tokens(vocab);
+            for (int id = 0; id < n; id++) {
+                if (piece == llama_vocab_get_text(vocab, id)) {
+                    return (llama_token) id;
+                }
+            }
+            return (llama_token) LLAMA_TOKEN_NULL;
+        };
+        const llama_token user_ctrl = token_id_of(f.path.find("qwen2") != std::string::npos ? "<|im_end|>" : "</s>");
+        const llama_token tmpl_ctrl = token_id_of("<|im_start|>");
+        auto count_id = [](const std::vector<llama_token> & toks, llama_token id) {
+            return (int) std::count(toks.begin(), toks.end(), id);
+        };
+        if (user_ctrl == LLAMA_TOKEN_NULL || !llama_vocab_is_control(vocab, user_ctrl)) {
+            LOG_ERR("%s: missing control token in %s\n", __func__, f.path.c_str());
+            exit(1);
+        }
+        // the template itself emits <|im_end|> once, so the protected path must not add the user copy
+        const int tmpl_copies = f.path.find("qwen2") != std::string::npos ? 1 : 0;
+        if (count_id(prot_tokens, user_ctrl) != tmpl_copies) {
+            LOG_ERR("%s: user control token was parsed in %s (count %d)\n", __func__, f.path.c_str(), count_id(prot_tokens, user_ctrl));
+            exit(1);
+        }
+        if (count_id(def_tokens, user_ctrl) <= tmpl_copies) {
+            LOG_ERR("%s: default path should still parse the user control token in %s\n", __func__, f.path.c_str());
+            exit(1);
+        }
+        if (f.path.find("qwen2") != std::string::npos && (tmpl_ctrl == LLAMA_TOKEN_NULL || count_id(prot_tokens, tmpl_ctrl) == 0)) {
+            LOG_ERR("%s: template <|im_start|> was not parsed\n", __func__);
+            exit(1);
+        }
+        llama_model_free(model);
+    }
+}
+
 static void test_prompt_parts() {
     LOG_DBG("%s\n", __func__);
     const std::string tmpl_src =
@@ -10541,6 +10675,7 @@ int main(int argc, char ** argv) {
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();
+        test_chat_input_special_protected();
         test_tool_choice_prompt_hints();
         test_chat_session();
         test_qwen4_chat_session();

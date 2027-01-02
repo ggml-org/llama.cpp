@@ -1864,9 +1864,9 @@ struct mtmd_tokenizer {
                 if (i_bm >= bitmaps.size()) {
                     throw std::runtime_error(mtmd_format("number of media markers in text (%zu) exceeds number of bitmaps (%zu)", i_bm + 1, bitmaps.size()));
                 }
-                parts.push_back({"", bitmaps[i_bm++]});
+                parts.push_back({"", bitmaps[i_bm++], false, {}});
             } else {
-                parts.push_back({std::move(part), nullptr, parse_special});
+                parts.push_back({std::move(part), nullptr, parse_special, {}});
             }
         }
 
@@ -1886,7 +1886,8 @@ struct mtmd_tokenizer {
     mtmd_tokenizer(const mtmd_context * ctx,
             const mtmd_input_part * const * input_parts,
             size_t n_parts,
-            bool add_special) : ctx(ctx) {
+            bool add_special,
+            const std::vector<std::pair<int32_t, int32_t>> * protected_ranges = nullptr) : ctx(ctx) {
         this->add_special = add_special;
         parse_special = true; // only used for text returned by lazy bitmaps
         vocab         = ctx->vocab;
@@ -1894,9 +1895,12 @@ struct mtmd_tokenizer {
         for (size_t i = 0; i < n_parts; i++) {
             const mtmd_input_part * p = input_parts[i];
             if (p->text != nullptr) {
-                parts.push_back({std::string(p->text->text, p->text->text_len), nullptr, p->text->parse_special});
+                parts.push_back({std::string(p->text->text, p->text->text_len), nullptr, p->text->parse_special, {}});
+                if (protected_ranges != nullptr) {
+                    parts.back().protected_ranges = protected_ranges[i];
+                }
             } else {
-                parts.push_back({"", p->bitmap});
+                parts.push_back({"", p->bitmap, false, {}});
             }
         }
 
@@ -1911,7 +1915,7 @@ struct mtmd_tokenizer {
                 LOG_DBG("%s: expanding lazy bitmap\n", __func__);
                 const bool is_video = p.bitmap->is_video;
                 if (is_video && !ctx->vid_beg.empty()) {
-                    expanded.push_back({ctx->vid_beg, nullptr, true});
+                    expanded.push_back({ctx->vid_beg, nullptr, true, {}});
                 }
                 soundtrack st;
                 for (size_t i = 0;; i++) {
@@ -1928,20 +1932,20 @@ struct mtmd_tokenizer {
                         // OK, append the returned chunk; lazy part is not yet added
                         if (out_bm) {
                             auto & ptr = bm_from_lazy.emplace_back(out_bm); // remember to free it later
-                            expanded.push_back({"", ptr.ptr.get()});
+                            expanded.push_back({"", ptr.ptr.get(), false, {}});
                             if (is_video && out_bm->is_audio && ctx->video_has_soundtrack()) {
                                 st.pieces.push_back(out_bm);
                             }
                             LOG_DBG("%s: lazy callback returned bitmap with dimensions %d x %d\n", __func__, out_bm->nx, out_bm->ny);
                         } else if (out_str) {
                             auto & ptr = text_from_lazy.emplace_back(out_str); // remember to free it later
-                            expanded.push_back({ptr, nullptr, parse_special || is_video});
+                            expanded.push_back({ptr, nullptr, parse_special || is_video, {}});
                             LOG_DBG("%s: lazy callback returned text: %s\n", __func__, out_str);
                         }
                     } else if (res == -1) {
                         // EOF: lazy part removes itself (not added to expanded)
                         if (is_video && !ctx->vid_end.empty()) {
-                            expanded.push_back({ctx->vid_end, nullptr, true});
+                            expanded.push_back({ctx->vid_end, nullptr, true, {}});
                         }
                         break;
                     } else if (res == -2) {
@@ -1988,7 +1992,11 @@ struct mtmd_tokenizer {
                     return res;
                 }
             } else {
-                add_text(p.text, p.parse_special);
+                if (!p.protected_ranges.empty()) {
+                    add_text(llama_tokenize_protected(vocab, p.text, /* add_special */ false, p.protected_ranges));
+                } else {
+                    add_text(p.text, p.parse_special);
+                }
             }
         }
 
@@ -2712,6 +2720,31 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
     try {
         mtmd_tokenizer tokenizer(ctx, parts, n_parts, add_special);
+        return tokenizer.tokenize(output);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return 2;
+    }
+}
+
+int32_t mtmd_tokenize_from_parts_protected(const mtmd_context * ctx,
+            mtmd_input_chunks * output,
+            const mtmd_input_part * const * parts,
+            size_t n_parts,
+            bool add_special,
+            const std::vector<std::pair<int32_t, int32_t>> * protected_ranges) {
+    for (size_t i = 0; i < n_parts; i++) {
+        if ((parts[i]->text == nullptr) == (parts[i]->bitmap == nullptr)) {
+            LOG_ERR("%s: part %zu must have either text or bitmap set, not both\n", __func__, i);
+            return 1;
+        }
+        if (parts[i]->text != nullptr && parts[i]->text->text == nullptr) {
+            LOG_ERR("%s: part %zu has null text pointer\n", __func__, i);
+            return 1;
+        }
+    }
+    try {
+        mtmd_tokenizer tokenizer(ctx, parts, n_parts, add_special, protected_ranges);
         return tokenizer.tokenize(output);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());

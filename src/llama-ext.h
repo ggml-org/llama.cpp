@@ -278,3 +278,11 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// Tokenize text with special token parsing enabled, but keep control and unknown tokens
+// that overlap a protected [start, end) byte range as plain text. User-defined tokens are still parsed.
+LLAMA_API std::vector<llama_token> llama_tokenize_protected(
+        const struct llama_vocab * vocab,
+               const std::string & text,
+                              bool add_special,
+        const std::vector<std::pair<int32_t, int32_t>> & protected_ranges);

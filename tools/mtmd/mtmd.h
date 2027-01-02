@@ -11,6 +11,7 @@
 #ifdef __cplusplus
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 #include <cinttypes>
 #include <memory>
@@ -351,6 +352,15 @@ MTMD_API int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
                                           const mtmd_input_part * const * parts,
                                           size_t n_parts,
                                           bool add_special);
+
+// same as mtmd_tokenize_from_parts(), but protected_ranges[i] lists [start, end) byte ranges of text part i where control and unknown tokens stay plain text (special parsing stays on for the rest of the part)
+// protected_ranges may be null, or an entry may be empty, to keep the default behavior for that part
+MTMD_API int32_t mtmd_tokenize_from_parts_protected(const mtmd_context * ctx,
+                                          mtmd_input_chunks * output,
+                                          const mtmd_input_part * const * parts,
+                                          size_t n_parts,
+                                          bool add_special,
+                                          const std::vector<std::pair<int32_t, int32_t>> * protected_ranges);
 
 DEPRECATED(MTMD_API int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens),
            "use mtmd_encode_chunk() instead");

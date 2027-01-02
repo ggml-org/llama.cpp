@@ -1,4 +1,5 @@
 #include "llama-vocab.h"
+#include "llama-ext.h"
 
 #include "ggml.h"
 #include "gguf.h"
@@ -23,6 +24,7 @@
 #include <set>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 //
 // helpers
@@ -2531,7 +2533,7 @@ struct llama_vocab::impl {
 
     void init_tokenizer(enum llama_vocab_type type);
 
-    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const;
+    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special, const std::vector<std::pair<int32_t, int32_t>> * protected_ranges = nullptr) const;
 
     std::string token_to_piece_for_cache(
                   llama_token   token,
@@ -2541,7 +2543,8 @@ struct llama_vocab::impl {
     std::vector<llama_token> tokenize(
             const std::string & raw_text,
                          bool   add_special,
-                         bool   parse_special = false) const;
+                         bool   parse_special = false,
+                         const std::vector<std::pair<int32_t, int32_t>> * protected_ranges = nullptr) const;
 
     int32_t tokenize(
                    const char * text,
@@ -3959,7 +3962,7 @@ void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
 
 // #define PRETOKENIZERDEBUG
 
-void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const {
+void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special, const std::vector<std::pair<int32_t, int32_t>> * protected_ranges) const {
     // for each special token
     for (const llama_token special_id : cache_special_tokens) {
         const auto & data = vocab.get_token_data(special_id);
@@ -3984,6 +3987,8 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
 
                 auto raw_text_base_offset = fragment.offset;
                 auto raw_text_base_length = fragment.length;
+                // start of the text not yet split off, differs from the search offset after a skipped protected match
+                auto fragment_start = fragment.offset;
 
                 // loop over the text
                 while (true) {
@@ -3996,6 +4001,23 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
                     // no occurrences found, stop processing this fragment for a given special token
                     if (match == std::string::npos) break;
 
+                    // control tokens inside a protected range (user input) stay plain text
+                    if (protected_ranges && !text.empty() && (data.attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+                        bool is_protected = false;
+                        for (const auto & range : *protected_ranges) {
+                            if (match < (size_t) range.second && match + text.size() > (size_t) range.first) {
+                                is_protected = true;
+                                break;
+                            }
+                        }
+                        if (is_protected) {
+                            raw_text_base_length -= (match + 1) - raw_text_base_offset;
+                            raw_text_base_offset  = match + 1;
+                            if (raw_text_base_length <= 0) break;
+                            continue;
+                        }
+                    }
+
 #ifdef PRETOKENIZERDEBUG
                     LLAMA_LOG_WARN("FF: (%ld %ld %ld) '%s'\n", raw_text->length(), raw_text_base_offset, raw_text_base_length, raw_text->substr(raw_text_base_offset, raw_text_base_length).c_str());
 #endif
@@ -4005,8 +4027,8 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
                     //  then we have some text to the left of it
                     if (match > raw_text_base_offset) {
                         // left
-                        const int64_t left_reminder_offset = raw_text_base_offset + 0;
-                        int64_t left_reminder_length = match - raw_text_base_offset;
+                        const int64_t left_reminder_offset = fragment_start;
+                        int64_t left_reminder_length = match - fragment_start;
 
                         if (data.attr & LLAMA_TOKEN_ATTR_LSTRIP) {
                             while (left_reminder_length > 0 && isspace(raw_text[left_reminder_offset + left_reminder_length - 1])) {
@@ -4058,6 +4080,7 @@ void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer
                         // repeat for the right side
                         raw_text_base_offset = right_reminder_offset;
                         raw_text_base_length = right_reminder_length;
+                        fragment_start       = right_reminder_offset;
 
 #ifdef PRETOKENIZERDEBUG
                         LLAMA_LOG_WARN("RR: (%ld %ld) '%s'\n", raw_text_base_offset, raw_text_base_length, raw_text->substr(raw_text_base_offset, raw_text_base_length).c_str());
@@ -4126,7 +4149,8 @@ static std::string llama_decode_text(const std::string & text) {
 std::vector<llama_token> llama_vocab::impl::tokenize(
         const std::string & raw_text,
         bool add_special,
-        bool parse_special) const {
+        bool parse_special,
+        const std::vector<std::pair<int32_t, int32_t>> * protected_ranges) const {
     GGML_ASSERT(tokenizer && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
 
     std::vector<llama_token> output;
@@ -4134,7 +4158,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 
     if (!raw_text.empty()) {
         fragment_buffer.emplace_front(raw_text, 0, raw_text.length());
-        tokenizer_st_partition(fragment_buffer, parse_special);
+        tokenizer_st_partition(fragment_buffer, parse_special, protected_ranges);
     }
 
     switch (get_type()) {
@@ -4992,6 +5016,13 @@ std::vector<llama_token> llama_vocab::tokenize(
     return pimpl->tokenize(raw_text, add_special, parse_special);
 }
 
+std::vector<llama_token> llama_vocab::tokenize_protected(
+        const std::string & raw_text,
+        bool add_special,
+        const std::vector<std::pair<int32_t, int32_t>> & protected_ranges) const {
+    return pimpl->tokenize(raw_text, add_special, true, &protected_ranges);
+}
+
 const std::string & llama_vocab::token_to_piece(llama_token token) const {
     return pimpl->token_to_piece(token);
 }
@@ -5150,6 +5181,14 @@ int32_t llama_tokenize(
                         bool   add_special,
                         bool   parse_special) {
     return vocab->tokenize(text, text_len, tokens, n_tokens_max, add_special, parse_special);
+}
+
+std::vector<llama_token> llama_tokenize_protected(
+        const struct llama_vocab * vocab,
+               const std::string & text,
+                              bool add_special,
+        const std::vector<std::pair<int32_t, int32_t>> & protected_ranges) {
+    return vocab->tokenize_protected(text, add_special, protected_ranges);
 }
 
 int32_t llama_token_to_piece(
