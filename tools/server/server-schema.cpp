@@ -2,6 +2,7 @@
 
 #include "json-schema-to-grammar.h"
 
+#include <algorithm>
 #include <unordered_set>
 
 namespace server_schema {
@@ -443,13 +444,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("ignore_eos", params.sampling.ignore_eos))
         ->set_desc("Ignore the end-of-sequence token and continue generating")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
-            GGML_ASSERT(ctx.logit_bias_eog != nullptr);
             ctx.params.sampling.ignore_eos = data.at("ignore_eos").get<bool>();
-            if (ctx.params.sampling.ignore_eos && ctx.logit_bias_eog) {
-                ctx.params.sampling.logit_bias.insert(
-                    ctx.params.sampling.logit_bias.end(),
-                    ctx.logit_bias_eog->begin(), ctx.logit_bias_eog->end());
-            }
         }));
 
     add((new field_json("stop"))
@@ -506,16 +501,31 @@ task_params eval_llama_cmpl_schema(
 
     params.reasoning_format = params_base.reasoning_format;
 
+    // with --ignore-eos the EOG ban is at the end of the default logit biases; take it out
+    // and add it back once the request is read, so that it follows the request's ignore_eos
+    // and is kept when the request sends its own logit_bias
+    auto & logit_bias = params.sampling.logit_bias;
+    if (params.sampling.ignore_eos && logit_bias.size() >= logit_bias_eog.size() &&
+        std::equal(logit_bias_eog.begin(), logit_bias_eog.end(), logit_bias.end() - logit_bias_eog.size(),
+                   [](const llama_logit_bias & a, const llama_logit_bias & b) {
+                       return a.token == b.token && a.bias == b.bias;
+                   })) {
+        logit_bias.resize(logit_bias.size() - logit_bias_eog.size());
+    }
+
     // create context and schema
     field_eval_context ctx(params);
-    ctx.vocab          = vocab;
-    ctx.logit_bias_eog = &logit_bias_eog;
+    ctx.vocab = vocab;
 
     auto schema = make_llama_cmpl_schema(params_base, params);
 
     // eval all fields in the schema
     for (const auto & f : schema) {
         f->eval(ctx, data);
+    }
+
+    if (params.sampling.ignore_eos) {
+        logit_bias.insert(logit_bias.end(), logit_bias_eog.begin(), logit_bias_eog.end());
     }
 
     // debugging
