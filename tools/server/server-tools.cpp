@@ -936,9 +936,18 @@ public:
     // cwd, if non-empty, is used to resolve relative paths and as the working directory for run()
     explicit tools_io_isolate(std::string cwd = "") : cwd(std::move(cwd)) {}
 
-    // resolves `path` against `cwd` if `path` is relative and `cwd` is set; otherwise returns `path` unchanged.
+    // expands a leading `~` to the home directory of the isolate, then resolves `path` against `cwd`
+    // if `path` is relative and `cwd` is set; otherwise returns `path` unchanged.
     // isolate paths are always POSIX-style ('/'), regardless of host OS.
     std::string resolve(const std::string & path) const override {
+        if (path == "~" || path.rfind("~/", 0) == 0) {
+            const std::string dir = isolate_home();
+            // an unknown home leaves the path as is, same as expand_home()
+            if (!dir.empty()) {
+                // skip the '/' after `~` when the home is the root directory
+                return dir + path.substr(dir == "/" && path.size() > 1 ? 2 : 1);
+            }
+        }
         if (cwd.empty() || (!path.empty() && path[0] == '/')) {
             return path;
         }
@@ -1060,6 +1069,21 @@ protected:
 
 private:
     std::string cwd;
+
+    // home directory in the isolate, empty if the isolate cannot tell
+    std::string isolate_home() const {
+        // combine_stderr=false: a warning of the transport must not end up in the path
+        auto res = exec({"sh", "-c", "cd ~ && pwd"}, 4096, false);
+        std::string out = res.output;
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+            out.pop_back();
+        }
+        // anything else than one absolute path is not a home directory
+        if (res.exit_code != 0 || res.timed_out || out.empty() || out[0] != '/' || out.find('\n') != std::string::npos) {
+            return "";
+        }
+        return out;
+    }
 
     // set the working directory in the command itself, no `-w` equivalent exists on every transport
     // auxiliary calls do not need this, they use the absolute paths from resolve()
