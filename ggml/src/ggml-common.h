@@ -243,6 +243,15 @@ typedef struct {
 } block_mxfp4;
 static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4/2, "wrong mxfp4 block size/padding");
 
+// MXFP6 E2M3 (OCP MX): one E8M0 scale and 32 E2M3 values (1 sign, 2 exponent and 3 mantissa bits)
+// qs is a little-endian bit stream: every 3 bytes hold 4 values, value i of the group in bits [6i, 6i + 6)
+#define QK_MXFP6 32
+typedef struct {
+    uint8_t e;                // E8M0
+    uint8_t qs[QK_MXFP6*3/4]; // 32 x 6-bit E2M3
+} block_mxfp6_e2m3;
+static_assert(sizeof(block_mxfp6_e2m3) == sizeof(uint8_t) + QK_MXFP6*3/4, "wrong mxfp6_e2m3 block size/padding");
+
 #define QK_NVFP4 64
 #define QK_NVFP4_SUB 16  // sub-block size for per-group scales
 typedef struct {
@@ -1165,6 +1174,14 @@ GGML_TABLE_BEGIN(int8_t, kvalues_fp4, 16)
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
 GGML_TABLE_END()
 #define kvalues_mxfp4 kvalues_fp4
+
+// e2m3 values times 8, indexed by the 6-bit code (bit 5 is the sign): exact integers in [-60, 60], so dot products can use int8
+GGML_TABLE_BEGIN(int8_t, kvalues_mxfp6_e2m3, 64)
+      0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,  15,
+     16,  18,  20,  22,  24,  26,  28,  30,  32,  36,  40,  44,  48,  52,  56,  60,
+      0,  -1,  -2,  -3,  -4,  -5,  -6,  -7,  -8,  -9, -10, -11, -12, -13, -14, -15,
+    -16, -18, -20, -22, -24, -26, -28, -30, -32, -36, -40, -44, -48, -52, -56, -60,
+GGML_TABLE_END()
 
 #define NGRID_IQ1S 2048
 #define IQ1S_DELTA 0.125f

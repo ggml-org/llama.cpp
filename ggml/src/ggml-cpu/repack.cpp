@@ -748,6 +748,84 @@ static void ggml_gemm_q5_K_NxM_q8_K_generic_impl(int                        n,
     }
 }
 
+// value of the MXFP6 code with the low 4 bits q4 and the high 2 bits in field f of the qh byte h
+static inline int mxfp6_value(int q4, int h, int f) {
+    return kvalues_mxfp6_e2m3[q4 | (((h >> (2 * f)) & 3) << 4)];
+}
+
+template <typename block_tx, int ncols_interleaved, int blocklen>
+static void ggml_gemv_mxfp6_NxN_q8_0_generic_impl(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nc) {
+    const int qk = QK8_0;
+    const int nb = n / qk;
+
+    float sumf[ncols_interleaved];
+    int sumi;
+
+    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_tx * b_ptr = (const block_tx *) vx + (x * nb);
+
+        for (int j = 0; j < ncols_interleaved; j++) sumf[j] = 0.0;
+        for (int l = 0; l < nb; l++) {
+            for (int k = 0; k < (qk / (2 * blocklen)); k++) {
+                for (int j = 0; j < ncols_interleaved; j++) {
+                    sumi = 0;
+                    for (int i = 0; i < blocklen; ++i) {
+                        const int q = b_ptr[l].qs[k * ncols_interleaved * blocklen + j * blocklen + i];
+                        const int h = b_ptr[l].qh[(k / 2) * ncols_interleaved * blocklen + j * blocklen + i];
+                        const int v0 = mxfp6_value(q & 0x0F, h, k % 2);
+                        const int v1 = mxfp6_value(q >> 4, h, 2 + k % 2);
+                        sumi += ((v0 * a_ptr[l].qs[k * blocklen + i]) + (v1 * a_ptr[l].qs[k * blocklen + i + qk / 2]));
+                    }
+                    sumf[j] += sumi * (GGML_CPU_MXFP6_E2M3_SCALE(b_ptr[l].e[j]) * GGML_CPU_FP16_TO_FP32(a_ptr[l].d));
+                }
+            }
+        }
+        for (int j = 0; j < ncols_interleaved; j++) s[x * ncols_interleaved + j] = sumf[j];
+    }
+}
+
+template <typename block_tx, int ncols_interleaved, int blocklen>
+static void ggml_gemm_mxfp6_NxN_q8_0_generic_impl(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int qk = QK8_0;
+    const int nb = n / qk;
+
+    float sumf[4][ncols_interleaved];
+    int sumi;
+
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + (y * nb);
+        for (int x = 0; x < nc / ncols_interleaved; x++) {
+            const block_tx * b_ptr = (const block_tx *) vx + (x * nb);
+            for (int m = 0; m < 4; m++) {
+                for (int j = 0; j < ncols_interleaved; j++) sumf[m][j] = 0.0;
+            }
+            for (int l = 0; l < nb; l++) {
+                for (int k = 0; k < (qk / (2 * blocklen)); k++) {
+                    for (int m = 0; m < 4; m++) {
+                        for (int j = 0; j < ncols_interleaved; j++) {
+                            sumi = 0;
+                            for (int i = 0; i < blocklen; ++i) {
+                                const int q = b_ptr[l].qs[k * ncols_interleaved * blocklen + j * blocklen + i];
+                                const int h = b_ptr[l].qh[(k / 2) * ncols_interleaved * blocklen + j * blocklen + i];
+                                const int v0 = mxfp6_value(q & 0x0F, h, k % 2);
+                                const int v1 = mxfp6_value(q >> 4, h, 2 + k % 2);
+                                sumi += ((v0 * a_ptr[l].qs[k * 4 * blocklen + m * blocklen + i]) +
+                                         (v1 * a_ptr[l].qs[k * 4 * blocklen + m * blocklen + i + qk / 2 * 4]));
+                            }
+                            sumf[m][j] += sumi * (GGML_CPU_MXFP6_E2M3_SCALE(b_ptr[l].e[j]) * GGML_CPU_FP16_TO_FP32(a_ptr[l].d[m]));
+                        }
+                    }
+                }
+            }
+            for (int m = 0; m < 4; m++) {
+                for (int j = 0; j < ncols_interleaved; j++)
+                    s[(y * 4 + m) * bs + x * ncols_interleaved + j] = sumf[m][j];
+            }
+        }
+    }
+}
+
 extern "C" {
 
 void ggml_gemv_q4_0_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
@@ -1268,6 +1346,28 @@ void ggml_gemv_mxfp4_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
         }
         for (int j = 0; j < ncols_interleaved; j++) s[x * ncols_interleaved + j] = sumf[j];
     }
+}
+
+void ggml_gemv_mxfp6_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    assert(nr == 1);
+    assert(n % QK8_0 == 0);
+    assert(nc % 4 == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+    ggml_gemv_mxfp6_NxN_q8_0_generic_impl<block_mxfp6x4, 4, 4>(n, s, vx, vy, nc);
+}
+
+void ggml_gemv_mxfp6_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    assert(nr == 1);
+    assert(n % QK8_0 == 0);
+    assert(nc % 8 == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+    ggml_gemv_mxfp6_NxN_q8_0_generic_impl<block_mxfp6x8, 8, 8>(n, s, vx, vy, nc);
 }
 
 void ggml_gemv_q8_0_4x4_q8_0_generic(int                        n,
@@ -2401,6 +2501,22 @@ void ggml_gemm_mxfp4_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
             }
         }
     }
+}
+
+void ggml_gemm_mxfp6_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    assert(n % QK8_0 == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 4 == 0);
+
+    ggml_gemm_mxfp6_NxN_q8_0_generic_impl<block_mxfp6x4, 4, 4>(n, s, bs, vx, vy, nr, nc);
+}
+
+void ggml_gemm_mxfp6_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    assert(n % QK8_0 == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 8 == 0);
+
+    ggml_gemm_mxfp6_NxN_q8_0_generic_impl<block_mxfp6x8, 8, 8>(n, s, bs, vx, vy, nr, nc);
 }
 
 void ggml_gemm_q8_0_4x4_q8_0_generic(int                        n,
@@ -4231,6 +4347,71 @@ static int repack_mxfp4_to_mxfp4_8_bl(struct ggml_tensor * t, int interleave_blo
     GGML_UNUSED(data_size);
 }
 
+// qs: the low 4 bits of the codes, in the order of block_mxfp4xN
+// qh: the high 2 bits (exponent MSB, sign); for chunk k, field k % 2 holds the low nibble codes and field 2 + k % 2 the high nibble codes
+template <typename block_tx, int nrows_interleaved>
+static block_tx make_block_mxfp6xN(const block_mxfp6_e2m3 * in, int blck_size_interleave) {
+    block_tx out;
+    memset(out.qh, 0, sizeof(out.qh));
+
+    for (int j = 0; j < nrows_interleaved; j++) {
+        out.e[j] = in[j].e;
+
+        uint8_t codes[QK_MXFP6];
+        for (int g = 0; g < QK_MXFP6 / 4; g++) {
+            const uint32_t u = in[j].qs[3 * g] | (in[j].qs[3 * g + 1] << 8) | (in[j].qs[3 * g + 2] << 16);
+            for (int t = 0; t < 4; t++) {
+                codes[4 * g + t] = (u >> (6 * t)) & 0x3F;
+            }
+        }
+
+        for (int k = 0; k < QK_MXFP6 / (2 * blck_size_interleave); k++) {
+            for (int i = 0; i < blck_size_interleave; i++) {
+                const int c0 = codes[k * blck_size_interleave + i];
+                const int c1 = codes[k * blck_size_interleave + i + QK_MXFP6 / 2];
+
+                out.qs[k * nrows_interleaved * blck_size_interleave + j * blck_size_interleave + i] = (c0 & 0x0F) | ((c1 & 0x0F) << 4);
+                out.qh[(k / 2) * nrows_interleaved * blck_size_interleave + j * blck_size_interleave + i] |= ((c0 >> 4) << (2 * (k % 2))) | ((c1 >> 4) << (2 * (2 + k % 2)));
+            }
+        }
+    }
+
+    return out;
+}
+
+template <typename block_tx, int nrows_interleaved>
+static int repack_mxfp6_to_mxfp6_N_bl(struct ggml_tensor * t, int interleave_block, const void * GGML_RESTRICT data, size_t data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_MXFP6_E2M3);
+    GGML_ASSERT(interleave_block == nrows_interleaved);
+
+    const block_mxfp6_e2m3 * src = (const block_mxfp6_e2m3 *)data;
+          block_tx         * dst = (      block_tx         *)t->data;
+
+    int nrow = ggml_nrows(t);
+    int nblocks = t->ne[0] / QK_MXFP6;
+
+    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_mxfp6_e2m3));
+
+    if (t->ne[1] % nrows_interleaved != 0) {
+        return -1;
+    }
+
+    block_mxfp6_e2m3 dst_tmp[nrows_interleaved];
+
+    for (int b = 0; b < nrow; b += nrows_interleaved) {
+        for (int64_t x = 0; x < nblocks; x++) {
+            for (int i = 0; i < nrows_interleaved; i++) {
+                dst_tmp[i] = src[x + i * nblocks];
+            }
+            *dst++ = make_block_mxfp6xN<block_tx, nrows_interleaved>(dst_tmp, interleave_block);
+        }
+        src += nrows_interleaved * nblocks;
+    }
+    return 0;
+
+    GGML_UNUSED(data_size);
+}
+
 namespace ggml::cpu::repack {
 // repack
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS>
@@ -4304,6 +4485,14 @@ template <> int repack<block_mxfp4, 4, 4>(struct ggml_tensor * t, const void * d
 
 template <> int repack<block_mxfp4, 8, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
     return repack_mxfp4_to_mxfp4_8_bl(t, 8, data, data_size);
+}
+
+template <> int repack<block_mxfp6_e2m3, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return repack_mxfp6_to_mxfp6_N_bl<block_mxfp6x4, 4>(t, 4, data, data_size);
+}
+
+template <> int repack<block_mxfp6_e2m3, 8, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return repack_mxfp6_to_mxfp6_N_bl<block_mxfp6x8, 8>(t, 8, data, data_size);
 }
 
 template <> int repack<block_q8_0, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
@@ -4411,6 +4600,14 @@ template <> void gemv<block_mxfp4, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size_
     ggml_gemv_mxfp4_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
 }
 
+template <> void gemv<block_mxfp6_e2m3, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_mxfp6_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemv<block_mxfp6_e2m3, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_mxfp6_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
+}
+
 template <> void gemv<block_q8_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_q8_0_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
 }
@@ -4514,6 +4711,14 @@ template <> void gemm<block_mxfp4, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_
 
 template <> void gemm<block_mxfp4, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_mxfp4_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemm<block_mxfp6_e2m3, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_mxfp6_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemm<block_mxfp6_e2m3, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_mxfp6_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
 }
 
 template <> void gemm<block_q8_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -4959,6 +5164,10 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 4, 4, GGML_TYPE_Q8_0> mxfp4_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 8, 8, GGML_TYPE_Q8_0> mxfp4_8x8_q8_0;
 
+    // instance for MXFP6
+    static const ggml::cpu::repack::tensor_traits<block_mxfp6_e2m3, 4, 4, GGML_TYPE_Q8_0> mxfp6_4x4_q8_0;
+    static const ggml::cpu::repack::tensor_traits<block_mxfp6_e2m3, 8, 8, GGML_TYPE_Q8_0> mxfp6_8x8_q8_0;
+
     // instance for Q8_0
     static const ggml::cpu::repack::tensor_traits<block_q8_0, 4, 4, GGML_TYPE_Q8_0> q8_0_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q8_0, 8, 4, GGML_TYPE_Q8_0> q8_0_4x8_q8_0;
@@ -5113,6 +5322,17 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
         if (ggml_cpu_has_neon() && ggml_cpu_has_dotprod()) {
             if (cur->ne[1] % 4 == 0) {
                 return &mxfp4_4x4_q8_0;
+            }
+        }
+    } else if (cur->type == GGML_TYPE_MXFP6_E2M3) {
+        if (ggml_cpu_has_avx2()) {
+            if (cur->ne[1] % 8 == 0) {
+                return &mxfp6_8x8_q8_0;
+            }
+        }
+        if (ggml_cpu_has_neon() && ggml_cpu_has_dotprod()) {
+            if (cur->ne[1] % 4 == 0) {
+                return &mxfp6_4x4_q8_0;
             }
         }
     } else if (cur->type == GGML_TYPE_Q8_0) {

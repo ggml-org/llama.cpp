@@ -1083,6 +1083,56 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     *s = sumf;
 }
 
+void ggml_vec_dot_mxfp6_e2m3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_MXFP6 == 0);
+    static_assert(QK_MXFP6 == QK8_0, "QK_MXFP6 and QK8_0 must be the same");
+
+    const block_mxfp6_e2m3 * GGML_RESTRICT x = vx;
+    const block_q8_0       * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_MXFP6;
+
+#if defined __AVX2__
+    // each 16-bit lane gets the 2 bytes that hold 2 codes; the upper half is loaded from qs + 8 to stay inside the block
+    const __m256i shuf = _mm256_setr_epi8(0, 1, 1, 2, 3, 4, 4, 5,  6,  7,  7,  8,  9, 10, 10, 11,
+                                          4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 11, 12, 13, 14, 14, 15);
+    const __m256i m0 = _mm256_set1_epi16(0x003F);
+    const __m256i m1 = _mm256_set1_epi16(0x3F00);
+    // magnitudes of the codes 0-15 and 16-31
+    const __m256i tab_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues_mxfp6_e2m3));
+    const __m256i tab_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) (kvalues_mxfp6_e2m3 + 16)));
+
+    __m256 accum = _mm256_setzero_ps();
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m256i raw = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) x[ib].qs)),
+                                                    _mm_loadu_si128((const __m128i *) (x[ib].qs + 8)), 1);
+        // the codes of the odd lanes are 4 bits too high; then one code per byte
+        const __m256i t = _mm256_shuffle_epi8(raw, shuf);
+        const __m256i u = _mm256_blend_epi16(t, _mm256_srli_epi16(t, 4), 0xAA);
+        const __m256i c = _mm256_or_si256(_mm256_and_si256(u, m0), _mm256_and_si256(_mm256_slli_epi16(u, 2), m1));
+        // bit 4 of a code selects the table; bit 5 is the sign, it goes to q8
+        const __m256i mag = _mm256_blendv_epi8(_mm256_shuffle_epi8(tab_lo, c), _mm256_shuffle_epi8(tab_hi, c), _mm256_slli_epi16(c, 3));
+        const __m256i q8  = _mm256_loadu_si256((const __m256i *) y[ib].qs);
+        const __m256i sq8 = _mm256_sign_epi8(q8, _mm256_slli_epi16(c, 2));
+        const __m256 scale = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(y[ib].d)*GGML_CPU_MXFP6_E2M3_SCALE(x[ib].e));
+        accum = _mm256_fmadd_ps(scale, mul_sum_us8_pairs_float(mag, sq8), accum);
+    }
+
+    *s = hsum_float_8(accum);
+#else
+    UNUSED(nb);
+    UNUSED(x);
+    UNUSED(y);
+    ggml_vec_dot_mxfp6_e2m3_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
