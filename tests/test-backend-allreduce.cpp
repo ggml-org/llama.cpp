@@ -397,6 +397,89 @@ static ar_result test_allreduce(
     return ok ? AR_OK : AR_FAIL;
 }
 
+// Regression test for #34002: an async host upload must be ordered before an
+// all-reduce that reads the tensor. A warmup all-reduce puts the comm in its
+// steady-state path; the async upload then goes through the transfer queue
+// and the all-reduce must still see the new values, not the previous round's.
+// Uses raw buffer allocation (not ar_tensors) and a synchronous pre-fill, to
+// match the standalone reproducer that fails deterministically on the race.
+// Requires the async transfer queue (default on AMD discrete GPUs; force it
+// with GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1), otherwise uploads take the
+// synchronous staging fallback and the race is hidden.
+static ar_result test_allreduce_async_upload(ar_comm * comm, const std::vector<ggml_backend_t> & backends) {
+    const int64_t ne = 64*1024;
+    const size_t  nbytes = (size_t) ne * sizeof(float);
+    const size_t  n = backends.size();
+
+    ggml_init_params params = { ggml_tensor_overhead() * (int64_t) (n + 1) + 1024, nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return AR_UNSUPPORTED;
+    }
+
+    std::vector<ggml_tensor *> tensors(n);
+    std::vector<ggml_backend_buffer_ptr> dev_bufs(n);
+    std::vector<ggml_backend_buffer_ptr> host_bufs(n);
+    std::vector<float *> host(n);
+    for (size_t j = 0; j < n; j++) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backends[j]);
+        ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(dev);
+        ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (dev_buft == nullptr || host_buft == nullptr) {
+            return AR_UNSUPPORTED;
+        }
+        tensors[j] = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, ne);
+        tensors[j]->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        dev_bufs[j].reset(ggml_backend_buft_alloc_buffer(dev_buft, nbytes));
+        host_bufs[j].reset(ggml_backend_buft_alloc_buffer(host_buft, nbytes));
+        if (!dev_bufs[j] || !host_bufs[j]) {
+            return AR_UNSUPPORTED;
+        }
+        ggml_backend_tensor_alloc(dev_bufs[j].get(), tensors[j], ggml_backend_buffer_get_base(dev_bufs[j].get()));
+        host[j] = (float *) ggml_backend_buffer_get_base(host_bufs[j].get());
+    }
+
+    // warmup: steady-state all-reduce path
+    for (size_t j = 0; j < n; j++) {
+        std::fill(host[j], host[j] + ne, 1.0f);
+        ggml_backend_tensor_set(tensors[j], host[j], 0, nbytes);
+    }
+    if (!comm->allreduce(comm->ctx, tensors.data())) {
+        return AR_UNSUPPORTED;
+    }
+    synchronize_all(backends);
+
+    // synchronous pre-fill, so the async upload below overwrites known stale data
+    for (size_t j = 0; j < n; j++) {
+        std::fill(host[j], host[j] + ne, 1.0f);
+        ggml_backend_tensor_set(tensors[j], host[j], 0, nbytes);
+    }
+
+    // async upload of new values, then all-reduce without any synchronize in between
+    float expected = 0.0f;
+    for (size_t j = 0; j < n; j++) {
+        const float v = float(j + 2); // distinct per rank, so a stale read gives a wrong sum
+        std::fill(host[j], host[j] + ne, v);
+        expected += v;
+        ggml_backend_tensor_set_async(backends[j], tensors[j], host[j], 0, nbytes);
+    }
+    if (!comm->allreduce(comm->ctx, tensors.data())) {
+        return AR_UNSUPPORTED;
+    }
+    synchronize_all(backends);
+
+    std::vector<float> out(ne);
+    for (size_t j = 0; j < n; j++) {
+        ggml_backend_tensor_get(tensors[j], out.data(), 0, nbytes);
+        for (int64_t i = 0; i < ne; i++) {
+            if (std::fabs(out[i] - expected) > 1e-3f) {
+                return AR_FAIL;
+            }
+        }
+    }
+    return AR_OK;
+}
+
 static ar_result perf_allreduce(
         const ar_method & method, ar_comm * comm, const std::vector<ggml_backend_t> & backends,
         ggml_type type, int64_t ne, double target_us, int & n_runs, double & us_per_run) {
@@ -647,6 +730,25 @@ int main(int argc, char ** argv) {
                         printf("  %-8s: comm init failed, skipping\n", method.name.c_str());
                         continue;
                     }
+                }
+
+                if (method.native) {
+                    const ar_result res = test_allreduce_async_upload(comm.get(), backends);
+                    printf("  %-8s async-upload: ", method.name.c_str());
+                    if (res == AR_UNSUPPORTED) {
+                        printf("not supported\n");
+                        n_unsup++;
+                    } else {
+                        n_tests++;
+                        if (res == AR_OK) {
+                            n_ok++;
+                            printf("\033[1;32mOK\033[0m\n");
+                        } else {
+                            printf("\033[1;31mFAIL\033[0m\n");
+                            failed.push_back(group_name + " " + method.name + " async-upload");
+                        }
+                    }
+                    fflush(stdout);
                 }
 
                 for (ggml_type type : types) {
