@@ -3,6 +3,7 @@
 #include "value.h"
 #include "utils.h"
 
+#include <algorithm>
 #include <exception>
 #include <string>
 #include <vector>
@@ -562,16 +563,14 @@ value for_statement::execute_impl(context & ctx) const {
     }
 
     if (is_val<value_string>(iterable_val)) {
-        // FIXME: byte-based iteration splits UTF-8 codepoints in multibyte strings
-        // iterable_val is rebound below, so hold an explicit reference to the source
-        const value str_owner = iterable_val;
-        const auto * str_val = cast_val<value_string>(str_owner);
+        const std::string str = iterable_val->as_string().str();
         std::vector<value> chars;
-        chars.reserve(str_val->val_str.length());
-        for (size_t i = 0; i < str_val->val_str.length(); ++i) {
-            if (auto byte = str_val->val_str.byte_at(i)) {
-                chars.push_back(mk_val<value_string>(std::string(1, *byte)));
-            }
+        chars.reserve(utf8_length(str));
+        size_t pos = 0;
+        while (pos < str.size()) {
+            const size_t size = utf8_char_size(str, pos);
+            chars.push_back(mk_val<value_string>(str.substr(pos, size)));
+            pos += size;
         }
         iterable_val = mk_val<value_array>(std::move(chars));
     }
@@ -664,6 +663,19 @@ value for_statement::execute_impl(context & ctx) const {
 
     auto result = mk_val<value_array>();
 
+    auto changed_fn = mk_val<value_func>("loop.changed", [first_call = true, changed_args = std::make_shared<std::vector<value>>()](const func_args & args) mutable -> value {
+        args.ensure_kwargs();
+        auto & updated_args = args.get_args();
+        bool changed = first_call || !std::equal((*changed_args).begin(), (*changed_args).end(), updated_args.begin(), updated_args.end(), value_equivalence());
+
+        first_call = false;
+        if (changed) {
+            *changed_args = updated_args;
+        }
+
+        return mk_val<value_bool>(changed);
+    });
+
     bool noIteration = true;
     for (size_t i = 0; i < filtered_items.size(); i++) {
         JJ_DEBUG("For loop iteration %zu/%zu", i + 1, filtered_items.size());
@@ -679,6 +691,7 @@ value for_statement::execute_impl(context & ctx) const {
         loop_obj->insert("length", mk_val<value_int>(filtered_items.size()));
         loop_obj->insert("previtem", i > 0 ? filtered_items[i - 1] : mk_val<value_undefined>("previtem"));
         loop_obj->insert("nextitem", i < filtered_items.size() - 1 ? filtered_items[i + 1] : mk_val<value_undefined>("nextitem"));
+        loop_obj->insert("changed", changed_fn);
         loop_scope.set_val("loop", loop_obj);
         scope_update_fns[i](loop_scope);
         try {
@@ -767,43 +780,32 @@ static inline void bind_parameters(const std::string & name, const statements & 
 
     JJ_DEBUG("Invoking '%s' with %zu input arguments (expected %zu)", name.c_str(), input_count, expected_count);
     for (size_t i = 0; i < expected_count; ++i) {
-        if (i < input_count) {
-            if (is_stmt<identifier>(this_args[i])) {
-                // normal parameter
-                std::string param_name = cast_stmt<identifier>(this_args[i])->val;
-                value param_value = args.get_kwarg_or_pos(param_name, i);
-                JJ_DEBUG("  Binding parameter '%s' to argument of type %s", param_name.c_str(), param_value->type().c_str());
-                ctx.set_val(param_name, param_value);
-            } else if (is_stmt<keyword_argument_expression>(this_args[i])) {
-                // default argument used as normal parameter
-                auto kwarg = cast_stmt<keyword_argument_expression>(this_args[i]);
-                if (!is_stmt<identifier>(kwarg->key)) {
-                    throw std::runtime_error("Keyword argument key must be an identifier in '" + name + "'");
-                }
-                std::string param_name = cast_stmt<identifier>(kwarg->key)->val;
-                value param_value = args.get_kwarg_or_pos(param_name, i);
-                JJ_DEBUG("  Binding parameter '%s' to argument of type %s", param_name.c_str(), param_value->type().c_str());
-                ctx.set_val(param_name, param_value);
-            } else {
-                throw std::runtime_error("Invalid parameter type in '" + name + "'");
+        std::string param_name;
+        const statement * default_expr = nullptr;
+        if (is_stmt<identifier>(this_args[i])) {
+            param_name = cast_stmt<identifier>(this_args[i])->val;
+        } else if (is_stmt<keyword_argument_expression>(this_args[i])) {
+            auto kwarg = cast_stmt<keyword_argument_expression>(this_args[i]);
+            if (!is_stmt<identifier>(kwarg->key)) {
+                throw std::runtime_error("Keyword argument key must be an identifier in '" + name + "'");
             }
+            param_name = cast_stmt<identifier>(kwarg->key)->val;
+            default_expr = kwarg->val.get();
         } else {
-            auto & default_arg = this_args[i];
-            if (is_stmt<keyword_argument_expression>(default_arg)) {
-                auto kwarg = cast_stmt<keyword_argument_expression>(default_arg);
-                if (!is_stmt<identifier>(kwarg->key)) {
-                    throw std::runtime_error("Keyword argument key must be an identifier in '" + name + "'");
-                }
-                std::string param_name = cast_stmt<identifier>(kwarg->key)->val;
-                JJ_DEBUG("  Binding parameter '%s' to default argument of type %s", param_name.c_str(), kwarg->val->type().c_str());
-                ctx.set_val(param_name, kwarg->val->execute(args.ctx));
-            } else {
-                throw std::runtime_error("Not enough arguments provided to '" + name + "'");
-            }
-            //std::string param_name = cast_stmt<identifier>(default_args[i])->val;
-            //JJ_DEBUG("  Binding parameter '%s' to default", param_name.c_str());
-            //ctx.var[param_name] = default_args[i]->execute(ctx);
+            throw std::runtime_error("Invalid parameter type in '" + name + "'");
         }
+
+        value param_value = args.get_kwarg_or_pos(param_name, i, nullptr);
+        if (param_value) {
+            JJ_DEBUG("  Binding parameter '%s' to argument of type %s", param_name.c_str(), param_value->type().c_str());
+        } else if (default_expr) {
+            param_value = default_expr->execute(args.ctx);
+            JJ_DEBUG("  Binding parameter '%s' to default value of type %s", param_name.c_str(), param_value->type().c_str());
+        } else {
+            param_value = mk_val<value_undefined>();
+            JJ_DEBUG("  Binding parameter '%s' to undefined", param_name.c_str());
+        }
+        ctx.set_val(param_name, param_value);
     }
 }
 
@@ -896,16 +898,11 @@ value member_expression::execute_impl(context & ctx) const {
         JJ_DEBUG("Member expression, computing property type %s", this->property->type().c_str());
 
         if (is_stmt<slice_expression>(this->property)) {
-            int64_t arr_size = 0;
-            if (is_val<value_array>(object)) {
-                arr_size = static_cast<int64_t>(object->as_array().size());
-            } else if (is_val<value_string>(object)) {
-                arr_size = static_cast<int64_t>(cast_val<value_string>(object)->val_str.length());
-            }
             auto s = cast_stmt<slice_expression>(this->property);
-            value step_val  = s->step_expr  ? s->step_expr->execute(ctx)  : mk_val<value_int>(1);
-            value start_val = s->start_expr ? s->start_expr->execute(ctx) : (step_val->as_int() < 0 ? mk_val<value_int>(arr_size - 1) : mk_val<value_int>(0));
-            value stop_val  = s->stop_expr  ? s->stop_expr->execute(ctx)  : (step_val->as_int() < 0 ? mk_val<value_int>(-1) : mk_val<value_int>(arr_size));
+            // Represent omitted slice bounds as none so slice() resolves defaults without colliding with -1
+            value start_val = s->start_expr ? s->start_expr->execute(ctx) : mk_val<value_none>();
+            value stop_val  = s->stop_expr  ? s->stop_expr->execute(ctx)  : mk_val<value_none>();
+            value step_val  = s->step_expr  ? s->step_expr->execute(ctx)  : mk_val<value_none>();
 
             // translate to function call: obj.slice(start, stop, step)
             JJ_DEBUG("Member expression is a slice: start %s, stop %s, step %s",
@@ -986,9 +983,8 @@ value member_expression::execute_impl(context & ctx) const {
                     val = arr->as_array().at(static_cast<size_t>(index));
                 }
             } else { // value_string
-                // FIXME: byte-based indexing splits UTF-8 codepoints in multibyte strings
-                const auto * str = cast_val<value_string>(object);
-                const auto len = str->val_str.length();
+                const std::string str = object->as_string().str();
+                const auto len = utf8_length(str);
                 if (index < 0) {
                     // Avoid negating INT64_MIN.
                     const uint64_t distance = static_cast<uint64_t>(-(index + 1)) + 1;
@@ -997,10 +993,7 @@ value member_expression::execute_impl(context & ctx) const {
                         : -1;
                 }
                 if (index >= 0 && static_cast<uint64_t>(index) < len) {
-                    const auto byte = str->val_str.byte_at(static_cast<size_t>(index));
-                    if (byte) {
-                        val = mk_val<value_string>(std::string(1, *byte));
-                    }
+                    val = mk_val<value_string>(std::string(utf8_char_at(str, static_cast<size_t>(index))));
                 }
             }
 

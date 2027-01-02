@@ -548,6 +548,20 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+// large V values and similar key weights, so the sum over the keys is larger than the F16 maximum
+struct test_flash_attn_ext_large_values : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",large_values=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "v"), 5000.0f, 10000.0f);
+    }
+};
+
 // mask with 2 heads and 2 batches, broadcast over the Q heads and batches
 struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
@@ -1564,6 +1578,20 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // decode at head size 128 with 2 query heads per KV head (Qwen3-1.7B)
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+        for (int kv : { 33, 257, 4097, }) {
+            for (bool sinks : { false, true, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, 1, true, sinks, 0, 0, GGML_PREC_F32,
+                                                                type_KV, type_KV));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 3}, 257, 1, true, false, 8.0f, 0, GGML_PREC_F32,
+                                                        type_KV, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, 257, 1, true, false, 0, 10.0f, GGML_PREC_F32,
+                                                        type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, /*mask_heads=*/16));
+    }
+
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
     // XMX/GEMM-accelerated SYCL FA path which only activates for these shapes.
     for (int kv : { 1024, 2048, }) {
@@ -1770,6 +1798,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1}, 1024,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1}, 4096,  24, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 4096,  24, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 1024,   5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, {0, 1, 2, 3}, true, false));
 
     // Sparse mask hint: supported decode/prefill layouts and dense fallbacks.
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
@@ -1831,6 +1860,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, nb*2304, nb, 4, type_KV));
         }
     }
+    // QSA prefill groups whose union fills only part of the list, and an empty list
+    for (int64_t nb : {2, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 4096, nb*2304, nb, 4, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 4096, nb*2304, nb, 4, GGML_TYPE_Q8_0, true));
+    }
     // many lists over a short quantized cache (f16 copy of the whole cache)
     for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int64_t nb : {1, 8, 64}) {
@@ -1868,6 +1902,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (int64_t nb : {1, 4}) {
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 4096, nb, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, false, 512));
     }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 8, 4096, 4, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, false, 512));
+    // n_kv_max is not a multiple of the KV tile
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 8, 4096, 4, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, false, 500));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(256, 2, 3, 768, 65, 2, 17));
     for (int64_t hs : {128, 256}) {
         for (int64_t nb : {1, 7, 65}) {
@@ -1877,6 +1914,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
+    for (bool causal : {false, true}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 8, 1100, 7, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, causal));
+    }
     // the CUDA mma kernel is used from 64 columns on NVIDIA and from 9 or 17 columns on AMD, grouped Q heads count as columns
     for (int64_t nb : {12, 20, 64}) {
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 4, 768, nb, 2, 17));
@@ -2152,6 +2192,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_large_values(128, 128,  4, {4, 1}, 4096, 75, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16));
     // lightning_indexer
     for (int kv : { 256 }) {
         for (int bs : { 1, 512 }) {
@@ -2279,6 +2320,11 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (int64_t kv : {8192, 32768}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL, {0, 2, 1, 3}, false));
+    }
+
+    // Qwen QSA prefill: a 1024-token ubatch in groups of 8 tokens, each group list mostly padding
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 4096, 8*2304, 8, 128, type_KV));
     }
 
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

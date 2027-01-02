@@ -13,16 +13,16 @@ void rows_dot_generic(const uint ib_first, const uint b_base, const uint lane, i
         // dequantize4 returns values iqs, iqs + QUANT_K/2, iqs + 1 and iqs + 1 + QUANT_K/2 of the block.
         const uint iqs = (col % QUANT_K) / 2;
         const uint iybs = col - col % QUANT_K;
-        const vec4 bv02 = data_b4[b_base + (iybs + iqs) / 4];
-        const vec4 bv13 = data_b4[b_base + (iybs + iqs + QUANT_K / 2) / 4];
+        const vec4 bv02 = load_b4(b_base + (iybs + iqs) / 4);
+        const vec4 bv13 = load_b4(b_base + (iybs + iqs + QUANT_K / 2) / 4);
         const vec4 bv0 = vec4(bv02.x, bv13.x, bv02.y, bv13.y);
         const vec4 bv1 = vec4(bv02.z, bv13.z, bv02.w, bv13.w);
         const uint ib0 = col / QUANT_K, ib1 = ib0;
         const uint iqs0 = iqs, iqs1 = iqs + 2;
 #else
         // Values col to col + 7, in one block. For f32, f16 and bf16, QUANT_K is 1, so each value is its own block.
-        const vec4 bv0 = data_b4[b_base + col / 4];
-        const vec4 bv1 = data_b4[b_base + col / 4 + 1];
+        const vec4 bv0 = load_b4(b_base + col / 4);
+        const vec4 bv1 = load_b4(b_base + col / 4 + 1);
         const uint ib0 = col / QUANT_K, ib1 = (col + 4) / QUANT_K;
         const uint iqs0 = col % QUANT_K, iqs1 = (col + 4) % QUANT_K;
 #endif
@@ -65,10 +65,10 @@ void rows_dot(const uint ib_first, const uint b_base, const uint lane, inout flo
             continue;
         }
         const uint y = b_base + (bk * QUANT_K + y_offset) / 4;
-        const vec4 by10 = data_b4[y];
-        const vec4 by132 = data_b4[y + 8];
-        const vec4 by20 = data_b4[y + 32];
-        const vec4 by232 = data_b4[y + 40];
+        const vec4 by10 = load_b4(y);
+        const vec4 by132 = load_b4(y + 8);
+        const vec4 by20 = load_b4(y + 32);
+        const vec4 by232 = load_b4(y + 40);
         const float s10 = by10.x + by10.y + by10.z + by10.w;
         const float s132 = by132.x + by132.y + by132.z + by132.w;
         const float s20 = by20.x + by20.y + by20.z + by20.w;
@@ -126,10 +126,10 @@ void rows_dot(const uint ib_first, const uint b_base, const uint lane, inout flo
             continue;
         }
         const uint y = b_base + (bk * QUANT_K + y_offset) / 4;
-        const vec4 by0 = data_b4[y];
-        const vec4 by32 = data_b4[y + 8];
-        const vec4 by64 = data_b4[y + 16];
-        const vec4 by96 = data_b4[y + 24];
+        const vec4 by0 = load_b4(y);
+        const vec4 by32 = load_b4(y + 8);
+        const vec4 by64 = load_b4(y + 16);
+        const vec4 by96 = load_b4(y + 24);
         [[unroll]] for (uint i = 0; i < ROWS; ++i) {
             const uint ib = ib_first + i * (K / QUANT_K) + bk;
             const uint ql0 = uint(data_a_packed16[ib].ql[ql_offset / 2]) | (uint(data_a_packed16[ib].ql[ql_offset / 2 + 1]) << 16);

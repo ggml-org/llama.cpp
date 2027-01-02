@@ -173,7 +173,8 @@ bool ggml_cuda_should_use_mm_small_m(const ggml_tensor * src0, const ggml_tensor
     if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != ggml_type_size(src1->type) || dst->nb[0] != ggml_type_size(dst->type)) {
         return false;
     }
-    if (src0->nb[1] % (2*ggml_type_size(src0->type)) != 0 || src1->nb[1] % (2*ggml_type_size(src1->type)) != 0 ||
+    // src0 and src1 are read two elements at a time
+    if (!ggml_cuda_is_aligned(src0, 2*ggml_type_size(src0->type)) || !ggml_cuda_is_aligned(src1, 2*ggml_type_size(src1->type)) ||
             dst->nb[1] % ggml_type_size(dst->type) != 0) {
         return false;
     }

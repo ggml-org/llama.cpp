@@ -7,6 +7,7 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mmq-config.cuh"
+#include "mmq-moe-common.cuh"
 #include "unary.cuh"
 
 #include <climits>
@@ -240,8 +241,6 @@ static __device__ __forceinline__ void ggml_cuda_mmq_kq_pipe_load(
     constexpr int CP_B     = ggml_cuda_mmq_kq_pipe_copy_nbytes(type);
     constexpr int X_CHUNKS = GGML_CUDA_MMQ_KQ_PIPE_I*(ROW_B/CP_B);
     constexpr int X_ITERS  = (X_CHUNKS + 255)/256;
-    constexpr int Y_HALF   = J*(int) sizeof(block_q8_1_mmq)/16; // 16 B chunks per half
-    constexpr int Y_ITERS  = (2*Y_HALF + 255)/256;
     const int tid = threadIdx.y*WARP_SIZE + threadIdx.x;
 #pragma unroll
     for (int it = 0; it < X_ITERS; ++it) {
@@ -253,15 +252,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_kq_pipe_load(
             }
         }
     }
-    const unsigned int dst_y = dst_stage + GGML_CUDA_MMQ_KQ_PIPE_I*ROW_B;
-#pragma unroll
-    for (int it = 0; it < Y_ITERS; ++it) {
-        const int c = tid + it*256;
-        if ((2*Y_HALF) % 256 == 0 || c < 2*Y_HALF) {
-            const int h = c >= Y_HALF;
-            cp_async_cg_16<0>(dst_y + 16*c, y_src + h*y_stride_half + 16*(c - h*Y_HALF));
-        }
-    }
+    ggml_cuda_mmq_moe_load_y_async<J, 256>(dst_stage + GGML_CUDA_MMQ_KQ_PIPE_I*ROW_B, y_src, y_stride_half);
 }
 
 // Block b runs tiles b, b + gridDim.x, ... so neighbouring blocks share expert weights in L2.
@@ -302,56 +293,13 @@ static __global__ void mul_mat_q_kq_pipe_moe(
     int  * tile_x = ids_sh + NST*J;
     int  * stages = tile_x + TILE_X_W;
 
-    const int tid  = threadIdx.y*WARP_SIZE + threadIdx.x;
-    const int lane = threadIdx.x;
+    const int tid = threadIdx.y*WARP_SIZE + threadIdx.x;
     const unsigned int smem_stages = ggml_cuda_cvta_generic_to_shared(stages);
     const unsigned int smem_ids    = ggml_cuda_cvta_generic_to_shared(ids_sh);
     const int64_t y_stride_half = (int64_t) ncols_y*sizeof(block_q8_1_mmq);
 
-    // Producer state: tile p_u, K step p_k, ring slot p_s, tile slot p_q. Every warp runs it.
-    int  p_u    = blockIdx.x;
-    int  p_m    = -1;
-    int  p_jt   = -1;
-    bool p_done = false;
-    int4 p_spec = make_int4(0, 0, 0, 0);
-    int4 la_spec;
-    auto window = [&]() {
-        const int jt = p_jt + 1 + lane;
-        la_spec = jt < ntj ? *((const int4 *) tile_spec + jt) : make_int4(0, 0, 0, 0);
-    };
-    // Find the tile_spec entry of tile p_u.
-    auto next_tile = [&]() {
-        const uint2 dm = fast_div_modulo(p_u, nti);
-        int delta = dm.x - p_m; // >= 0 non-empty entries to skip
-        if (delta > 0) {
-            while (true) {
-                const bool         nonempty = la_spec.y < la_spec.z;
-                const unsigned int mask     = __ballot_sync(0xFFFFFFFF, nonempty);
-                const int          n        = __popc(mask);
-                if (n >= delta) {
-                    const unsigned int hit = __ballot_sync(0xFFFFFFFF, nonempty && __popc(mask & ((1u << lane) - 1)) == delta - 1);
-                    const int k = __ffs(hit) - 1;
-                    p_spec.x = __shfl_sync(0xFFFFFFFF, la_spec.x, k);
-                    p_spec.y = __shfl_sync(0xFFFFFFFF, la_spec.y, k);
-                    p_spec.z = __shfl_sync(0xFFFFFFFF, la_spec.z, k);
-                    p_jt += k + 1;
-                    break;
-                }
-                if (p_jt + WARP_SIZE >= ntj - 1) {
-                    p_done = true; // the window reached the end of tile_spec
-                    return;
-                }
-                delta -= n;
-                p_jt  += WARP_SIZE;
-                window();
-            }
-            p_m = dm.x;
-            window();
-        }
-        p_spec.w = dm.y;
-    };
-    window();
-    next_tile();
+    // Producer state: K step p_k of a tile, ring slot p_s, tile slot p_q. Every warp runs it.
+    ggml_cuda_mm_id_tile_iter tiles(tile_spec, ntj, nti, blockIdx.x);
     int p_k = 0, p_s = 0, p_q = 0;
 
     // Per thread copies of the x part of a stage.
@@ -364,10 +312,10 @@ static __global__ void mul_mat_q_kq_pipe_moe(
     }
     const char * y_src = nullptr;
 
-    // Start loading tile p_u.
+    // Start loading a tile.
     auto begin_tile = [&]() {
-        if (!p_done) {
-            const int it = p_spec.w, expert = p_spec.x, col_low = p_spec.y, col_high = p_spec.z;
+        if (!tiles.done) {
+            const int it = tiles.spec.w, expert = tiles.spec.x, col_low = tiles.spec.y, col_high = tiles.spec.z;
             const int offset_x = expert*stride_expert_x + it*I_dst*stride_row_x; // in blocks
 #pragma unroll
             for (int k = 0; k < X_ITERS; ++k) {
@@ -398,7 +346,7 @@ static __global__ void mul_mat_q_kq_pipe_moe(
             tinfo[p_q] = make_int4(-1, 0, 0, 0);
         }
     };
-    // Load K step p_k of tile p_u, then advance.
+    // Load K step p_k, then advance.
     auto load_next = [&]() {
         ggml_cuda_mmq_kq_pipe_load<type, J>(smem_stages + p_s*(STAGE_W*4), x_src, x_dst, p_k*ROW_B,
             y_src + 2*p_k*y_stride_half, y_stride_half);
@@ -408,15 +356,14 @@ static __global__ void mul_mat_q_kq_pipe_moe(
         }
         p_k = 0;
         p_q = p_q == NST - 1 ? 0 : p_q + 1;
-        p_u += gridDim.x;
-        next_tile();
+        tiles.next(gridDim.x);
         begin_tile();
     };
 
     begin_tile();
 #pragma unroll 1
     for (int s = 0; s < NST - 1; ++s) {
-        if (!p_done) {
+        if (!tiles.done) {
             load_next();
         }
         cp_async_commit_group();
@@ -439,7 +386,7 @@ static __global__ void mul_mat_q_kq_pipe_moe(
             }
         }
 
-        if (!p_done) {
+        if (!tiles.done) {
             load_next();
         }
         cp_async_commit_group();

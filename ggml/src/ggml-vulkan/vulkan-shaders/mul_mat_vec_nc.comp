@@ -31,7 +31,7 @@ layout (push_constant) uniform parameter
 #endif
 } p;
 
-#define STORE_DEFAULT(idx, v) data_d[idx] = D_TYPE(v)
+#define STORE_DEFAULT(idx, v) data_d[idx] = FLOAT_TO_D(v)
 #include "store_hook.glsl"
 
 shared FLOAT_TYPE tmp[BLOCK_SIZE];
@@ -53,7 +53,8 @@ void main() {
     FLOAT_TYPE temp = 0.0f;
 
     // Detect alignment for vector loads
-    bool is_aligned = (p.ncols_x % 4) == 0 && (p.row_stride_x % 4) == 0 && (p.channel_stride_x % 4) == 0;
+    bool is_aligned = (p.ncols_x % 4) == 0 && (p.row_stride_x % 4) == 0 && (p.channel_stride_x % 4) == 0 && (p.nb03 % 4) == 0 &&
+                      (p.channel_stride_y % 4) == 0 && (p.nb13 % 4) == 0;
 
     for (uint col_x0 = 0; col_x0 < p.ncols_x;) {
 
@@ -69,7 +70,7 @@ void main() {
                 const uint iy = i3*p.nb13 + channel_y*p.channel_stride_y + row_y;
 
                 const vec4 av4 = vec4(data_a_v4[ix / 4]);
-                const vec4 bv4 = vec4(data_b_v4[iy / 4]);
+                const vec4 bv4 = B_TO_VEC4(data_b_v4[iy / 4]);
 
                 temp += dot(av4, bv4);
 
@@ -85,7 +86,7 @@ void main() {
             const uint iy = i3*p.nb13 + channel_y*p.channel_stride_y + row_y;
 
             const vec4 av4 = vec4(data_a_v4[ix / 4]);
-            const vec4 bv4 = vec4(data_b_v4[iy / 4]);
+            const vec4 bv4 = B_TO_VEC4(data_b_v4[iy / 4]);
 
             temp += dot(av4, bv4);
 
@@ -103,7 +104,7 @@ void main() {
 
             const FLOAT_TYPE xi = FLOAT_TYPE(data_a[ix]);
 
-            temp = fma(xi, FLOAT_TYPE(data_b[iy]), temp);
+            temp = fma(xi, B_TO_FLOAT(data_b[iy]), temp);
             col_x0 += BLOCK_SIZE;
         }
     }

@@ -227,7 +227,13 @@
 	{/if}
 
 	{#if showAddButton}
-		<div class={['flex items-center gap-2', inline ? 'order-first' : 'mr-auto']}>
+		<div
+			class={[
+				'flex items-center gap-2',
+				inline ? 'order-first' : 'mr-auto',
+				recording && 'max-md:hidden'
+			]}
+		>
 			<ChatFormActionsAdd />
 		</div>
 	{/if}
@@ -249,7 +255,7 @@
 				easing: cubicInOut
 			}}
 			out:fade={{ duration: CHAT_FORM_CONTROLS_FADE_MS, easing: cubicInOut }}
-			class="flex items-center gap-0.5 md:gap-1.5"
+			class={['flex items-center gap-0.5 md:gap-1.5', recording && 'max-md:hidden']}
 		>
 			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
 			{#if (showContextGauge.current || contextStatsStore.activeModelId) && !deviceStore.isMobile}

@@ -16,7 +16,7 @@ class PixtralModel(LlavaVisionModel):
 
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
-        # keep the text embeddings for [IMG_BREAK], skip the quantized experts
+        # skip the quantized experts, the text embeddings for [IMG_BREAK] are handled in LlavaVisionModel
         if item[0].startswith(("layers.", "mtp_")):
             return None
         return super().filter_tensors(item)

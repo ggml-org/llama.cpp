@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "unicode.h"
 #include "utils.h"
 
 namespace jinja {
@@ -23,6 +25,24 @@ constexpr uint32_t MARK_INPUT = 1u;
 inline uint32_t mark_normalize(uint32_t mark) {
     return mark ? (mark | MARK_INPUT) : 0;
 }
+
+bool is_ascii(std::string_view s);
+
+// size in bytes of the character at pos, pos must be less than s.size()
+inline size_t utf8_char_size(std::string_view s, size_t pos) {
+    if (!(s[pos] & 0x80)) {
+        return 1;
+    }
+    const auto parsed = common_parse_utf8_codepoint(s, pos);
+    return parsed.status == utf8_parse_result::SUCCESS ? parsed.bytes_consumed : 1;
+}
+
+// UTF-8 characters (codepoints) of a string, a byte that is not valid UTF-8 counts as one character
+size_t utf8_length(std::string_view s);
+// index must be less than utf8_length(s)
+std::string_view utf8_char_at(std::string_view s, size_t index);
+// the views point into s
+std::vector<std::string_view> utf8_chars(std::string_view s);
 
 struct string_part {
     uint32_t mark = 0;
@@ -50,10 +70,9 @@ struct string {
     void mark_input(uint32_t mark = MARK_INPUT);
 
     std::string str() const;
-    size_t length() const;
+    size_t length() const; // in bytes
     bool empty() const;
     bool equals(const string & other) const;
-    std::optional<char> byte_at(size_t index) const;
     void hash_update(hasher & hash) const noexcept;
     // bits set in ALL parts, 0 if there is no part
     uint32_t common_mark() const;

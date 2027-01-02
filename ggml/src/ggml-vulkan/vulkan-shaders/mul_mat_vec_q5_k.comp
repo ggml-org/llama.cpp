@@ -10,12 +10,12 @@ layout (binding = 0) readonly buffer A_Q5_K_128 {block_q5_K_packed128 data_a_q5_
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
-void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint l0, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride) {
+void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, const uint l0, const uint q_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint row_stride, const uint col0) {
     const uint y1_idx = i * QUANT_K + y_offset;
     const uint y2_idx = y1_idx + 128;
 
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const uint ib0 = a_offset + (first_row + n*row_stride)*num_blocks_per_row;
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        const uint ib0 = a_offset + (first_row + min(n, num_rows - 1)*row_stride)*num_blocks_per_row;
         // dm and all scales in one 16-byte load
         const uvec4 hdr = data_a_q5_k_packed128[ib0 + i].q5k[0];
         const FLOAT_TYPEV2 dm = FLOAT_TYPEV2(unpackHalf2x16(hdr.x));
@@ -47,7 +47,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const vec4 qs64_lo4 = vec4(unpack8((qs64_u32 & 0x0F0F0F0F) | (qh & 0x10101010)));
         const vec4 qs64_hi4 = vec4(unpack8(((qs64_u32 >> 4) & 0x0F0F0F0F) | ((qh & 0x20202020) >> 1)));
 
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint j = col0; j < min(col0 + COL_CHUNK, NUM_COLS); ++j) {
             // vec2 loads, because the batch stride can be a multiple of 2 but not of 4
             const uint b1_idx = (j*p.batch_stride_b + b_offset + y1_idx) / 2;
             const uint b2_idx = (j*p.batch_stride_b + b_offset + y2_idx) / 2;
@@ -98,13 +98,15 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint row_groups = mmv_row_groups(num_blocks_per_row, it_size, num_rows);
     if (row_groups > 1) {
         const uint rs = ix / num_blocks_per_row;
-        calc_superblock(a_offset, b_offset, v_im, l0, q_offset, y_offset, ix % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups, row_groups);
+        [[unroll]] for (uint c = 0; c < NUM_COLS; c += COL_CHUNK)
+            calc_superblock(a_offset, b_offset, v_im, l0, q_offset, y_offset, ix % num_blocks_per_row, num_blocks_per_row, first_row + rs, NUM_ROWS / row_groups, row_groups, c);
         reduce_result_row_groups(temp, row_groups, rs, d_offset, first_row, tid);
         return;
     }
 
-    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
-        calc_superblock(a_offset, b_offset, v_im, l0, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows, 1);
+    [[unroll]] for (uint c = 0; c < NUM_COLS; c += COL_CHUNK)
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += it_size)
+            calc_superblock(a_offset, b_offset, v_im, l0, q_offset, y_offset, i, num_blocks_per_row, first_row, num_rows, 1, c);
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
