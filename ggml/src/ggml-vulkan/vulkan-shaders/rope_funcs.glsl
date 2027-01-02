@@ -1,29 +1,3 @@
-
-// bf16 activations are stored as uint16_t and converted manually, so no shaderBfloat16 feature is needed
-#ifndef ROPE_LOAD
-#if defined(DATA_A_BF16)
-#define ROPE_LOAD(x) bf16_to_fp32(uint32_t(x))
-#else
-#define ROPE_LOAD(x) float(x)
-#endif
-#endif
-#ifndef ROPE_STORE
-#if defined(DATA_D_BF16)
-#define ROPE_STORE(arr, i, v) arr[i] = ROPE_D_TYPE(fp32_to_bf16(v))
-#else
-#define ROPE_STORE(arr, i, v) arr[i] = ROPE_D_TYPE(v)
-#endif
-#endif
-
-// With a generated epilogue, dst is contiguous, so idst - d_offset is the element's flat index.
-void rope_store(const uint idst, const float value, const rope_params p) {
-#ifdef EPILOGUE
-    store_result(idst - p.d_offset, value);
-#else
-    ROPE_STORE(rope_data_d, idst, value);
-#endif
-}
-
 #include "rope_yarn.glsl"
 
 uint rope_a_coord(const uint i0, const uint i01, const uint i02, const uint i03, rope_params p) {
@@ -41,21 +15,13 @@ void rope_norm(const uint i0, const uint i1, const uint i2, const uint i3, rope_
         return;
     }
 
-    uint idst = i0 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
+    const uint idst = i0 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
     const uint ix = rope_a_coord(i0, i1, i2, i3, p);
 
-    // Fusion optimization: ROPE + VIEW + SET_ROWS.
-    // The rope output is viewed as a 1D tensor and offset based on a row index in rope_data_i.
-    if (p.set_rows_stride != 0) {
-        idst = i1*p.nb11 + i0;
-        idst += rope_data_i[i2].x * p.set_rows_stride;
-    }
-    idst += p.d_offset;
-
     if (i0 < p.n_offs || i0 >= p.n_offs + p.n_dims) {
-        rope_store(idst + 0, ROPE_LOAD(rope_data_a[ix + 0]), p);
+        store_result(idst + 0, A_TO_FLOAT(rope_data_a[ix + 0]));
         if (i0 + 1 < p.ne00) { // the last element of an odd-length row has no partner
-            rope_store(idst + 1, ROPE_LOAD(rope_data_a[ix + 1]), p);
+            store_result(idst + 1, A_TO_FLOAT(rope_data_a[ix + 1]));
         }
 
         return;
@@ -70,11 +36,11 @@ void rope_norm(const uint i0, const uint i1, const uint i2, const uint i3, rope_
     float cos_theta, sin_theta;
     rope_yarn(theta_base / freq_factor, iw, cos_theta, sin_theta, p);
 
-    const float x0 = ROPE_LOAD(rope_data_a[ix + 0]);
-    const float x1 = ROPE_LOAD(rope_data_a[ix + 1]);
+    const float x0 = A_TO_FLOAT(rope_data_a[ix + 0]);
+    const float x1 = A_TO_FLOAT(rope_data_a[ix + 1]);
 
-    rope_store(idst + 0, x0*cos_theta - x1*sin_theta, p);
-    rope_store(idst + 1, x0*sin_theta + x1*cos_theta, p);
+    store_result(idst + 0, x0*cos_theta - x1*sin_theta);
+    store_result(idst + 1, x0*sin_theta + x1*cos_theta);
 }
 
 void rope_neox(const uint i0, const uint i1, const uint i2, const uint i3, rope_params p) {
@@ -82,21 +48,13 @@ void rope_neox(const uint i0, const uint i1, const uint i2, const uint i3, rope_
         return;
     }
 
-    uint idst = i0/2 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
+    const uint idst = i0/2 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
     const uint ix = rope_a_coord(i0/2, i1, i2, i3, p);
 
-    // Fusion optimization: ROPE + VIEW + SET_ROWS.
-    // The rope output is viewed as a 1D tensor and offset based on a row index in rope_data_i.
-    if (p.set_rows_stride != 0) {
-        idst = i1*p.nb11 + i0/2;
-        idst += rope_data_i[i2].x * p.set_rows_stride;
-    }
-    idst += p.d_offset;
-
     if (i0 < p.n_offs || i0 >= p.n_offs + p.n_dims) {
-        rope_store(idst + i0/2 + 0, ROPE_LOAD(rope_data_a[ix + i0/2 + 0]), p);
+        store_result(idst + i0/2 + 0, A_TO_FLOAT(rope_data_a[ix + i0/2 + 0]));
         if (i0 + 1 < p.ne00) { // the last element of an odd-length row has no partner
-            rope_store(idst + i0/2 + 1, ROPE_LOAD(rope_data_a[ix + i0/2 + 1]), p);
+            store_result(idst + i0/2 + 1, A_TO_FLOAT(rope_data_a[ix + i0/2 + 1]));
         }
 
         return;
@@ -112,11 +70,11 @@ void rope_neox(const uint i0, const uint i1, const uint i2, const uint i3, rope_
     rope_yarn(theta_base / freq_factor, iw, cos_theta, sin_theta, p);
 
     // idst/ix point at channel i0/2; the first channel of the rotated pair is p.n_offs + iw/2 = i0/2 + p.n_offs/2
-    const float x0 = ROPE_LOAD(rope_data_a[ix + p.n_offs/2 + 0]);
-    const float x1 = ROPE_LOAD(rope_data_a[ix + p.n_offs/2 + p.n_dims/2]);
+    const float x0 = A_TO_FLOAT(rope_data_a[ix + p.n_offs/2 + 0]);
+    const float x1 = A_TO_FLOAT(rope_data_a[ix + p.n_offs/2 + p.n_dims/2]);
 
-    rope_store(idst + p.n_offs/2 + 0, x0*cos_theta - x1*sin_theta, p);
-    rope_store(idst + p.n_offs/2 + p.n_dims/2, x0*sin_theta + x1*cos_theta, p);
+    store_result(idst + p.n_offs/2 + 0, x0*cos_theta - x1*sin_theta);
+    store_result(idst + p.n_offs/2 + p.n_dims/2, x0*sin_theta + x1*cos_theta);
 }
 
 
@@ -125,21 +83,13 @@ void rope_multi(const uint i0, const uint i1, const uint i2, const uint i3, rope
         return;
     }
 
-    uint idst = i0/2 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
+    const uint idst = i0/2 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
     const uint ix = rope_a_coord(i0/2, i1, i2, i3, p);
 
-    // Fusion optimization: ROPE + VIEW + SET_ROWS.
-    // The rope output is viewed as a 1D tensor and offset based on a row index in rope_data_i.
-    if (p.set_rows_stride != 0) {
-        idst = i1*p.nb11 + i0/2;
-        idst += rope_data_i[i2].x * p.set_rows_stride;
-    }
-    idst += p.d_offset;
-
     if (i0 < p.n_offs || i0 >= p.n_offs + p.n_dims) {
-        rope_store(idst + i0/2 + 0, ROPE_LOAD(rope_data_a[ix + i0/2 + 0]), p);
+        store_result(idst + i0/2 + 0, A_TO_FLOAT(rope_data_a[ix + i0/2 + 0]));
         if (i0 + 1 < p.ne00) { // the last element of an odd-length row has no partner
-            rope_store(idst + i0/2 + 1, ROPE_LOAD(rope_data_a[ix + i0/2 + 1]), p);
+            store_result(idst + i0/2 + 1, A_TO_FLOAT(rope_data_a[ix + i0/2 + 1]));
         }
 
         return;
@@ -183,11 +133,11 @@ void rope_multi(const uint i0, const uint i1, const uint i2, const uint i3, rope
     rope_yarn(theta_base / freq_factor, iw, cos_theta, sin_theta, p);
 
     // idst/ix point at channel i0/2; the first channel of the rotated pair is p.n_offs + iw/2 = i0/2 + p.n_offs/2
-    const float x0 = ROPE_LOAD(rope_data_a[ix + p.n_offs/2 + 0]);
-    const float x1 = ROPE_LOAD(rope_data_a[ix + p.n_offs/2 + p.n_dims/2]);
+    const float x0 = A_TO_FLOAT(rope_data_a[ix + p.n_offs/2 + 0]);
+    const float x1 = A_TO_FLOAT(rope_data_a[ix + p.n_offs/2 + p.n_dims/2]);
 
-    rope_store(idst + p.n_offs/2 + 0, x0*cos_theta - x1*sin_theta, p);
-    rope_store(idst + p.n_offs/2 + p.n_dims/2, x0*sin_theta + x1*cos_theta, p);
+    store_result(idst + p.n_offs/2 + 0, x0*cos_theta - x1*sin_theta);
+    store_result(idst + p.n_offs/2 + p.n_dims/2, x0*sin_theta + x1*cos_theta);
 }
 
 void rope_vision(const uint i0, const uint i1, const uint i2, const uint i3, rope_params p) {
@@ -195,7 +145,7 @@ void rope_vision(const uint i0, const uint i1, const uint i2, const uint i3, rop
         return;
     }
 
-    const uint idst = p.d_offset + i0/2 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
+    const uint idst = i0/2 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
     const uint ix = rope_a_coord(i0/2, i1, i2, i3, p);
 
     const int sect_dims = p.sections[0] + p.sections[1];
@@ -217,10 +167,10 @@ void rope_vision(const uint i0, const uint i1, const uint i2, const uint i3, rop
     float cos_theta, sin_theta;
     rope_yarn(theta_base / freq_factor, i0, cos_theta, sin_theta, p);
 
-    const float x0 = ROPE_LOAD(rope_data_a[ix + 0]);
-    const float x1 = ROPE_LOAD(rope_data_a[ix + p.n_dims]);
+    const float x0 = A_TO_FLOAT(rope_data_a[ix + 0]);
+    const float x1 = A_TO_FLOAT(rope_data_a[ix + p.n_dims]);
 
-    rope_store(idst + 0, x0*cos_theta - x1*sin_theta, p);
-    rope_store(idst + p.n_dims, x0*sin_theta + x1*cos_theta, p);
+    store_result(idst + 0, x0*cos_theta - x1*sin_theta);
+    store_result(idst + p.n_dims, x0*sin_theta + x1*cos_theta);
 }
 

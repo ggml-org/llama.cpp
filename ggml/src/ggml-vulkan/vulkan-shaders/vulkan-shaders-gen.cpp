@@ -866,6 +866,9 @@ void process_shaders() {
         for (const std::string op : {"geglu", "reglu", "swiglu", "swiglu_oai", "swiglu_clamp", "geglu_erf", "geglu_quick"}) {
             string_to_spv(op + "_" + t, op + ".comp", dict);
         }
+        for (const std::string op : {"rope_norm", "rope_neox", "rope_multi", "rope_vision"}) {
+            string_to_spv(op + "_" + t, op + ".comp", dict);
+        }
         string_to_spv("log_" + t, "log.comp", dict);
         string_to_spv("scale_" + t, "scale.comp", merge_maps(dict, {{"FLOAT_TYPE", "float"}}));
 
@@ -906,30 +909,6 @@ void process_shaders() {
     string_to_spv("soft_max_large1_f32_f16", "soft_max_large1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}}));
     string_to_spv("soft_max_large2_f32_f16", "soft_max_large2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}}));
     string_to_spv("soft_max_large3_f32_f16", "soft_max_large3.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}}));
-
-    string_to_spv("rope_norm_f32", "rope_norm.comp", {{"A_TYPE", "float"}, {"ROPE_D_TYPE", "float"}});
-    string_to_spv("rope_norm_f16", "rope_norm.comp", {{"A_TYPE", "float16_t"}, {"ROPE_D_TYPE", "float16_t"}});
-    string_to_spv("rope_norm_f32_f16", "rope_norm.comp", {{"A_TYPE", "float"}, {"ROPE_D_TYPE", "float16_t"}});
-
-    string_to_spv("rope_neox_f32", "rope_neox.comp", {{"A_TYPE", "float"}, {"ROPE_D_TYPE", "float"}});
-    string_to_spv("rope_neox_f16", "rope_neox.comp", {{"A_TYPE", "float16_t"}, {"ROPE_D_TYPE", "float16_t"}});
-    string_to_spv("rope_neox_f32_f16", "rope_neox.comp", {{"A_TYPE", "float"}, {"ROPE_D_TYPE", "float16_t"}});
-
-    string_to_spv("rope_multi_f32", "rope_multi.comp", {{"A_TYPE", "float"}, {"ROPE_D_TYPE", "float"}});
-    string_to_spv("rope_multi_f16", "rope_multi.comp", {{"A_TYPE", "float16_t"}, {"ROPE_D_TYPE", "float16_t"}});
-    string_to_spv("rope_multi_f32_f16", "rope_multi.comp", {{"A_TYPE", "float"}, {"ROPE_D_TYPE", "float16_t"}});
-
-    string_to_spv("rope_norm_bf16", "rope_norm.comp", {{"A_TYPE", "uint16_t"}, {"ROPE_D_TYPE", "uint16_t"}, {"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}});
-    string_to_spv("rope_neox_bf16", "rope_neox.comp", {{"A_TYPE", "uint16_t"}, {"ROPE_D_TYPE", "uint16_t"}, {"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}});
-    string_to_spv("rope_multi_bf16", "rope_multi.comp", {{"A_TYPE", "uint16_t"}, {"ROPE_D_TYPE", "uint16_t"}, {"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}});
-    string_to_spv("rope_vision_bf16", "rope_vision.comp", {{"A_TYPE", "uint16_t"}, {"ROPE_D_TYPE", "uint16_t"}, {"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}});
-    // bf16 input, f16 KV cache written by the fused rope + set_rows
-    string_to_spv("rope_norm_bf16_f16", "rope_norm.comp", {{"A_TYPE", "uint16_t"}, {"ROPE_D_TYPE", "float16_t"}, {"DATA_A_BF16", "1"}});
-    string_to_spv("rope_neox_bf16_f16", "rope_neox.comp", {{"A_TYPE", "uint16_t"}, {"ROPE_D_TYPE", "float16_t"}, {"DATA_A_BF16", "1"}});
-    string_to_spv("rope_multi_bf16_f16", "rope_multi.comp", {{"A_TYPE", "uint16_t"}, {"ROPE_D_TYPE", "float16_t"}, {"DATA_A_BF16", "1"}});
-
-    string_to_spv("rope_vision_f32", "rope_vision.comp", {{"A_TYPE", "float"}, {"ROPE_D_TYPE", "float"}});
-    string_to_spv("rope_vision_f16", "rope_vision.comp", {{"A_TYPE", "float16_t"}, {"ROPE_D_TYPE", "float16_t"}});
 
     string_to_spv("argsort_f32", "argsort.comp", {{"A_TYPE", "float"}});
     string_to_spv("argsort_large_f32", "argsort_large.comp", {{"A_TYPE", "float"}});

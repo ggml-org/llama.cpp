@@ -4947,27 +4947,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_large2_f32_f16, "soft_max_large2_f32_f16", soft_max_large2_f32_f16_len, soft_max_large2_f32_f16_data, "main", 6, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 128, 4 }, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_large3_f32_f16, "soft_max_large3_f32_f16", soft_max_large3_f32_f16_len, soft_max_large3_f32_f16_data, "main", 6, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 128, 4 }, 1, true);
 
-    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f32, "rope_norm_f32", rope_norm_f32_len, rope_norm_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f32, "rope_neox_f32", rope_neox_f32_len, rope_neox_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f32, "rope_multi_f32", rope_multi_f32_len, rope_multi_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_vision_f32, "rope_vision_f32", rope_vision_f32_len, rope_vision_f32_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-
-    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f16, "rope_norm_f16", rope_norm_f16_len, rope_norm_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f16, "rope_neox_f16", rope_neox_f16_len, rope_neox_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f16, "rope_multi_f16", rope_multi_f16_len, rope_multi_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_vision_f16, "rope_vision_f16", rope_vision_f16_len, rope_vision_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-
-    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_f32_f16, "rope_norm_f32_f16", rope_norm_f32_f16_len, rope_norm_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_f32_f16, "rope_neox_f32_f16", rope_neox_f32_f16_len, rope_neox_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_multi_f32_f16, "rope_multi_f32_f16", rope_multi_f32_f16_len, rope_multi_f32_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-
-    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_bf16, "rope_norm_bf16", rope_norm_bf16_len, rope_norm_bf16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_bf16, "rope_neox_bf16", rope_neox_bf16_len, rope_neox_bf16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_multi_bf16, "rope_multi_bf16", rope_multi_bf16_len, rope_multi_bf16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_vision_bf16, "rope_vision_bf16", rope_vision_bf16_len, rope_vision_bf16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_norm_bf16_f16, "rope_norm_bf16_f16", rope_norm_bf16_f16_len, rope_norm_bf16_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_neox_bf16_f16, "rope_neox_bf16_f16", rope_neox_bf16_f16_len, rope_neox_bf16_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rope_multi_bf16_f16, "rope_multi_bf16_f16", rope_multi_bf16_f16_len, rope_multi_bf16_f16_data, "main", 5, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_norm[0], "rope_norm_f32", rope_norm_f32_len, rope_norm_f32_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_neox[0], "rope_neox_f32", rope_neox_f32_len, rope_neox_f32_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_multi[0], "rope_multi_f32", rope_multi_f32_len, rope_multi_f32_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_vision[0], "rope_vision_f32", rope_vision_f32_len, rope_vision_f32_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_norm[1], "rope_norm_f16", rope_norm_f16_len, rope_norm_f16_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_neox[1], "rope_neox_f16", rope_neox_f16_len, rope_neox_f16_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_multi[1], "rope_multi_f16", rope_multi_f16_len, rope_multi_f16_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_vision[1], "rope_vision_f16", rope_vision_f16_len, rope_vision_f16_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_norm[2], "rope_norm_bf16", rope_norm_bf16_len, rope_norm_bf16_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_neox[2], "rope_neox_bf16", rope_neox_bf16_len, rope_neox_bf16_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_multi[2], "rope_multi_bf16", rope_multi_bf16_len, rope_multi_bf16_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rope_vision[2], "rope_vision_bf16", rope_vision_bf16_len, rope_vision_bf16_data, "main", 4, sizeof(vk_op_rope_push_constants), {1, 512, 1}, {}, 1);
 
     for (uint32_t i = 0; i < num_argsort_pipelines; ++i) {
         uint32_t BLOCK_SIZE = 1u << std::min(i, device->max_workgroup_size_log2);
@@ -5415,12 +5406,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 #endif
 
-    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv[0][0], "ssm_conv_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv[0][1], "ssm_conv_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv[0][2], "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv[1][0], "ssm_conv_bf16", ssm_conv_bf16_len, ssm_conv_bf16_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv[1][1], "ssm_conv_silu_bf16", ssm_conv_bf16_len, ssm_conv_bf16_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv[1][2], "ssm_conv_bias_silu_bf16", ssm_conv_bf16_len, ssm_conv_bf16_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv[0], "ssm_conv_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 3, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv[1], "ssm_conv_bf16", ssm_conv_bf16_len, ssm_conv_bf16_data, "main", 3, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16}, 1);
     // The MoE kernels (mul_mat_vec_moe.comp) are created on demand, see ggml_vk_moe_vec_pipeline.
     for (auto & moe : device->pipeline_moe_vec) {
         const vk_moe_vec_key & key = moe.first;
@@ -13201,72 +13188,17 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
     case GGML_OP_ROPE:
     case GGML_OP_ROPE_BACK:
         {
-            const ggml_tensor *rope = ctx->num_additional_fused_ops == 2 && !ctx->epilogue ? dst->src[0]->src[0] : dst;
-            const int mode = ((const int32_t *) rope->op_params)[2];
-            const bool is_neox = mode & GGML_ROPE_TYPE_NEOX;
-            const bool is_mrope = mode & GGML_ROPE_TYPE_MROPE;
-            const bool is_vision = mode == GGML_ROPE_TYPE_VISION;
-
-            if (is_neox) {
-                if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-                    return ctx->device->pipeline_rope_neox_f32;
-                }
-                if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
-                    return ctx->device->pipeline_rope_neox_f32_f16;
-                }
-                if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
-                    return ctx->device->pipeline_rope_neox_f16;
-                }
-                if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16) {
-                    return ctx->device->pipeline_rope_neox_bf16;
-                }
-                if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_F16) {
-                    return ctx->device->pipeline_rope_neox_bf16_f16;
-                }
-            } else if (is_mrope && !is_vision) {
-                if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-                    return ctx->device->pipeline_rope_multi_f32;
-                }
-                if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
-                    return ctx->device->pipeline_rope_multi_f32_f16;
-                }
-                if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
-                    return ctx->device->pipeline_rope_multi_f16;
-                }
-                if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16) {
-                    return ctx->device->pipeline_rope_multi_bf16;
-                }
-                if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_F16) {
-                    return ctx->device->pipeline_rope_multi_bf16_f16;
-                }
-            } else if (is_vision) {
-                if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-                    return ctx->device->pipeline_rope_vision_f32;
-                }
-                if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
-                    return ctx->device->pipeline_rope_vision_f16;
-                }
-                if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16) {
-                    return ctx->device->pipeline_rope_vision_bf16;
-                }
-            } else {
-                if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-                    return ctx->device->pipeline_rope_norm_f32;
-                }
-                if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
-                    return ctx->device->pipeline_rope_norm_f32_f16;
-                }
-                if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
-                    return ctx->device->pipeline_rope_norm_f16;
-                }
-                if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16) {
-                    return ctx->device->pipeline_rope_norm_bf16;
-                }
-                if (src0->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_F16) {
-                    return ctx->device->pipeline_rope_norm_bf16_f16;
-                }
+            const int mode = ggml_get_op_params_i32(dst, 2);
+            if (mode & GGML_ROPE_TYPE_NEOX) {
+                return ggml_vk_float_pipeline(ctx->device->pipeline_rope_neox, src0, dst);
             }
-            return nullptr;
+            if (mode == GGML_ROPE_TYPE_VISION) {
+                return ggml_vk_float_pipeline(ctx->device->pipeline_rope_vision, src0, dst);
+            }
+            if (mode & GGML_ROPE_TYPE_MROPE) {
+                return ggml_vk_float_pipeline(ctx->device->pipeline_rope_multi, src0, dst);
+            }
+            return ggml_vk_float_pipeline(ctx->device->pipeline_rope_norm, src0, dst);
         }
     case GGML_OP_SUM:
     case GGML_OP_SUM_ROWS:
@@ -13432,8 +13364,7 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
         return nullptr;
     case GGML_OP_SSM_CONV:
         if (src0->type == dst->type && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
-            const int hand_fused = ctx->epilogue ? 0 : ctx->num_additional_fused_ops;
-            return hand_fused <= 2 ? ctx->device->pipeline_ssm_conv[dst->type == GGML_TYPE_BF16][hand_fused] : nullptr;
+            return ctx->device->pipeline_ssm_conv[dst->type == GGML_TYPE_BF16];
         }
         return nullptr;
     case GGML_OP_OPT_STEP_ADAMW:
@@ -14152,10 +14083,9 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         vk_subbuffer subbuf2 = use_src2 ? src2_buf : src0_buf;
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, subbuf1, subbuf2, dst_buf }, pc, elements);
     } else if (op == GGML_OP_ROPE || op == GGML_OP_ROPE_BACK) {
-        // Empty src2 and src3 is possible in rope, but the shader needs a buffer
+        // The frequency factors are optional, but the shader needs a buffer.
         vk_subbuffer subbuf2 = use_src2 ? src2_buf : src0_buf;
-        vk_subbuffer subbuf3 = use_src3 ? src3_buf : src0_buf;
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, subbuf2, dst_buf, subbuf3 }, pc, elements);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, src1_buf, subbuf2, dst_buf }, pc, elements);
     } else if (op == GGML_OP_IM2COL || op == GGML_OP_IM2COL_3D) {
         if (ctx->device->shader_int64 && ctx->device->buffer_device_address) {
             // buffer device address path doesn't use dst buffer
@@ -14889,29 +14819,11 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
         pc, elements);
 }
 
-void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
-    ggml_tensor * conv = cgraph->nodes[node_idx];
-    const ggml_tensor * src0 = conv->src[0];
-    const ggml_tensor * src1 = conv->src[1];
+static void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
 
-    // Pick the destination tensor (last node in the fused chain) and the optional bias.
-    // Fusion modes: 0 = ssm_conv, 1 = ssm_conv+silu, 2 = ssm_conv+add(bias)+silu.
-    ggml_tensor * dst = conv;
-    const ggml_tensor * bias = nullptr;
-    const int hand_fused = ctx->epilogue ? 0 : ctx->num_additional_fused_ops;
-
-    if (hand_fused == 1) {
-        dst = cgraph->nodes[node_idx + 1]; // silu
-    } else if (hand_fused == 2) {
-        ggml_tensor * add = cgraph->nodes[node_idx + 1];
-        bias = (add->src[0] == conv) ? add->src[1] : add->src[0];
-        dst = cgraph->nodes[node_idx + 2]; // silu
-    }
-
-    // The shader always declares 4 bindings; bind src0 as a dummy when bias isn't fused.
-    const ggml_tensor * src2 = bias ? bias : src0;
-
-    ggml_vk_op_f32<vk_op_ssm_conv_push_constants>(ctx, subctx, src0, src1, src2, nullptr, dst, GGML_OP_SSM_CONV, {
+    ggml_vk_op_f32<vk_op_ssm_conv_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SSM_CONV, {
         ggml_vk_nb_elem(src0, 1), ggml_vk_nb_elem(src0, 2),
         ggml_vk_nb_elem(src1, 1),
         ggml_vk_nb_elem(dst, 0), ggml_vk_nb_elem(dst, 1), ggml_vk_nb_elem(dst, 2),
@@ -15274,7 +15186,8 @@ uint32_t ggml_vk_rms_partials_size(ggml_backend_vk_context * ctx, const ggml_ten
     return num_bytes;
 }
 
-static vk_op_rope_push_constants ggml_vk_make_rope_constants(const ggml_tensor *dst, const ggml_tensor *src0, const bool has_ff, bool backprop, const uint32_t set_rows_stride) {
+static vk_op_rope_push_constants ggml_vk_make_rope_constants(const ggml_tensor *dst) {
+    const ggml_tensor *src0 = dst->src[0];
     const int n_dims        = ((const int32_t *) dst->op_params)[1];
     const int mode          = ((const int32_t *) dst->op_params)[2];
     const int n_offs        = ((const int32_t *) dst->op_params)[15];
@@ -15306,9 +15219,9 @@ static vk_op_rope_push_constants ggml_vk_make_rope_constants(const ggml_tensor *
     uint32_t nb13 = dst->nb[3] / ggml_type_size(dst->type);
 
     vk_op_rope_push_constants rope {
-        (uint32_t)mode, (uint32_t)ggml_nrows(src0), (uint32_t)n_dims, (uint32_t)n_offs, freq_scale,
-        freq_base, ext_factor, attn_factor, {corr_dims[0], corr_dims[1]}, theta_scale, has_ff,
-        { sections[0], sections[1], sections[2], sections[3] }, is_imrope, backprop, set_rows_stride,
+        (uint32_t)ggml_nrows(src0), (uint32_t)n_dims, (uint32_t)n_offs, freq_scale,
+        ext_factor, attn_factor, {corr_dims[0], corr_dims[1]}, theta_scale, dst->src[2] != nullptr,
+        { sections[0], sections[1], sections[2], sections[3] }, is_imrope, dst->op == GGML_OP_ROPE_BACK,
 
         (uint32_t)src0->ne[0],
         (uint32_t)src0->ne[1],
@@ -15588,24 +15501,9 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {logits_buf, bias_buf, weights_buf, ids_buf}, pc, elements);
 }
 
-void ggml_vk_rope(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx, bool backprop) {
-    ggml_tensor * dst = cgraph->nodes[node_idx];
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-    const ggml_tensor * src2 = dst->src[2];
-    const ggml_tensor * src3 = nullptr;
-
-    uint32_t set_rows_stride = 0;
-    // Fused rope + view + set_rows passes the set_rows destination stride in set_rows_stride
-    // and overrides the dst and sets src3=row_indices
-    if (ctx->num_additional_fused_ops > 0 && !ctx->epilogue) {
-        set_rows_stride = cgraph->nodes[node_idx + 2]->nb[1] / ggml_type_size(cgraph->nodes[node_idx + 2]->type);
-        src3 = cgraph->nodes[node_idx + 2]->src[1];
-        dst = cgraph->nodes[node_idx + 2];
-    }
-
-    ggml_vk_op_f32<vk_op_rope_push_constants>(ctx, subctx, src0, src1, src2, src3, dst, GGML_OP_ROPE,
-        ggml_vk_make_rope_constants(cgraph->nodes[node_idx], src0, src2 != nullptr, backprop, set_rows_stride));
+void ggml_vk_rope(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    ggml_vk_op_f32<vk_op_rope_push_constants>(ctx, subctx, dst->src[0], dst->src[1], dst->src[2], nullptr, dst, dst->op,
+        ggml_vk_make_rope_constants(dst));
 }
 
 void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
@@ -17055,11 +16953,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_ROPE:
-        ggml_vk_rope(ctx, compute_ctx, cgraph, node_idx, false);
-
-        break;
     case GGML_OP_ROPE_BACK:
-        ggml_vk_rope(ctx, compute_ctx, cgraph, node_idx, true);
+        ggml_vk_rope(ctx, compute_ctx, node);
 
         break;
     case GGML_OP_ARGSORT:
@@ -17238,7 +17133,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_SSM_CONV:
-        ggml_vk_ssm_conv(ctx, compute_ctx, cgraph, node_idx);
+        ggml_vk_ssm_conv(ctx, compute_ctx, node);
 
         break;
 
@@ -18160,51 +18055,6 @@ bool ggml_vk_can_fuse_hc_post_sigmoid_gate(const struct ggml_cgraph * cgraph, in
            ggml_are_same_shape(sigmoid->src[0], scale_out);
 }
 
-bool ggml_vk_can_fuse_ssm_conv(const struct ggml_cgraph * cgraph, int node_idx, int num_extra) {
-    const ggml_tensor * conv = cgraph->nodes[node_idx];
-    if (conv->op != GGML_OP_SSM_CONV) {
-        return false;
-    }
-
-    const ggml_tensor * silu = nullptr;
-    const ggml_tensor * bias = nullptr;
-
-    if (num_extra == 1) {
-        if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_SSM_CONV, GGML_OP_UNARY })) {
-            return false;
-        }
-        silu = cgraph->nodes[node_idx + 1];
-    } else if (num_extra == 2) {
-        if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY })) {
-            return false;
-        }
-        const ggml_tensor * add = cgraph->nodes[node_idx + 1];
-        silu = cgraph->nodes[node_idx + 2];
-        bias = (add->src[0] == conv) ? add->src[1] : add->src[0];
-
-        if (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias)) {
-            return false;
-        }
-        // bias must be channel-wise (one element per channel of the conv output)
-        if (ggml_nelements(bias) != conv->ne[0] || bias->ne[0] != conv->ne[0]) {
-            return false;
-        }
-        if (add->type != conv->type) {
-            return false;
-        }
-    } else {
-        return false;
-    }
-
-    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
-        return false;
-    }
-    if (silu->type != conv->type) {
-        return false;
-    }
-    return true;
-}
-
 const std::initializer_list<ggml_op> & ggml_vk_topk_moe_norm_pattern(
         const ggml_cgraph * cgraph, int node_idx, topk_moe_mode mode, bool plan) {
     const auto has_norm_bias = [&](int pattern_size) {
@@ -18435,58 +18285,6 @@ bool ggml_vk_can_fuse_topk_qsa(ggml_backend_vk_context * ctx, const struct ggml_
     if (k_min_pipeline < num_topk_pipelines && ctx->device->pipeline_topk_f32[k_min_pipeline]) {
         return false;
     }
-    return true;
-}
-
-bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
-                                           int node_idx) {
-    const ggml_tensor *rope = cgraph->nodes[node_idx + 0];
-    const ggml_tensor *view = cgraph->nodes[node_idx + 1];
-    const ggml_tensor *set_rows = cgraph->nodes[node_idx + 2];
-
-    // The set_rows epilogue uses one index per ne2 slice and does not encode ne3.
-    if (rope->src[0]->ne[3] != 1) {
-        return false;
-    }
-
-    if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16) {
-        return false;
-    }
-
-    // only these rope input / set_rows output pairs have a fused shader
-    {
-        const ggml_type src_type = rope->src[0]->type;
-        const ggml_type dst_type = set_rows->type;
-        const bool pair_supported =
-            (src_type == GGML_TYPE_F32 && (dst_type == GGML_TYPE_F32 || dst_type == GGML_TYPE_F16)) ||
-            (src_type == GGML_TYPE_F16 && dst_type == GGML_TYPE_F16) ||
-            (src_type == GGML_TYPE_BF16 && (dst_type == GGML_TYPE_BF16 || dst_type == GGML_TYPE_F16));
-        if (!pair_supported) {
-            return false;
-        }
-    }
-
-    // The shader reads each aligned I64 index as a uvec2 and uses its low 32 bits.
-    if (set_rows->src[1]->type != GGML_TYPE_I64 || !ggml_is_contiguous(set_rows->src[1]) ||
-        set_rows->nb[0] != ggml_type_size(set_rows->type) || get_misalign_bytes(ctx, set_rows->src[1]) != 0) {
-        return false;
-    }
-
-    // SET_ROWS consumes one flattened [ne0*ne1] row for each ne2 slice.
-    if (!ggml_is_contiguous(view) ||
-        view->ne[0] != rope->ne[0] * rope->ne[1] || view->ne[1] != rope->ne[2] ||
-        view->ne[2] != 1 || view->ne[3] != 1 ||
-        ggml_nelements(set_rows->src[1]) != rope->ne[2]) {
-        return false;
-    }
-
-    // Only norm/neox/mrope/imrope shaders have the fusion code
-    const int mode = ((const int32_t *) rope->op_params)[2];
-    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
-        mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
-        return false;
-    }
-
     return true;
 }
 
@@ -19058,27 +18856,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 }
                 op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_vk_can_fuse_ssm_conv(cgraph, i, 2)) {
-                ctx->num_additional_fused_ops = 2;
-                fusion_string = "SSM_CONV_BIAS_SILU";
-                // ssm_conv reads multiple input tokens per output, so it's not elementwise w.r.t. its srcs.
-                // The downstream add and silu are elementwise on the conv output.
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = true;
-                op_srcs_fused_elementwise[2] = true;
-            } else if (ggml_vk_can_fuse_ssm_conv(cgraph, i, 1)) {
-                ctx->num_additional_fused_ops = 1;
-                fusion_string = "SSM_CONV_SILU";
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = true;
-            } else if (ggml_can_fuse_subgraph(cgraph, i, rope_view_set_rows_pattern, { i + 2 }) &&
-                       ggml_check_edges(cgraph, i, rope_view_set_rows_edges) &&
-                       ggml_vk_can_fuse_rope_set_rows(ctx, cgraph, i)) {
-                ctx->num_additional_fused_ops = 2;
-                fusion_string = "ROPE_VIEW_SET_ROWS";
-                op_srcs_fused_elementwise[0] = false;
-                op_srcs_fused_elementwise[1] = false;
-                op_srcs_fused_elementwise[2] = false;
             } else if (ggml_vk_can_fuse_snake(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 4;
                 fusion_string = "SNAKE";
@@ -19384,9 +19161,6 @@ static const vk_fusion_pattern vk_fusion_patterns[] = {
     { hc_post_sigmoid_gate_pattern,                    hc_post_sigmoid_gate_edges,             true },
     { topk_qsa_pattern,                                topk_qsa_edges },
     { snake_pattern, {} },
-    { rope_view_set_rows_pattern, {} },
-    { { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, {} },
-    { { GGML_OP_SSM_CONV, GGML_OP_UNARY }, {} },
     { { GGML_OP_UNARY, GGML_OP_MUL }, {} },
 };
 
@@ -19416,9 +19190,7 @@ static bool ggml_vk_matches_pattern(const vk_fusion_pattern & pattern, const vk_
             if (!prev.single_use || (node->src[0] != prev.tensor && node->src[1] != prev.tensor)) {
                 return false;
             }
-            // UNARY before MUL uses the unary-mul shader. After SSM_CONV or its bias ADD, only SiLU can fuse.
-            if ((prev.tensor->op == GGML_OP_UNARY && ggml_vk_unary_mul_op_index(ggml_get_unary_op(prev.tensor)) < 0) ||
-                (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) != GGML_UNARY_OP_SILU)) {
+            if (prev.tensor->op == GGML_OP_UNARY && ggml_vk_unary_mul_op_index(ggml_get_unary_op(prev.tensor)) < 0) {
                 return false;
             }
         }

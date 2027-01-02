@@ -691,8 +691,6 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_qsa_edges {
     { 6, 0, 5 }, // top_k->src[0]   == add
 };
 
-static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
@@ -778,11 +776,6 @@ enum topk_moe_mode {
     TOPK_MOE_SIGMOID_NORM_BIAS,
     TOPK_MOE_SQRT_SOFTPLUS_NORM_BIAS,
     TOPK_MOE_COUNT,
-};
-
-static constexpr std::initializer_list<std::array<int, 3>> rope_view_set_rows_edges {
-    { 1, 0, 0 }, // view->src[0]     == rope
-    { 2, 0, 1 }, // set_rows->src[0] == view
 };
 
 static constexpr std::array<ggml_type, 10> lightning_indexer_k_types = {
@@ -1085,14 +1078,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_soft_max_large2_f32, pipeline_soft_max_large2_f32_f16;
     vk_pipeline pipeline_soft_max_large3_f32, pipeline_soft_max_large3_f32_f16;
 
-    vk_pipeline pipeline_rope_norm_f32, pipeline_rope_norm_f16, pipeline_rope_norm_f32_f16;
-    vk_pipeline pipeline_rope_neox_f32, pipeline_rope_neox_f16, pipeline_rope_neox_f32_f16;
-    vk_pipeline pipeline_rope_multi_f32, pipeline_rope_multi_f16, pipeline_rope_multi_f32_f16;
-    vk_pipeline pipeline_rope_vision_f32, pipeline_rope_vision_f16;
-    vk_pipeline pipeline_rope_norm_bf16, pipeline_rope_norm_bf16_f16;
-    vk_pipeline pipeline_rope_neox_bf16, pipeline_rope_neox_bf16_f16;
-    vk_pipeline pipeline_rope_multi_bf16, pipeline_rope_multi_bf16_f16;
-    vk_pipeline pipeline_rope_vision_bf16;
+    vk_pipeline pipeline_rope_norm[3], pipeline_rope_neox[3], pipeline_rope_multi[3], pipeline_rope_vision[3];
     vk_pipeline pipeline_argsort_f32[num_argsort_pipelines];
     vk_pipeline pipeline_argsort_large_f32[num_argsort_pipelines];
     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
@@ -1156,8 +1142,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_scan_prefill_f32_d256;
     vk_pipeline pipeline_ssm_scan_cm2_f32_d96;
     vk_pipeline pipeline_ssm_scan_cm2_f32_d128;
-    // [src0/dst 0=fp32,1=bf16][0=plain,1=silu,2=bias+silu]
-    vk_pipeline pipeline_ssm_conv[2][3];
+    // Indexed by src0/dst type: 0=fp32, 1=bf16
+    vk_pipeline pipeline_ssm_conv[2];
     std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
