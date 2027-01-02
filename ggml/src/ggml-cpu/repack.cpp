@@ -3201,6 +3201,43 @@ static block_q4_Kx8 make_block_q4_Kx8(block_q4_K * in, unsigned int blck_size_in
     // The below logic is designed so as to unpack and rearrange scales and mins values in Q4_K
     // Currently the Q4_K structure has 8 scales and 8 mins packed in 12 bytes ( 6 bits for each value)
     // The output Q4_Kx8 structure has 96 bytes
+#if defined(__AVX2__)
+    if (blck_size_interleave == 4) {
+        // 96B scale/min layout for AVX2 q4_K_8x4: [0..31] sc_lo4, [32..63] mn_lo4, [64..79] sc_hi2, [80..95] mn_hi2
+        uint8_t s0[4][8], s1[4][8], m0[4][8], m1[4][8];
+        for (int sb = 0; sb < 4; sb++) {
+            for (int c = 0; c < 8; c++) {
+                const uint8_t * q = in[c].scales;
+                int j0 = 2 * sb;
+                int j1 = 2 * sb + 1;
+                if (j0 < 4) {
+                    s0[sb][c] = q[j0] & 63;
+                    m0[sb][c] = q[j0 + 4] & 63;
+                    s1[sb][c] = q[j1] & 63;
+                    m1[sb][c] = q[j1 + 4] & 63;
+                } else {
+                    s0[sb][c] = (q[j0 + 4] & 0xF) | ((q[j0 - 4] >> 6) << 4);
+                    m0[sb][c] = (q[j0 + 4] >> 4)  | ((q[j0] >> 6) << 4);
+                    s1[sb][c] = (q[j1 + 4] & 0xF) | ((q[j1 - 4] >> 6) << 4);
+                    m1[sb][c] = (q[j1 + 4] >> 4)  | ((q[j1] >> 6) << 4);
+                }
+                out.scales[sb * 8 + c]      = (uint8_t)((s0[sb][c] & 0x0F) | ((s1[sb][c] & 0x0F) << 4));
+                out.scales[32 + sb * 8 + c] = (uint8_t)((m0[sb][c] & 0x0F) | ((m1[sb][c] & 0x0F) << 4));
+            }
+        }
+        for (int p = 0; p < 2; p++) {
+            for (int c = 0; c < 8; c++) {
+                out.scales[64 + p * 8 + c] = (uint8_t)(
+                    ((s0[p * 2 + 0][c] >> 4) << 0) | ((s0[p * 2 + 1][c] >> 4) << 2) |
+                    ((s1[p * 2 + 0][c] >> 4) << 4) | ((s1[p * 2 + 1][c] >> 4) << 6));
+                out.scales[80 + p * 8 + c] = (uint8_t)(
+                    ((m0[p * 2 + 0][c] >> 4) << 0) | ((m0[p * 2 + 1][c] >> 4) << 2) |
+                    ((m1[p * 2 + 0][c] >> 4) << 4) | ((m1[p * 2 + 1][c] >> 4) << 6));
+            }
+        }
+        return out;
+    }
+#endif
     // Every 12 byte is packed such that it contains scales and mins for corresponding sub blocks from Q4_K structure
     // For eg - First 12 bytes contains 8 scales and 8 mins - each of first sub block from different Q4_K structures
     uint8_t s[8], m[8];
@@ -5019,6 +5056,9 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     } else if (cur->type == GGML_TYPE_Q4_K) {
         if (ggml_cpu_has_avx2()) {
             if (cur->ne[1] % 8 == 0) {
+                if (!ggml_cpu_has_avx512() && !ggml_cpu_has_avx_vnni()) {
+                    return &q4_K_8x4_q8_K;
+                }
                 return &q4_K_8x8_q8_K;
             }
         }
