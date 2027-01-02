@@ -329,18 +329,6 @@ static constexpr __device__ int ggml_cuda_mmvq_get_occupancy(ggml_type type, int
     return ggml_cuda_mmvq_get_config(type, J, k_mode).occupancy;
 }
 
-static constexpr __device__ int ggml_cuda_mmvq_get_I(ggml_type type, int J, ggml_cuda_mmvq_k_mode k_mode) {
-    return ggml_cuda_mmvq_get_config(type, J, k_mode).I;
-}
-
-static constexpr __device__ int ggml_cuda_mmvq_get_vdr(ggml_type type, int J, ggml_cuda_mmvq_k_mode k_mode) {
-    return ggml_cuda_mmvq_get_config(type, J, k_mode).vdr;
-}
-
-static constexpr __device__ int ggml_cuda_mmvq_get_prefetch_dist(ggml_type type, int J, ggml_cuda_mmvq_k_mode k_mode) {
-    return ggml_cuda_mmvq_get_config(type, J, k_mode).prefetch_dist;
-}
-
 static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config_moe(
         const ggml_type type, const int J, const ggml_cuda_mmvq_k_mode k_mode, const int cc) {
 #ifdef GGML_USE_HIP
