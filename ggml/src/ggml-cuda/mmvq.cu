@@ -265,6 +265,12 @@ static __global__ void ggml_cuda_mmvq_kernel(
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+#ifdef RDNA4
+    // With an odd nrows_dst the second row of a last 2-row block re-reads the last row, a branch in the K loop is slower.
+    const uint32_t stride_row_x_i = rows_per_cuda_block == 2 && uint32_t(row0 + 1) >= nrows_dst ? 0 : stride_row_x;
+#else
+    const uint32_t stride_row_x_i = stride_row_x;
+#endif // RDNA4
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -295,11 +301,11 @@ static __global__ void ggml_cuda_mmvq_kernel(
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx, kqs);
+                    vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x_i) + kbx, kqs);
                 if constexpr (has_fusion && !small_k) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x_i + kbx, kqs);
                     }
                 }
             }
@@ -320,7 +326,7 @@ static __global__ void ggml_cuda_mmvq_kernel(
 #pragma unroll
                     for (int i = 0; i < rows_per_cuda_block; ++i) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x_i + kbx, kqs);
                     }
                 }
                 if constexpr (single_iter) {
@@ -666,14 +672,17 @@ static constexpr bool ggml_cuda_mmvq_has_config(ggml_type type, int J, ggml_cuda
         }
     }
     return false;
+#elif defined(GGML_USE_HIP)
+    // The K_FIT configs only exist for RDNA4.
+    return k_mode < GGML_CUDA_MMVQ_K_FIT_32 || ggml_cuda_mmvq_get_config_rdna4(type, J, k_mode).type != GGML_TYPE_COUNT;
 #else
-    GGML_UNUSED_VARS(type, J, k_mode);
-    return true;
+    GGML_UNUSED_VARS(type, J);
+    return k_mode < GGML_CUDA_MMVQ_K_FIT_32;
 #endif
 }
 
 template <ggml_type type>
-static ggml_cuda_mmvq_k_mode ggml_cuda_mmvq_get_k_mode(const int cc, const int ncols_x, const bool has_ids) {
+static ggml_cuda_mmvq_k_mode ggml_cuda_mmvq_get_k_mode(const int cc, const int ncols_x, const int nrows_x, const bool has_ids) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int qi = ggml_cuda_type_traits<type>::qi;
 
@@ -686,6 +695,19 @@ static ggml_cuda_mmvq_k_mode ggml_cuda_mmvq_get_k_mode(const int cc, const int n
     const ggml_cuda_mmvq_config config_small = ggml_cuda_mmvq_get_config(type, 1, GGML_CUDA_MMVQ_K_SMALL, cc);
     if (config_small.type != GGML_TYPE_COUNT && blocks_per_row_x <= blocks_per_iter) {
         return GGML_CUDA_MMVQ_K_SMALL;
+    }
+
+    // Use the narrowest available block that covers all K blocks in a single loop iteration.
+    for (const ggml_cuda_mmvq_k_mode k_mode : {GGML_CUDA_MMVQ_K_FIT_32, GGML_CUDA_MMVQ_K_FIT_64, GGML_CUDA_MMVQ_K_FIT_128}) {
+        const ggml_cuda_mmvq_config config_fit = ggml_cuda_mmvq_get_config(type, 1, k_mode, cc);
+        if (config_fit.type == GGML_TYPE_COUNT || blocks_per_row_x > config_fit.vdr * config_fit.nthreads / qi) {
+            continue;
+        }
+        // Dense mat-vec has fewer blocks than MoE: 1 warp leaves the GPU underused and launches of about 2048 warps are slow on the R9700.
+        const int nwarps = config_fit.nthreads / 32;
+        if (has_ids || (nwarps > 1 && nwarps * nrows_x >= 4096)) {
+            return k_mode;
+        }
     }
 
     // For dense mat-vec, use the large-K config if available and the loop is long enough to dilute tail idleness.
@@ -743,7 +765,7 @@ static void ggml_cuda_mmvq_switch_ncols_dst(
     const bool has_fusion = ggml_cuda_mmvq_has_fusion(fusion);
     GGML_ASSERT((ncols_dst == 1 || !has_fusion) && "fusion only supported for ncols_dst=1");
 
-    const ggml_cuda_mmvq_k_mode k_mode = ncols_dst == 1 ? ggml_cuda_mmvq_get_k_mode<type>(cc, ncols_x, has_ids) : GGML_CUDA_MMVQ_K_DEFAULT;
+    const ggml_cuda_mmvq_k_mode k_mode = ncols_dst == 1 ? ggml_cuda_mmvq_get_k_mode<type>(cc, ncols_x, nrows_x, has_ids) : GGML_CUDA_MMVQ_K_DEFAULT;
     const ggml_cuda_mmvq_config config = ggml_cuda_mmvq_get_config(type, ncols_dst, k_mode, cc);
     GGML_ASSERT(config.type != GGML_TYPE_COUNT);
     GGML_ASSERT(config.nthreads % warp_size == 0);
@@ -778,6 +800,27 @@ static void ggml_cuda_mmvq_switch_ncols_dst(
                         launch(ggml_cuda_mmvq_kernel<type, 1, fused, GGML_CUDA_MMVQ_K_LARGE>);
                     } else {
                         GGML_ABORT("unsupported MMVQ large-K config");
+                    }
+                    break;
+                case GGML_CUDA_MMVQ_K_FIT_32:
+                    if constexpr (ggml_cuda_mmvq_has_config(type, 1, GGML_CUDA_MMVQ_K_FIT_32)) {
+                        launch(ggml_cuda_mmvq_kernel<type, 1, fused, GGML_CUDA_MMVQ_K_FIT_32>);
+                    } else {
+                        GGML_ABORT("unsupported MMVQ fit-32 config");
+                    }
+                    break;
+                case GGML_CUDA_MMVQ_K_FIT_64:
+                    if constexpr (ggml_cuda_mmvq_has_config(type, 1, GGML_CUDA_MMVQ_K_FIT_64)) {
+                        launch(ggml_cuda_mmvq_kernel<type, 1, fused, GGML_CUDA_MMVQ_K_FIT_64>);
+                    } else {
+                        GGML_ABORT("unsupported MMVQ fit-64 config");
+                    }
+                    break;
+                case GGML_CUDA_MMVQ_K_FIT_128:
+                    if constexpr (ggml_cuda_mmvq_has_config(type, 1, GGML_CUDA_MMVQ_K_FIT_128)) {
+                        launch(ggml_cuda_mmvq_kernel<type, 1, fused, GGML_CUDA_MMVQ_K_FIT_128>);
+                    } else {
+                        GGML_ABORT("unsupported MMVQ fit-128 config");
                     }
                     break;
                 case GGML_CUDA_MMVQ_K_DEFAULT:
@@ -929,8 +972,8 @@ static void ggml_cuda_mmvq_group_switch_ncols_dst(
     static_assert(MMVQ_MAX_GROUP_BATCH_SIZE <= 4, "the switch below handles 1 to 4 src1 columns");
     switch (ncols_dst) {
         case 1:
-            // small-K as each MUL_MAT alone gets it, so the outputs match the ungrouped launch; large-K is GB10-only, which groups never get
-            if (ggml_cuda_mmvq_get_k_mode<type>(cc, ncols_x, /*has_ids =*/ false) == GGML_CUDA_MMVQ_K_SMALL) {
+            // small-K as each MUL_MAT alone gets it, so the outputs match the ungrouped launch; large-K is GB10-only and fit-K RDNA4-only, which groups never get
+            if (ggml_cuda_mmvq_get_k_mode<type>(cc, ncols_x, /*nrows_x =*/ 0, /*has_ids =*/ false) == GGML_CUDA_MMVQ_K_SMALL) {
                 ggml_cuda_mmvq_group_launch<type, 1, GGML_CUDA_MMVQ_K_SMALL>(args, vy, ncols_x, stride_col_y, cc, warp_size, stream);
             } else {
                 ggml_cuda_mmvq_group_launch<type, 1>(args, vy, ncols_x, stride_col_y, cc, warp_size, stream);
