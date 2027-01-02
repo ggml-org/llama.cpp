@@ -200,7 +200,7 @@ class LazyBase(ABC, metaclass=LazyMeta):
         elif isinstance(t, cls._tensor_type):
             return cls(meta=cls.eager_to_meta(t), data=t)
         else:
-            return TypeError(f"{type(t)!r} is not compatible with {cls._tensor_type!r}")
+            raise TypeError(f"{type(t)!r} is not compatible with {cls._tensor_type!r}")
 
 
 class LazyNumpyTensor(LazyBase):
