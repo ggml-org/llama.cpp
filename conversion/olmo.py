@@ -76,7 +76,11 @@ class OlmoeModel(TextModel):
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
-        self.gguf_writer.add_layer_norm_rms_eps(1e-5)
+        if self.find_hparam(["rms_norm_eps", "norm_eps"], optional=True) is None:
+            self.gguf_writer.add_layer_norm_rms_eps(1e-5)
+        clip_qkv = self.hparams.get("clip_qkv")
+        if clip_qkv is not None:
+            self.gguf_writer.add_clamp_kqv(clip_qkv)
 
     _experts: list[dict[str, Tensor]] | None = None
 
