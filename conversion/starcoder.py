@@ -23,3 +23,9 @@ class StarCoderModel(TextModel):
 @ModelBase.example("bigcode/starcoder2-3b")
 class StarCoder2Model(TextModel):
     model_arch = gguf.MODEL_ARCH.STARCODER2
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        if "sliding_window" in self.hparams:
+            sliding_window = self.hparams["sliding_window"]
+            self.gguf_writer.add_sliding_window(0 if sliding_window is None else sliding_window)
