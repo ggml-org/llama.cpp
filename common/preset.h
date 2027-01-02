@@ -69,6 +69,9 @@ struct common_preset_context {
     // load presets from INI file
     common_presets load_from_ini(const std::filesystem::path & path, common_preset & global) const;
 
+    // load presets from a directory of *.ini files, merged in filename order
+    common_presets load_from_ini_dir(const std::filesystem::path & dir, common_preset & global) const;
+
     // generate presets from cached models
     common_presets load_from_cache() const;
 
