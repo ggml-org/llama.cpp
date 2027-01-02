@@ -607,6 +607,7 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 16, 8, 40, 2, false, 1, false, true, 1)); // K == 1, SSD path over two chunks
 
     test_cases.emplace_back(new test_rwkv_wkv6(GGML_TYPE_F32, 32, 64, 1, 1));
+    test_cases.emplace_back(new test_rwkv_wkv6(GGML_TYPE_F32, 32, 64, 1, 4));
     test_cases.emplace_back(new test_rwkv_wkv6(GGML_TYPE_F32, 32, 64, 32, 1));
     test_cases.emplace_back(new test_rwkv_wkv6(GGML_TYPE_F32, 32, 64, 32, 4));
     test_cases.emplace_back(new test_rwkv_wkv6(GGML_TYPE_F32, 32, 64, 128, 4));
@@ -749,6 +750,9 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
 #endif
 
 void add_perf_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    for (int n : { 1, 256, 512 }) {
+        test_cases.emplace_back(new test_rwkv_wkv6(GGML_TYPE_F32, 32, 64, n, 1));
+    }
 
     // Examples from granite-4.0-h-1b/ggml-model-Q8_0.gguf
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1})); // prefill

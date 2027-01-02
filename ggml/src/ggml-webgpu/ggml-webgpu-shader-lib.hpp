@@ -1380,6 +1380,7 @@ class ggml_webgpu_shader_lib {
     std::unordered_map<int, webgpu_pipeline> count_equal_pipelines;         // key is src_overlap
     std::unordered_map<int, webgpu_pipeline> timestep_embedding_pipelines;  // key is fixed, no variants yet
 
+    std::unordered_map<int, webgpu_pipeline> rwkv_wkv6_pipelines;           // key is head size/slots
     std::unordered_map<int, webgpu_pipeline> rwkv_wkv7_pipelines;           // key is head size/slots
     std::unordered_map<int, webgpu_pipeline> pool1d_pipelines;
     std::unordered_map<int, webgpu_pipeline> pool2d_pipelines;              // key is ggml_op_pool
@@ -2141,35 +2142,38 @@ class ggml_webgpu_shader_lib {
         return ssm_scan_pipelines[key];
     }
 
-    webgpu_pipeline get_rwkv_wkv7_pipeline(const ggml_webgpu_shader_lib_context & context,
-                                           const uint32_t (&slots)[8],
-                                           uint32_t binding_count) {
-        const uint32_t head_size = context.src2->ne[0];
-        int            key       = head_size == 128;
+    template <size_t N>
+    webgpu_pipeline get_rwkv_wkv_pipeline(ggml_op  op,
+                                          uint32_t head_size,
+                                          const char * const (&names)[N],
+                                          const uint32_t (&slots)[N],
+                                          uint32_t binding_count) {
+        const bool is_wkv6   = op == GGML_OP_RWKV_WKV6;
+        auto &     pipelines = is_wkv6 ? rwkv_wkv6_pipelines : rwkv_wkv7_pipelines;
+        int        key       = head_size == 128;
         for (uint32_t slot : slots) {
             key = (key << 3) | (int) slot;
         }
-        auto it = rwkv_wkv7_pipelines.find(key);
-        if (it != rwkv_wkv7_pipelines.end()) {
+        auto it = pipelines.find(key);
+        if (it != pipelines.end()) {
             return it->second;
         }
 
         std::vector<std::string> defines = { "HEAD_SIZE=" + std::to_string(head_size),
                                              "BINDING_COUNT=" + std::to_string(binding_count) };
-        const char * names[] = { "R_BUF", "W_BUF", "K_BUF", "V_BUF", "A_BUF", "B_BUF", "STATE_BUF", "DST_BUF" };
-        for (size_t idx = 0; idx < 8; ++idx) {
+        for (size_t idx = 0; idx < N; ++idx) {
             defines.push_back(std::string(names[idx]) + "=storage_" + std::to_string(slots[idx]));
         }
-        std::string variant = "rwkv_wkv7_f32_h" + std::to_string(head_size);
-        if (binding_count < 8) {
+        std::string variant = (is_wkv6 ? "rwkv_wkv6_f32_h" : "rwkv_wkv7_f32_h") + std::to_string(head_size);
+        if (binding_count < N) {
             variant += "_s";
             for (uint32_t slot : slots) {
                 variant += std::to_string(slot);
             }
         }
-        auto processed           = preprocessor.preprocess(wgsl_rwkv_wkv7, defines);
-        rwkv_wkv7_pipelines[key] = ggml_webgpu_create_pipeline(device, processed, variant);
-        return rwkv_wkv7_pipelines[key];
+        auto processed = preprocessor.preprocess(is_wkv6 ? wgsl_rwkv_wkv6 : wgsl_rwkv_wkv7, defines);
+        pipelines[key] = ggml_webgpu_create_pipeline(device, processed, variant);
+        return pipelines[key];
     }
 
     webgpu_pipeline get_gated_delta_net_pipeline(const ggml_webgpu_shader_lib_context & context) {
