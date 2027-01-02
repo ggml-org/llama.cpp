@@ -5,6 +5,8 @@ ZIP="wikitext-2-raw-v1.zip"
 FILE="wikitext-2-raw/wiki.test.raw"
 URL="https://huggingface.co/datasets/ggml-org/ci/resolve/main/$ZIP"
 
+# After extraction: llama-perplexity -m model.gguf -f "$FILE"
+
 die() {
     printf "%s\n" "$@" >&2
     exit 1
@@ -27,17 +29,11 @@ dl() {
     fi
 }
 
-have_cmd unzip || die "Please install unzip"
-
 if [ ! -f "$FILE" ]; then
+    have_cmd unzip || die "Please install unzip"
     dl "$URL" "$ZIP" || exit
     unzip -o "$ZIP"  || exit
     rm -f -- "$ZIP"
 fi
 
-cat <<EOF
-Usage:
-
-  llama-perplexity -m model.gguf -f $FILE [other params]
-
-EOF
+exit 0
