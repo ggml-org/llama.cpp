@@ -121,6 +121,157 @@ def test_share_prompt():
         assert res[i]["content"] == reference(prompts[i])
 
 
+# bounded SWA: the shared prefix must be at least n_swa - 1 (4095) for the live state to be reused,
+# see server_prompt::get_reuse()
+def test_share_prompt_swa():
+    global server
+    server = ServerPreset.tinygemma3()
+    server.n_gpu_layer = 0
+    server.no_op_offload = True
+    server.n_slots = 3
+    server.n_ctx = 8192
+    server.n_predict = 4
+    server.temperature = 0.0
+    server.kv_unified = True
+    server.no_mmproj = True
+    server.debug = True
+    server.share_console = True
+    fd, server.log_path = tempfile.mkstemp(suffix='.log')
+    os.close(fd)
+    server.start()
+    log = LogReader(server.log_path)
+
+    n_same = 4200
+    prompts = [make_prompt(3, n_same=n_same), make_prompt(5, n_same=n_same), make_prompt(7, n_same=n_same)]
+    res = completions(prompts)
+
+    # check the timings first, so a build without sharing fails without waiting for the log
+    assert res[0]["timings"]["cache_n"] == 0
+    for i in range(1, 3):
+        assert res[i]["timings"]["cache_n"] == n_same
+        assert res[i]["timings"]["prompt_n"] == N_OWN
+
+    content = log.wait_for_tag(TAG_COPY, count=2)
+    assert "prompt sharing between slots is enabled (copy at the end of the shared tokens only)" in content
+    assert content.count(TAG_WAIT) == 2
+    assert content.count(TAG_COPY) == 2
+
+    # the copied state gives the same answers
+    for i in range(1, 3):
+        assert res[i]["content"] == reference(prompts[i])
+
+
+# bounded SWA: a donor already past the shared prefix is not proposed, the slot evaluates its prompt cold
+def test_share_prompt_swa_donor_past_split():
+    global server
+    server = ServerPreset.tinygemma3()
+    server.n_gpu_layer = 0
+    server.no_op_offload = True
+    server.n_slots = 3
+    server.n_ctx = 4096
+    server.n_predict = 4
+    server.temperature = 0.0
+    server.kv_unified = True
+    server.no_mmproj = True
+    server.n_ubatch = 128
+    # a short window keeps the prompt and the checkpoints before the split cheap
+    server.override_kv = "gemma3.attention.sliding_window=int:256"
+    server.debug = True
+    server.share_console = True
+    fd, server.log_path = tempfile.mkstemp(suffix='.log')
+    os.close(fd)
+    server.start()
+    log = LogReader(server.log_path)
+
+    # the donor prompt is longer than the SWA window and gets a checkpoint 4 + n_ubatch tokens
+    # before its end (n_past = 308), so a checkpoint differs from the live prompt
+    n_same = 400
+    prompt = make_prompt(3, n_same=n_same)
+    branch = make_prompt(5, n_same=n_same)
+    stream = server.make_stream_request("POST", "/completion", data={
+        "prompt": prompt, "id_slot": 0, "stream": True, "cache_prompt": True,
+        "n_predict": 64, "ignore_eos": True,
+    })
+    try:
+        next(stream)
+        res = completion(branch, id_slot=1, n_predict=4, return_tokens=True)
+    finally:
+        stream.close()
+
+    assert res["timings"]["cache_n"] == 0
+    assert res["timings"]["prompt_n"] == len(branch)
+
+    ref = completion(branch, id_slot=1, n_predict=4, return_tokens=True, cache_prompt=False)
+    assert res["tokens"] == ref["tokens"]
+
+    server.stop()
+    content = log.drain()
+    # the donor is generating past the shared prefix: no copy and no wait for it
+    assert TAG_WAIT not in content
+    assert TAG_COPY not in content
+
+
+# bounded SWA: the SWA cache is smaller than the KV pool, the shared cells are reclaimed and
+# survive the removal of the donor slot
+def test_share_prompt_swa_small_cache(tmp_path):
+    global server
+    server = ServerPreset.tinygemma3()
+    server.slot_save_path = str(tmp_path)  # enables the /slots actions
+    server.n_gpu_layer = 0
+    server.no_op_offload = True
+    server.n_slots = 2
+    server.n_ctx = 4096
+    server.n_predict = 4
+    server.temperature = 0.0
+    server.kv_unified = True
+    server.no_mmproj = True
+    server.n_ubatch = 128
+    # the SWA cache holds 2 * 256 + 128 cells (padded to 768), the two prompts need 1300
+    server.override_kv = "gemma3.attention.sliding_window=int:256"
+    server.debug = True
+    server.share_console = True
+    fd, server.log_path = tempfile.mkstemp(suffix='.log')
+    os.close(fd)
+    server.start()
+    log = LogReader(server.log_path)
+
+    n_same = 300
+    n_own = 500
+    prompts = [
+        make_prompt(3, n_same=n_same, n_own=n_own),
+        make_prompt(5, n_same=n_same, n_own=n_own),
+    ]
+    res = completions(prompts, return_tokens=True)
+
+    assert res[0]["timings"]["cache_n"] == 0
+    assert res[1]["timings"]["cache_n"] == n_same
+    assert res[1]["timings"]["prompt_n"] == n_own
+    content = log.wait_for_tag(TAG_COPY)
+    assert content.count(TAG_COPY) == 1
+    # the SWA cache is smaller than the KV pool, so the shared cells have to be reclaimed
+    assert "creating non-SWA KV cache, size = 4096 cells" in content
+    assert "creating     SWA KV cache, size = 768 cells" in content
+
+    # erase the donor slot: the cells of the surviving slot stay, it goes on with 4 new tokens
+    res_erase = server.make_request("POST", "/slots/0?action=erase")
+    assert res_erase.status_code == 200
+
+    cont = prompts[1] + res[1]["tokens"] + [400, 401, 402, 403]
+    res_cont = completion(cont, id_slot=1, return_tokens=True)
+
+    # the state of the slot holds its prompt and the generated tokens but the last sampled one
+    cached = len(prompts[1]) + len(res[1]["tokens"]) - 1
+    assert res_cont["timings"]["cache_n"] == cached
+    assert res_cont["timings"]["prompt_n"] == len(cont) - cached
+
+    # the answers match cold runs
+    for i, prompt in enumerate(prompts):
+        ref = completion(prompt, cache_prompt=False, return_tokens=True)
+        assert res[i]["tokens"] == ref["tokens"]
+    ref_cont = completion(cont, cache_prompt=False, return_tokens=True)
+    assert res_cont["tokens"] == ref_cont["tokens"]
+
+
 def test_share_checkpoint():
     global server
     log_path = server.log_path
