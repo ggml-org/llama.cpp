@@ -711,7 +711,7 @@ void ggml_cann_group_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     size_t  type_size = ggml_type_size(src->type);
     int64_t ne[]      = { n_groups, N };
     size_t  nb[]      = { type_size, type_size * n_groups };
-    size_t  n_bytes   = N * n_groups;
+    size_t  n_bytes   = (size_t) N * n_groups * type_size;
 
     ggml_cann_pool_alloc temp_buffer_allocator(ctx.pool(), n_bytes * 2);
     void *               buffer       = temp_buffer_allocator.get();
@@ -1062,7 +1062,7 @@ static void ggml_cann_max_pool2d(ggml_backend_cann_context & ctx, ggml_tensor * 
         temp_nb[i] = temp_nb[i - 1] * temp_ne[i - 1];
     }
 
-    ggml_cann_pool_alloc temp_buffer_allocator(ctx.pool(), ggml_nbytes(src) + p0 * 2 + p1 * 2 * src->nb[1]);
+    ggml_cann_pool_alloc temp_buffer_allocator(ctx.pool(), temp_nb[GGML_MAX_DIMS - 1] * temp_ne[GGML_MAX_DIMS - 1]);
     void *               buffer = temp_buffer_allocator.get();
     acl_tensor_ptr tmp_tensor   = ggml_cann_create_tensor(buffer, ACL_FLOAT, ggml_element_size(src), temp_ne, temp_nb,
                                                           GGML_MAX_DIMS, ACL_FORMAT_NCHW);
