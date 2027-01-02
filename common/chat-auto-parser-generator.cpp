@@ -376,6 +376,11 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
     // A raw string value needs a suffix to end on, without one it is parsed as JSON
     bool raw_strings  = !arguments.value_suffix.empty();
     auto until_suffix = raw_strings ? p.rule("until-suffix", p.until(arguments.value_suffix)) : p.eps();
+    auto string_value = raw_strings ?
+        p.rule("arg-string",
+            p.through(p.tool_arg_string_value(until_suffix),
+                      p.tool_arg_close(p.literal(arguments.value_suffix)))) :
+        p.eps();
 
     common_peg_parser tool_choice = p.choice();
 
@@ -387,16 +392,51 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
         std::vector<common_peg_parser> required_parsers;
         std::vector<common_peg_parser> optional_parsers;
         foreach_parameter(func, [&](size_t param_index, const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
+            auto types        = param.schema->value_types();
+            auto value_parser = p.eps();
+            if (raw_strings && param.schema->may_be_string() &&
+                !types.is_only(common_chat_schema::TYPE_STRING)) {
+                // Tagged values are unquoted text, so a union like
+                // ["string", "null"] cannot be told apart by quoting:
+                // a bare "null" is JSON null, not the string "null".
+                // Grammar keeps only the string rule (any text may be
+                // generated); the parser tries the JSON branch first
+                // to type the value, atomically so a partial "null"
+                // does not commit before the value suffix decides.
+                auto json_value = p.choice();
+                if (types.has(common_chat_schema::TYPE_OBJECT)) {
+                    json_value |= p.json_object();
+                }
+                if (types.has(common_chat_schema::TYPE_ARRAY)) {
+                    json_value |= p.json_array();
+                }
+                if (types.has(common_chat_schema::TYPE_NUMBER) ||
+                    types.has(common_chat_schema::TYPE_INTEGER)) {
+                    json_value |= p.json_number();
+                }
+                if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
+                    json_value |= p.json_bool();
+                }
+                if (types.has(common_chat_schema::TYPE_NULL)) {
+                    json_value |= p.json_null();
+                }
+                value_parser = p.gbnf(
+                    p.atomic(p.tool_arg_json_value(json_value) +
+                             p.tool_arg_close(p.literal(arguments.value_suffix))) |
+                        string_value,
+                    "arg-string");
+            } else if (raw_strings && param.schema->may_be_string()) {
+                value_parser = string_value;
+            } else {
+                value_parser = p.tool_arg_json_value(p.schema(
+                                   p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *param.schema)) +
+                               p.tool_arg_close(p.literal(arguments.value_suffix));
+            }
+
             auto arg =
                 p.tool_arg(p.tool_arg_open(arguments.name_prefix + p.tool_arg_name(p.literal(param.name)) +
                                            arguments.name_suffix) +
-                           arguments.value_prefix +
-                           (raw_strings && param.schema->may_be_string() ?
-                                p.through(p.tool_arg_string_value(until_suffix),
-                                    p.tool_arg_close(p.literal(arguments.value_suffix))) :
-                                (p.tool_arg_json_value(p.schema(
-                                    p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *param.schema)) +
-                                    p.tool_arg_close(p.literal(arguments.value_suffix)))));
+                           arguments.value_prefix + value_parser);
 
             auto named_arg = p.rule("tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index), arg);
             if (param.required) {
