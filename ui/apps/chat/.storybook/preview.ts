@@ -1,6 +1,6 @@
 import '../src/app.css';
 import { MEDIA_QUERIES } from '#lib/constants/pwa.constants.ts';
-import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
+import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 // the docs pages' styles, shared with the library's Storybook
 import '../../../lib/ui/.storybook/docs.css';
 import { activateBuiltInExtensions } from '../tests/stories/helpers/extensions';
@@ -11,7 +11,7 @@ import TooltipProviderDecorator from './decorators/TooltipProviderDecorator.svel
 import type { Preview } from '@storybook/sveltekit';
 
 // the stories show the app as with a llama-server started with --agent
-agentMode.serverHasTools = true;
+serverStore.props = { agent_enabled: true } as typeof serverStore.props;
 
 installDefaultFakeApi();
 applyColorScheme();

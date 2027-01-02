@@ -89,8 +89,8 @@ extensions.register({
 
 beforeEach(async () => {
 	// as against a llama-server started with --agent
-	agentMode.serverHasTools = true;
 	vi.restoreAllMocks();
+	vi.spyOn(agentMode, 'available', 'get').mockReturnValue(true);
 	await activateBuiltInTools();
 	vi.spyOn(mcpStore, 'getServers').mockReturnValue([]);
 	vi.spyOn(mcpStore, 'getConnections').mockReturnValue(new Map());

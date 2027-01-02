@@ -7,6 +7,7 @@
 	import { ChatMessageActionCard } from '#lib/components/app/index.ts';
 	import { TOOL_PERMISSION_REQUEST_TEXT as TEXT } from '#lib/constants/index.ts';
 	import { ToolPermissionDecision, ToolPermissionMode } from '#lib/enums/index.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import { conversationsStore } from '#lib/stores/index.ts';
 
 	interface Props {
@@ -44,7 +45,7 @@
 
 	{#snippet actions()}
 		<!-- Always ask keeps no approvals: there is only this call to allow -->
-		{#if conversationsStore.preferences.permissionMode() === ToolPermissionMode.ASK}
+		{#if !agentMode.server && conversationsStore.preferences.permissionMode() === ToolPermissionMode.ASK}
 			{@render allowOnce()}
 		{:else}
 			<DropdownMenu.Root>
@@ -72,7 +73,7 @@
 					</DropdownMenu.Item>
 
 					<!-- a tool that is not on offer any more has no server or provider to name -->
-					{#if serverLabel}
+					{#if serverLabel && !agentMode.server}
 						<DropdownMenu.Item onclick={() => onDecision(ToolPermissionDecision.ALWAYS_SERVER)}>
 							{TEXT.ALWAYS_ALLOW_ALL_FROM(serverLabel)}
 						</DropdownMenu.Item>

@@ -1,6 +1,6 @@
 # @ggml-org/llama-harness
 
-Llama Harness, the agentic loop of Llama Chat, as a package: it streams a turn, runs the tools the model called, gives it the results, and repeats until the model answers without a tool call. It is headless TypeScript with no UI, no DOM and no dependencies, so the same loop runs in a browser, in Node and in a worker. It lives in llama.cpp at `ui/lib/harness`.
+Llama Harness is a standalone TypeScript agent loop. It streams a turn, runs the tools the model calls, gives it the results and repeats until the model answers without a tool call. It has no UI, DOM or dependencies, so the same loop runs in a browser, in Node and in a worker.
 
 It talks to llama-server's chat completions endpoint (`/v1/chat/completions`) and reads the timings and prompt progress llama-server adds.
 
@@ -66,13 +66,13 @@ describeToolActivity(steps, true);                                            //
 - **Grouping:** `groupToolCallRuns` folds the calls and the reasoning around them into one row, up to the next text.
 - **Activity:** `collectToolActivity` lists what calls acted on (files read and modified, searches, commands, other tools by count; paths relative to the call's `cwd`), merged with what earlier calls did, and `formatToolActivity` writes it as a short list. A compaction keeps it next to its summary, so the files a run touched survive the summary.
 
-## What the app keeps
+## What Llama Chat uses
 
-Llama Chat (`ui/apps/chat`) is the first app on it. Its agentic store gives the harness:
+[Llama Chat](../../apps/chat/README.md) uses [agent-core](../../../tools/agent/README.md) for the loop, both in the browser and on the server. It doesn't call `createHarness()`. It still imports these parts of the package:
 
-- **An inference client:** its own chat service, which knows the servers, the settings and how to resume a stream.
-- **The tools:** built-in tools, llama-server tools and MCP tools, each behind the permission gate.
-- **Storage:** it turns the events into messages in its database.
+- Tool and event types used by the browser host and the UI.
+- Trace formatting, partial tool argument parsing and tool activity summaries.
+- SSE constants and helpers for cancellation and context overflow.
 
 ## Develop
 

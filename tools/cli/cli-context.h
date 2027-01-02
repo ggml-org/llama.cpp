@@ -17,6 +17,7 @@ struct cli_timings {
 };
 
 struct cli_context_impl;
+class common_json;
 
 struct cli_context {
     common_params params;
@@ -59,7 +60,7 @@ private:
     bool generate_completion(generated_content & content_out, cli_timings & timings);
     void fetch_server_props();
     void add_system_prompt();
-    void push_user_message(const std::string & text);
+    common_json take_user_content(const std::string & text);
 
     // check if server have multiple models (router mode)
     // if yes, list them then ask; do nothing otherwise

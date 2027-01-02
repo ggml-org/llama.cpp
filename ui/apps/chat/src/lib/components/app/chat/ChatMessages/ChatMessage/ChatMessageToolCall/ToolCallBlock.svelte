@@ -131,7 +131,9 @@
 	{subtitle}
 >
 	{#snippet titleSnippet()}
-		{#if blockTitle}
+		{#if section.toolResult === 'Error: the user denied this tool call'}
+			Denied {section.toolName}
+		{:else if blockTitle}
 			{@render blockTitle(phrase)}
 		{:else}
 			{title ?? formatToolCallLine(phrase)}

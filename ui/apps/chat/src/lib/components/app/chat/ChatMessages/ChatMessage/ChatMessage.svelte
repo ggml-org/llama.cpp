@@ -17,6 +17,7 @@
 	import { AgenticSectionType, MessageRole, MessageType } from '#lib/enums/index.ts';
 	import { extensions, findMessageRenderer } from '#lib/extensions/index.ts';
 	import { DatabaseService } from '#lib/services/database.service.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import { chatStore, conversationsStore, deviceStore, uiStore } from '#lib/stores/index.ts';
 	import type { ChatMessageActions, ChatMessageDeletionInfo } from '#lib/types/index.ts';
 	import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
@@ -281,6 +282,8 @@
 	}
 
 	function handleEdit() {
+		if (agentMode.server) return;
+
 		isEditing = true;
 
 		// Clear temporary placeholder content for system messages

@@ -59,7 +59,6 @@ describe('Enable MCP setting', () => {
 	});
 
 	it('needs no --agent: the switch alone turns MCP on, on a plain llama-server too', () => {
-		agentMode.serverHasTools = false;
 		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 
 		expect(agentMode.fromServer).toBe(false);

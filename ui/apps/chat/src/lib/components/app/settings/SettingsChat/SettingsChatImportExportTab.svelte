@@ -12,6 +12,7 @@
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 	import { ConversationSelectionMode, DataExportScope } from '#lib/enums/index.ts';
 	import { ConversationTransferService } from '#lib/services/index.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import { conversationsStore, settingsStore } from '#lib/stores/index.ts';
 	import { createMessageCountMap } from '#lib/utils/index.ts';
 	import { fade } from 'svelte/transition';
@@ -170,7 +171,9 @@
 	{includeSensitiveData ? TEXT.SENSITIVE_INCLUDED : TEXT.SENSITIVE_LEFT_OUT}
 {/snippet}
 
-{#if inset}
+{#if agentMode.server}
+	<p class="text-body-sm text-muted-foreground">Switch to Browser to manage local data.</p>
+{:else if inset}
 	<div in:fade={{ duration: FADE_MS }} class="flex flex-col gap-8">
 		<!-- the drop zone is its own surface, so it takes a group's title and caption, not its box -->
 		{#if parts.includes('import')}

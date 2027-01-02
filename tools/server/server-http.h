@@ -69,6 +69,9 @@ struct server_http_context {
     std::unique_ptr<Impl> pimpl;
 
     std::atomic<bool> is_ready = false;
+    std::function<bool(const std::string &, const std::string &)> agent_authorized;
+    std::function<void()> start_pairing;
+    std::function<void(server_http_context &)> register_agent_service;
 
     // note: the handler should never throw exceptions
     using handler_t = std::function<server_http_res_ptr(const server_http_req & req)>;
@@ -76,8 +79,8 @@ struct server_http_context {
 
     // websocket connection, see ws()
     struct ws_conn {
-        // blocking read, returns 1 for a text message, 2 for a binary message, 0 when the connection is closed
-        virtual int  read(std::string & msg) = 0;
+        // 1 for text, 2 for binary, 0 on close, -1 on timeout
+        virtual int  read(std::string & msg, int timeout_ms = 0) = 0;
         // thread-safe, can be called while another thread is in read()
         virtual bool send(const std::string & msg) = 0;
         virtual bool send_binary(const std::string & msg) = 0;
@@ -96,7 +99,7 @@ struct server_http_context {
     ~server_http_context();
 
     bool init(const common_params & params);
-    bool start();
+    bool start(bool private_socket = false);
     void stop() const;
     void join();
 

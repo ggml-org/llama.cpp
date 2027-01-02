@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstdio>
 #include <functional>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <string>
@@ -22,6 +23,7 @@
 
 class server_http_context::Impl {
 public:
+    std::atomic<bool> stopping{false};
     std::vector<std::unique_ptr<httplib::Server>> servers;
     std::vector<std::string> hosts;
     std::vector<std::thread> threads; // one thread per listener
@@ -70,6 +72,9 @@ static void log_server_request(const httplib::Request & req, const httplib::Resp
 
     SRV_TRC("done request: %s %s %s %d\n", req.method.c_str(), req.path.c_str(), req.remote_addr.c_str(), res.status);
 
+    if (req.path == "/service/agent" || string_ends_with(req.path, "/agent/auth") || string_ends_with(req.path, "/agent/token")) {
+        return;
+    }
     SRV_DBG("request:  %s\n", req.body.c_str());
     SRV_DBG("response: %s\n", res.body.c_str());
 }
@@ -327,7 +332,7 @@ bool server_http_context::init_listener(const common_params & params) {
 
     // Frontend paths - all embedded UI assets
     static const std::unordered_set<std::string> frontend_paths = []() {
-        std::unordered_set<std::string> paths { "/" };
+        std::unordered_set<std::string> paths { "/", "/agent" };
         for (const llama_ui_asset & a : llama_ui_get_assets()) {
             paths.insert("/" + a.name);
         }
@@ -344,14 +349,14 @@ bool server_http_context::init_listener(const common_params & params) {
         return endpoints;
     }();
 
-    auto middleware_validate_api_key = [api_keys = params.api_keys](const httplib::Request & req, httplib::Response & res) {
+    auto middleware_validate_api_key = [this, api_keys = params.api_keys](const httplib::Request & req, httplib::Response & res) {
         // If API key is not set, skip validation
         if (api_keys.empty()) {
             return true;
         }
 
         // If path is public or a UI asset, skip validation
-        if (get_public_endpoints.count(req.path)) {
+        if (string_starts_with(req.path, path_prefix) && get_public_endpoints.count(req.path.substr(path_prefix.size()))) {
             return true;
         }
 
@@ -421,7 +426,7 @@ bool server_http_context::init_listener(const common_params & params) {
     const bool managed_by_router = std::getenv(SERVER_ENV_ROUTER_PORT) != nullptr;
 
     // register server middlewares
-    srv->set_pre_routing_handler([&params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
+    srv->set_pre_routing_handler([this, &params, managed_by_router, middleware_validate_api_key, middleware_server_state](const httplib::Request & req, httplib::Response & res) {
         if (managed_by_router && (req.has_header("Origin") || req.has_header("Sec-Fetch-Site") || req.has_header("Sec-Fetch-Mode"))) {
             SRV_WRN("rejected browser request on router child: %s %s\n", req.method.c_str(), req.path.c_str());
             res.status = 403;
@@ -462,7 +467,11 @@ bool server_http_context::init_listener(const common_params & params) {
             res.set_content("", "text/html"); // blank response, no data
             return httplib::Server::HandlerResponse::Handled; // skip further processing
         }
-        if (!request_origin_is_allowed(params.cors_origins, req, frontend_paths.count(req.path) > 0)) {
+        const bool devices = req.path == path_prefix + "/agent/devices" || string_starts_with(req.path, path_prefix + "/agent/devices/");
+        const bool agent = agent_authorized && (devices || req.path == path_prefix + "/agent/ws" || req.path == path_prefix + "/agent/token" ||
+                                               req.path == path_prefix + "/agent/auth" || req.path == path_prefix + "/agent/status");
+        const bool local_agent = agent && (!params.cors_origins_explicit || params.cors_origins == "*");
+        if (!request_origin_is_allowed(local_agent ? "localhost" : params.cors_origins, req, frontend_paths.count(req.path) > 0)) {
             SRV_WRN("(CORS) rejected cross-origin request: %s %s, host = '%s', origin = '%s', sec-fetch-site = '%s'\n",
                     req.method.c_str(), req.path.c_str(), req.get_header_value("Host").c_str(),
                     req.get_header_value("Origin").c_str(), req.get_header_value("Sec-Fetch-Site").c_str());
@@ -482,7 +491,16 @@ bool server_http_context::init_listener(const common_params & params) {
         if (!middleware_server_state(req, res)) {
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (!middleware_validate_api_key(req, res)) {
+        if (agent) {
+            const auto route = req.path.substr(path_prefix.size());
+            if (devices || route == "/agent/ws" || route == "/agent/token") {
+                if (!agent_authorized(req.get_header_value("Authorization"), req.get_header_value("Cookie"))) {
+                    res.status = 401;
+                    res.set_content(R"({"error":{"message":"Agent pairing required"}})", "application/json");
+                    return httplib::Server::HandlerResponse::Handled;
+                }
+            }
+        } else if (!middleware_validate_api_key(req, res)) {
             return httplib::Server::HandlerResponse::Handled;
         }
         return httplib::Server::HandlerResponse::Unhandled;
@@ -507,6 +525,11 @@ bool server_http_context::init_listener(const common_params & params) {
             if (const auto is_found = srv->set_mount_point(params.api_prefix + "/", params.public_path); !is_found) {
                 SRV_ERR("static assets path not found: %s\n", params.public_path.c_str());
                 return false;
+            }
+            if (params.server_agent) {
+                srv->Get(params.api_prefix + "/agent", [](const httplib::Request &, httplib::Response & res) {
+                    res.set_redirect("./");
+                });
             }
         } else {
 #if defined(LLAMA_UI_HAS_ASSETS)
@@ -576,6 +599,9 @@ bool server_http_context::init_listener(const common_params & params) {
             // main index file -- revalidated, so a new build is picked up on the next load
             srv->Get(params.api_prefix + "/",           serve_asset_cached("index.html", true, cache_revalidate));
             srv->Get(params.api_prefix + "/index.html", serve_asset_cached("index.html", true, cache_revalidate));
+            if (params.server_agent) {
+                srv->Get(params.api_prefix + "/agent", serve_asset_cached("index.html", true, cache_revalidate));
+            }
 
             // All remaining assets registered directly from the embedded asset table.
             // PWA revalidation files (service workers, manifest, version.json) use no-cache;
@@ -624,7 +650,7 @@ self.addEventListener('activate', (e) => e.waitUntil((async () => {
     return true;
 }
 
-bool server_http_context::start() {
+bool server_http_context::start(bool private_socket) {
     // Bind and listen
 
     listening_addresses.clear();
@@ -638,6 +664,16 @@ bool server_http_context::start() {
             srv->set_address_family(AF_UNIX);
             // AF_UNIX ignores the port, but bind_to_port requires a nonzero value.
             was_bound = srv->bind_to_port(host, 8080);
+#ifndef _WIN32
+            if (was_bound && private_socket) {
+                std::error_code ec;
+                std::filesystem::permissions(host, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+                if (ec) {
+                    SRV_ERR("cannot restrict service socket permissions: %s\n", ec.message().c_str());
+                    was_bound = false;
+                }
+            }
+#endif
         } else if (port == 0) {
             const auto bound_port = srv->bind_to_any_port(host);
             was_bound = bound_port >= 0;
@@ -688,6 +724,7 @@ bool server_http_context::start() {
 }
 
 void server_http_context::stop() const {
+    pimpl->stopping = true;
     for (const auto & srv : pimpl->servers) {
         if (srv) {
             srv->stop();
@@ -889,13 +926,17 @@ void server_http_context::post(const std::string & path, const server_http_conte
 void server_http_context::ws(const std::string & path, const server_http_context::ws_handler_t & handler) const {
     const std::string full_path = path_prefix + path;
 
-    auto callback = [handler](const httplib::Request & req, httplib::ws::WebSocket & sock) {
+    auto callback = [this, handler](const httplib::Request & req, httplib::ws::WebSocket & sock) {
         struct conn_impl : server_http_context::ws_conn {
             httplib::ws::WebSocket & sock;
             std::mutex mutex_send;
             conn_impl(httplib::ws::WebSocket & sock) : sock(sock) {}
-            int read(std::string & msg) override {
+            int read(std::string & msg, int timeout_ms) override {
+                if (timeout_ms > 0) {
+                    sock.set_read_timeout(std::chrono::milliseconds(timeout_ms));
+                }
                 switch (sock.read(msg)) {
+                    case httplib::ws::Timeout: return -1;
                     case httplib::ws::Text:   return 1;
                     case httplib::ws::Binary: return 2;
                     default:                  return 0;
@@ -917,8 +958,8 @@ void server_http_context::ws(const std::string & path, const server_http_context
             }
         };
         conn_impl conn(sock);
-        const std::function<bool()> should_stop = [&sock]() {
-            return !sock.is_open();
+        const std::function<bool()> should_stop = [this, &sock]() {
+            return pimpl->stopping || !sock.is_open();
         };
         server_http_req request{
             get_params(req),

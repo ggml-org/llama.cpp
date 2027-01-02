@@ -1,17 +1,23 @@
-#include "server-mcp.h"
+// TBD: move the MCP protocol logic to agent-core so the frontend can reuse it
 
+#include "agent-native-mcp.h"
+#include "agent-native.h"
 #include "common.h"
+#include "log.h"
 #include "subproc.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <queue>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
 
 #if defined(_WIN32)
 #  include <io.h>
@@ -23,6 +29,158 @@
 #  include <unistd.h>
 extern char ** environ;
 #endif
+
+using json = common_json;
+
+template<typename T>
+struct mcp_pipe {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::queue<T> queue;
+    std::atomic<bool> writer_closed{false};
+    std::atomic<bool> reader_closed{false};
+
+    // 0 = unbounded (default)
+    // > 0, write() drops the oldest item once the queue is full
+    size_t max_size = 0;
+
+    void close_write() {
+        writer_closed.store(true, std::memory_order_relaxed);
+        cv.notify_all();
+    }
+
+    void close_read() {
+        reader_closed.store(true, std::memory_order_relaxed);
+        cv.notify_all();
+    }
+
+    // close_on_stop = true: should_stop means the reader is gone for good, so the writer is told the pipe is broken.
+    // close_on_stop = false: should_stop is a per-read deadline and further reads still come, so the pipe stays usable.
+    bool read(T & output, const std::function<bool()> & should_stop, bool close_on_stop = true) {
+        std::unique_lock<std::mutex> lk(mutex);
+        constexpr auto poll_interval = std::chrono::milliseconds(500);
+        while (true) {
+            if (!queue.empty()) {
+                output = std::move(queue.front());
+                queue.pop();
+                return true;
+            }
+            if (writer_closed.load()) {
+                return false; // clean EOF
+            }
+            if (should_stop && should_stop()) { // a null should_stop means "never stop"
+                if (close_on_stop) {
+                    close_read(); // signal broken pipe to writer
+                }
+                return false; // cancelled / deadline reached
+            }
+            cv.wait_for(lk, poll_interval);
+        }
+    }
+
+    bool write(T && data) {
+        std::lock_guard<std::mutex> lk(mutex);
+        if (reader_closed.load()) {
+            return false; // broken pipe
+        }
+        if (max_size > 0) {
+            while (queue.size() >= max_size) {
+                queue.pop(); // drop oldest to stay bounded
+            }
+        }
+        queue.push(std::move(data));
+        cv.notify_one();
+        return true;
+    }
+};
+
+//
+// agent_mcp_transport: one MCP server session.
+//
+//   caller --send_rpc--> to_server   --[writer]--> framing --> server
+//   caller <--send_rpc-- from_server <--[reader]-- framing <-- server
+//
+// each queue item is one complete serialized JSON message.
+// subclass owns byte I/O and framing; base owns JSON and the JSON-RPC session (handshake, id correlation).
+//
+
+struct agent_mcp_transport {
+    std::string name;
+    int timeout_ms = 30000;
+
+    mcp_pipe<std::string> to_server;   // serialized messages we send to the server
+    mcp_pipe<std::string> from_server; // serialized messages read from the server
+
+    virtual ~agent_mcp_transport() = default;
+
+    virtual bool start() = 0;
+    virtual void close() = 0; // blocking and idempotent
+    virtual bool is_alive() const = 0; // never blocks behind an in-flight send_rpc()
+
+    // human-readable diagnostics for logging when the transport fails/dies
+    // (example: last RPC error, plus any transport-specific detail)
+    // may run on a different thread than send_rpc(), so last_error is read under rpc_mutex
+    virtual std::string diagnostics() {
+        std::lock_guard<std::mutex> lock(rpc_mutex);
+        return last_error;
+    }
+
+    std::vector<agent_mcp_tool_def> list_tools(const std::function<bool()> & should_stop);
+
+    json call_tool(const std::string & tool_name,
+                   const json & arguments,
+                   const std::function<bool()> & should_stop);
+
+protected:
+    // per-transport: send_rpc() holds it across the reply wait, so sharing it would stall every server behind one slow call. guards all members below.
+    std::mutex rpc_mutex;
+    uint64_t next_id = 1; // reset to 1 per (re)spawn
+    bool initialized = false;
+    std::string last_error;
+    std::vector<agent_mcp_tool_def> tools;
+
+    // all assume rpc_mutex is already held by the public caller
+    bool ensure_init(const std::function<bool()> & should_stop); // initialize handshake, once
+    json send_rpc(const json & request, const std::function<bool()> & should_stop); // returns the reply or an {"error": ...}
+    void notify_cancelled(const json & request, const std::string & reason); // notifications/cancelled for an abandoned request
+};
+
+//
+// agent_mcp_stdio: child process, NDJSON JSON-RPC over stdio (stderr drained to the debug log)
+//
+
+struct agent_mcp_stdio : agent_mcp_transport {
+    explicit agent_mcp_stdio(const agent_mcp_server_config & config);
+    ~agent_mcp_stdio() override;
+
+    bool start() override;
+    void close() override;
+    bool is_alive() const override;
+    std::string diagnostics() override;
+
+private:
+    agent_mcp_server_config config;
+
+    // defined in the .cpp so <windows.h> stays out of this header
+    struct process_handle;
+    std::unique_ptr<process_handle> proc;
+
+    std::thread reader; // child stdout -> NDJSON de-framing -> from_server
+    std::thread writer; // to_server -> NDJSON framing -> child stdin
+    std::thread errlog; // child stderr -> debug log (must be drained or the child blocks)
+
+    // cleared by close() or by the reader on stdout EOF; read without rpc_mutex
+    std::atomic<bool> running{false};
+
+    // bounded tail of the child's stderr, for diagnostics when it dies
+    std::mutex err_mu;
+    std::string err_tail;
+
+    void reader_loop();
+    void writer_loop();
+    void errlog_loop();
+    void join_pumps();
+};
 
 // read NDJSON lines from a child pipe, calling on_line per line until `running` clears, EOF/error, or on_line returns false.
 // polled, not blocking: a grandchild can inherit the pipe's write end and hold it open (terminate() kills only the direct child), so a blocking read would hang teardown on an EOF that never comes.
@@ -124,7 +282,7 @@ static void mcp_pump_ndjson(FILE * f, std::atomic<bool> & running,
 
         // a partial line already larger than the cap and still no newline: drop it to avoid unbounded growth
         if (buf.size() > max_line) {
-            SRV_WRN("MCP: dropping oversized line (> %zu bytes) from child pipe\n", max_line);
+            LOG_WRN("MCP: dropping oversized line (> %zu bytes) from child pipe\n", max_line);
             buf.clear();
             skipping = true;
         }
@@ -132,22 +290,22 @@ static void mcp_pump_ndjson(FILE * f, std::atomic<bool> & running,
 }
 
 //
-// server_mcp_server_config
+// agent_mcp_server_config
 //
 
-std::vector<server_mcp_server_config> server_mcp_server_config::parse_from_json(const std::string & json_str) {
+std::vector<agent_mcp_server_config> agent_mcp_server_config::parse_from_json(const std::string & json_str) {
     return parse_cursor_format(json::parse(json_str));
 }
 
-std::vector<server_mcp_server_config> server_mcp_server_config::parse_cursor_format(const json & j) {
-    std::vector<server_mcp_server_config> result;
+std::vector<agent_mcp_server_config> agent_mcp_server_config::parse_cursor_format(const json & j) {
+    std::vector<agent_mcp_server_config> result;
 
     if (!j.contains("mcpServers") || !j.at("mcpServers").is_object()) {
         return result;
     }
 
     for (const auto & [name, cfg] : j.at("mcpServers").items()) {
-        server_mcp_server_config sc;
+        agent_mcp_server_config sc;
         sc.name = name;
         sc.command = cfg.value("command", std::string());
         sc.cwd = cfg.value("cwd", std::string());
@@ -165,7 +323,7 @@ std::vector<server_mcp_server_config> server_mcp_server_config::parse_cursor_for
         }
 
         if (sc.command.empty()) {
-            SRV_WRN("MCP server '%s' has no command, skipping\n", name.c_str());
+            LOG_WRN("MCP server '%s' has no command, skipping\n", name.c_str());
             continue;
         }
         result.push_back(std::move(sc));
@@ -176,7 +334,7 @@ std::vector<server_mcp_server_config> server_mcp_server_config::parse_cursor_for
 
 
 //
-// server_mcp_transport
+// agent_mcp_transport
 //
 
 static constexpr const char * MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -220,8 +378,21 @@ static std::string mcp_content_part_to_text(const json & part) {
     return "";
 }
 
-// normalize an MCP tools/call result to the /tools contract (see README-dev.md):
-// concat text parts of result.content[], render media parts as data URI lines, and surface an isError result
+std::string agent_mcp_tool_def::full_name() const {
+    return server_name + "_" + name;
+}
+
+json agent_mcp_tool_def::definition() const {
+    return {
+        {"type", "function"},
+        {"function", {
+            {"name", full_name()},
+            {"description", description},
+            {"parameters", input_schema.is_object() ? input_schema : json{{"type", "object"}}},
+        }},
+    };
+}
+
 static json mcp_result_to_response(const json & result) {
     std::string text;
     if (result.contains("content") && result.at("content").is_array()) {
@@ -236,13 +407,16 @@ static json mcp_result_to_response(const json & result) {
             text += piece;
         }
     }
+    if (text.empty() && result.contains("structuredContent")) {
+        text = result.at("structuredContent").dump_safe();
+    }
     if (result.is_object() && result.value("isError", false)) {
         return {{"error", text.empty() ? "MCP tool returned an error" : text}};
     }
     return {{"plain_text_response", text}};
 }
 
-json server_mcp_transport::send_rpc(const json & request, const std::function<bool()> & should_stop) {
+json agent_mcp_transport::send_rpc(const json & request, const std::function<bool()> & should_stop) {
     if (!to_server.write(request.dump())) {
         return {{"error", {{"code", -32603}, {"message", "transport closed"}}}};
     }
@@ -286,7 +460,7 @@ json server_mcp_transport::send_rpc(const json & request, const std::function<bo
 
 // MCP cancellation: a notification that lets the server abandon work nobody waits for anymore
 // (e.g. a slow tool call after the client dropped the connection). the spec forbids cancelling initialize.
-void server_mcp_transport::notify_cancelled(const json & request, const std::string & reason) {
+void agent_mcp_transport::notify_cancelled(const json & request, const std::string & reason) {
     if (!request.contains("id") || request.value("method", "") == "initialize") {
         return;
     }
@@ -298,7 +472,7 @@ void server_mcp_transport::notify_cancelled(const json & request, const std::str
     to_server.write(notif.dump());
 }
 
-bool server_mcp_transport::ensure_init(const std::function<bool()> & should_stop) {
+bool agent_mcp_transport::ensure_init(const std::function<bool()> & should_stop) {
     if (initialized) {
         return true;
     }
@@ -327,7 +501,7 @@ bool server_mcp_transport::ensure_init(const std::function<bool()> & should_stop
     return true;
 }
 
-std::vector<server_mcp_tool_def> server_mcp_transport::list_tools(const std::function<bool()> & should_stop) {
+std::vector<agent_mcp_tool_def> agent_mcp_transport::list_tools(const std::function<bool()> & should_stop) {
     std::lock_guard<std::mutex> lock(rpc_mutex);
     if (!ensure_init(should_stop)) {
         return {};
@@ -336,30 +510,43 @@ std::vector<server_mcp_tool_def> server_mcp_transport::list_tools(const std::fun
         return tools;
     }
 
-    json req = {{"jsonrpc", "2.0"}, {"id", next_id++}, {"method", "tools/list"}};
-    json resp = send_rpc(req, should_stop);
-    if (!resp.contains("result")) {
-        last_error = "tools/list failed: " + rpc_error_message(resp);
-        return {};
-    }
-
-    const json & result = resp.at("result");
-    if (result.contains("tools") && result.at("tools").is_array()) {
+    std::unordered_set<std::string> cursors;
+    std::string cursor;
+    std::vector<agent_mcp_tool_def> discovered;
+    do {
+        json req = {{"jsonrpc", "2.0"}, {"id", next_id++}, {"method", "tools/list"}};
+        if (!cursor.empty()) {
+            req["params"] = {{"cursor", cursor}};
+        }
+        json resp = send_rpc(req, should_stop);
+        if (!resp.contains("result") || !resp.at("result").contains("tools") || !resp.at("result").at("tools").is_array()) {
+            last_error = "tools/list failed: " + rpc_error_message(resp);
+            return {};
+        }
+        const auto & result = resp.at("result");
         for (const auto & t : result.at("tools")) {
-            server_mcp_tool_def def;
+            agent_mcp_tool_def def;
             def.server_name = name;
             def.name = t.value("name", "");
             def.description = t.value("description", "");
             if (t.contains("inputSchema")) {
                 def.input_schema = t.at("inputSchema");
             }
-            tools.push_back(std::move(def));
+            if (!def.name.empty()) {
+                discovered.push_back(std::move(def));
+            }
         }
-    }
+        cursor = result.value("nextCursor", "");
+        if (!cursor.empty() && (!cursors.insert(cursor).second || (should_stop && should_stop()))) {
+            last_error = "tools/list pagination did not finish";
+            return {};
+        }
+    } while (!cursor.empty());
+    tools = std::move(discovered);
     return tools;
 }
 
-json server_mcp_transport::call_tool(const std::string & tool_name,
+json agent_mcp_transport::call_tool(const std::string & tool_name,
                                      const json & arguments,
                                      const std::function<bool()> & should_stop) {
     std::lock_guard<std::mutex> lock(rpc_mutex);
@@ -384,10 +571,10 @@ json server_mcp_transport::call_tool(const std::string & tool_name,
 }
 
 //
-// server_mcp_stdio
+// agent_mcp_stdio
 //
 
-struct server_mcp_stdio::process_handle {
+struct agent_mcp_stdio::process_handle {
     common_subproc sp;
     FILE * in  = nullptr; // child stdin
     FILE * out = nullptr; // child stdout
@@ -477,18 +664,18 @@ static std::vector<std::string> mcp_build_env(const std::map<std::string, std::s
     return env;
 }
 
-server_mcp_stdio::server_mcp_stdio(const server_mcp_server_config & config) : config(config) {
+agent_mcp_stdio::agent_mcp_stdio(const agent_mcp_server_config & config) : config(config) {
     name = config.name;
     timeout_ms = config.timeout_ms;
     // bound the reply queue: send_rpc only drains during a call, so unsolicited notifications would otherwise grow it without limit
     from_server.max_size = 65536;
 }
 
-server_mcp_stdio::~server_mcp_stdio() {
+agent_mcp_stdio::~agent_mcp_stdio() {
     join_pumps();
 }
 
-bool server_mcp_stdio::start() {
+bool agent_mcp_stdio::start() {
     std::vector<std::string> argv_s;
     argv_s.push_back(mcp_resolve_command(config.command));
     argv_s.insert(argv_s.end(), config.args.begin(), config.args.end());
@@ -504,7 +691,7 @@ bool server_mcp_stdio::start() {
     auto handle = std::make_unique<process_handle>();
     bool ok = handle->sp.create(argv_s, options, envp_s, config.cwd.empty() ? nullptr : config.cwd.c_str());
     if (!ok) {
-        SRV_WRN("MCP '%s': failed to spawn '%s'\n", config.name.c_str(), config.command.c_str());
+        LOG_WRN("MCP '%s': failed to spawn '%s'\n", config.name.c_str(), config.command.c_str());
         return false;
     }
     handle->in  = handle->sp.stdin_file();
@@ -519,15 +706,15 @@ bool server_mcp_stdio::start() {
     return true;
 }
 
-void server_mcp_stdio::close() {
+void agent_mcp_stdio::close() {
     join_pumps();
 }
 
-bool server_mcp_stdio::is_alive() const {
+bool agent_mcp_stdio::is_alive() const {
     return running.load();
 }
 
-std::string server_mcp_stdio::diagnostics() {
+std::string agent_mcp_stdio::diagnostics() {
     std::string out;
     {
         std::lock_guard<std::mutex> lock(rpc_mutex); // last_error is written by send_rpc's callers
@@ -543,7 +730,7 @@ std::string server_mcp_stdio::diagnostics() {
     return out;
 }
 
-void server_mcp_stdio::reader_loop() {
+void agent_mcp_stdio::reader_loop() {
     mcp_pump_ndjson(proc->out, running, [this](std::string && line) {
         return from_server.write(std::move(line)); // false => consumer gone, stop
     });
@@ -619,7 +806,7 @@ static bool mcp_write_all(FILE * f, const std::string & data, std::atomic<bool> 
     return total == data.size();
 }
 
-void server_mcp_stdio::writer_loop() {
+void agent_mcp_stdio::writer_loop() {
     auto should_stop = [this] { return !running.load(); };
     std::string msg;
     while (to_server.read(msg, should_stop)) {
@@ -633,12 +820,12 @@ void server_mcp_stdio::writer_loop() {
     from_server.close_write(); // wake any caller waiting for a reply
 }
 
-void server_mcp_stdio::errlog_loop() {
+void agent_mcp_stdio::errlog_loop() {
     static constexpr size_t ERR_TAIL_MAX = 4096;
     // drain stderr (an undrained pipe blocks the child):
     // log it, and keep a bounded tail for reporting when the server dies
     mcp_pump_ndjson(proc->err, running, [this](std::string && line) {
-        SRV_DBG("MCP '%s' stderr: %s\n", name.c_str(), line.c_str());
+        LOG_DBG("MCP '%s' stderr: %s\n", name.c_str(), line.c_str());
         std::lock_guard<std::mutex> lk(err_mu);
         err_tail += line;
         err_tail += '\n';
@@ -649,7 +836,7 @@ void server_mcp_stdio::errlog_loop() {
     });
 }
 
-void server_mcp_stdio::join_pumps() {
+void agent_mcp_stdio::join_pumps() {
     if (!proc) {
         return;
     }
@@ -669,16 +856,16 @@ void server_mcp_stdio::join_pumps() {
 
 
 //
-// server_mcp
+// agent_mcp
 //
 
 static constexpr int MCP_COOLDOWN_SECONDS = 5;
 static constexpr int MCP_WARMUP_TIMEOUT_SECONDS = 10; // cap per-server tool discovery at startup
 
-server_mcp::~server_mcp() {
+agent_mcp::~agent_mcp() {
     shutdown();
 
-    std::vector<std::shared_ptr<server_mcp_transport>> to_close;
+    std::vector<std::shared_ptr<agent_mcp_transport>> to_close;
     {
         std::lock_guard<std::mutex> lock(mutex);
         for (auto & [name, t] : transports) {
@@ -691,15 +878,17 @@ server_mcp::~server_mcp() {
     }
 }
 
-std::shared_ptr<server_mcp_transport> server_mcp::create_transport(const server_mcp_server_config & cfg) {
-    return std::make_shared<server_mcp_stdio>(cfg);
+std::shared_ptr<agent_mcp_transport> agent_mcp::create_transport(const agent_mcp_server_config & cfg) {
+    auto config = cfg;
+    prepare(config);
+    return std::make_shared<agent_mcp_stdio>(config);
 }
 
-void server_mcp::shutdown() {
+void agent_mcp::shutdown() {
     stopping.store(true);
 }
 
-const server_mcp_server_config * server_mcp::find_config(const std::string & name) const {
+const agent_mcp_server_config * agent_mcp::find_config(const std::string & name) const {
     for (const auto & c : configs) {
         if (c.name == name) {
             return &c;
@@ -708,17 +897,18 @@ const server_mcp_server_config * server_mcp::find_config(const std::string & nam
     return nullptr;
 }
 
-void server_mcp::start(const common_params & params) {
+void agent_mcp::start(const agent_native_params & params, mcp_prepare prepare) {
+    this->prepare = std::move(prepare);
     auto append = [this](const std::string & json_str) {
         try {
-            auto parsed = server_mcp_server_config::parse_from_json(json_str);
+            auto parsed = agent_mcp_server_config::parse_from_json(json_str);
             if (parsed.empty()) {
-                SRV_WRN("%s", "MCP config: no servers found in JSON\n");
+                LOG_WRN("%s", "MCP config: no servers found in JSON\n");
             }
             for (auto & p : parsed) {
                 // names must be unique across both config sources: get_or_create / find_config key on the name
                 if (find_config(p.name)) {
-                    SRV_WRN("MCP config: duplicate server name '%s', skipping\n", p.name.c_str());
+                    LOG_WRN("MCP config: duplicate server name '%s', skipping\n", p.name.c_str());
                     continue;
                 }
                 configs.push_back(std::move(p));
@@ -744,11 +934,11 @@ void server_mcp::start(const common_params & params) {
         return;
     }
 
-    std::vector<server_mcp_tool_def> discovered;
+    std::vector<agent_mcp_tool_def> discovered;
     for (const auto & cfg : configs) {
         auto t = create_transport(cfg);
         if (!t->start()) {
-            SRV_WRN("MCP warmup: failed to spawn '%s': %s\n", cfg.name.c_str(), t->diagnostics().c_str());
+            LOG_WRN("MCP warmup: failed to spawn '%s': %s\n", cfg.name.c_str(), t->diagnostics().c_str());
             continue;
         }
         // bound warmup per server so an unresponsive one can't stall startup for the full per-call timeout
@@ -757,7 +947,7 @@ void server_mcp::start(const common_params & params) {
             return stopping.load() || std::chrono::steady_clock::now() >= deadline;
         };
         auto tools = t->list_tools(should_stop);
-        SRV_INF("MCP warmup: '%s' discovered %zu tools\n", cfg.name.c_str(), tools.size());
+        LOG_INF("MCP warmup: '%s' discovered %zu tools\n", cfg.name.c_str(), tools.size());
         discovered.insert(discovered.end(), tools.begin(), tools.end());
         t->close();
     }
@@ -766,12 +956,12 @@ void server_mcp::start(const common_params & params) {
     registry.swap(discovered);
 }
 
-std::vector<server_mcp_tool_def> server_mcp::list_tools() const {
+std::vector<agent_mcp_tool_def> agent_mcp::list_tools() const {
     std::lock_guard<std::mutex> lock(mutex);
     return registry;
 }
 
-json server_mcp::call_tool(const std::string & server_name,
+json agent_mcp::call_tool(const std::string & server_name,
                            const std::string & tool_name,
                            const json & arguments,
                            const std::function<bool()> & should_stop) {
@@ -786,9 +976,9 @@ json server_mcp::call_tool(const std::string & server_name,
     return transport->call_tool(tool_name, arguments, stop);
 }
 
-std::shared_ptr<server_mcp_transport> server_mcp::get_or_create(const std::string & name) {
-    std::vector<std::shared_ptr<server_mcp_transport>> to_close; // closed after unlock
-    std::shared_ptr<server_mcp_transport> result;
+std::shared_ptr<agent_mcp_transport> agent_mcp::get_or_create(const std::string & name) {
+    std::vector<std::shared_ptr<agent_mcp_transport>> to_close; // closed after unlock
+    std::shared_ptr<agent_mcp_transport> result;
 
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -810,19 +1000,19 @@ std::shared_ptr<server_mcp_transport> server_mcp::get_or_create(const std::strin
             if (it->second->is_alive()) {
                 return it->second;
             }
-            SRV_WRN("MCP '%s' is no longer alive: %s\n", name.c_str(), it->second->diagnostics().c_str());
+            LOG_WRN("MCP '%s' is no longer alive: %s\n", name.c_str(), it->second->diagnostics().c_str());
             to_close.push_back(std::move(it->second));
             transports.erase(it);
         }
 
-        const server_mcp_server_config * cfg = find_config(name);
+        const agent_mcp_server_config * cfg = find_config(name);
         if (cfg) {
             auto fresh = create_transport(*cfg);
             if (fresh->start() && fresh->is_alive()) {
                 transports[name] = fresh;
                 result = fresh;
             } else {
-                SRV_WRN("MCP '%s': failed to start: %s\n", name.c_str(), fresh->diagnostics().c_str());
+                LOG_WRN("MCP '%s': failed to start: %s\n", name.c_str(), fresh->diagnostics().c_str());
                 to_close.push_back(std::move(fresh));
                 dead_servers[name] = now + std::chrono::seconds(MCP_COOLDOWN_SECONDS);
             }
@@ -835,4 +1025,3 @@ std::shared_ptr<server_mcp_transport> server_mcp::get_or_create(const std::strin
 
     return result;
 }
-

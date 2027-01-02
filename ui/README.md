@@ -7,7 +7,7 @@ ui/
 ├── lib/
 │   ├── ui/           @ggml-org/llama-ui: design tokens, fonts, surfaces and components
 │   ├── voice/        @ggml-org/llama-voice: microphone capture, transcription and dictation
-│   ├── harness/      @ggml-org/llama-harness: the agentic loop, headless
+│   ├── harness/      @ggml-org/llama-harness: standalone TypeScript agent loop and trace helpers
 │   ├── demo/         @ggml-org/llama-demo: scripted demo videos for PRs and docs
 │   └── huggingface/  @ggml-org/llama-huggingface: a Hugging Face account, and sharing to it
 └── apps/
@@ -20,7 +20,7 @@ ui/
 - [`lib/voice`](lib/voice/README.md) records the microphone and turns speech into text through llama-server, with no
   UI: Llama UI draws the voice parts. It is plain TypeScript built with `tsc`, plus a Svelte entry
   (`@ggml-org/llama-voice/svelte`). Apps in this repo compile its sources too. It is not published to npm yet.
-- [`lib/harness`](lib/harness/README.md) is the agentic loop: plain TypeScript with no UI and no dependencies. An app
+- [`lib/harness`](lib/harness/README.md) provides a standalone agent loop in plain TypeScript with no UI and no dependencies. An app
   gives it an inference client and tools, and reads its events.
 - [`lib/demo`](lib/demo/README.md) records scripted demo videos of the apps for PRs and docs, and renders them on the
   Llama brand. It is Node TypeScript that an app adds as a local `file:` dependency and imports by name, with the app's own
@@ -31,8 +31,8 @@ ui/
 - [`lib/mcp`](lib/mcp/README.md) is the MCP client: transports, the stateless protocol with its fallback, tools, prompts,
   resources and OAuth sign-in, in plain TypeScript with no UI. Apps in this repo compile its sources and give it the
   MCP SDK they install. It is not published yet.
-- [`apps/chat`](apps/chat/README.md) talks to llama-server, stores conversations and runs the agentic loop through the
-  harness. CMake builds it into llama-server (see `scripts/ui-assets.cmake`), and it is published to npm as
+- [`apps/chat`](apps/chat/README.md) uses [agent-core](../tools/agent/README.md) in two ways: as WASM in the browser with conversations in IndexedDB, or on `llama-server` with conversations on the server. It reuses the harness's trace formatting and streaming helpers.
+  CMake builds it into llama-server (see `scripts/ui-assets.cmake`), and it is published to npm as
   `@ggml-org/llama-chat` (with `llama-chat` as its short name), so `npx llama-chat` runs it against any llama-server.
 
 Each folder is its own npm package with its own `package-lock.json`: run `npm ci` in the one you work on. Building,

@@ -11,7 +11,7 @@ import type { OpenAIToolDefinition } from '#lib/types/index.ts';
 export const SEARCH_CHATS_TOOL_NAME = BuiltInTool.BROWSER_SEARCH_CHATS;
 
 /** Key of the tool in the disabled tools lists, same format as toolsStore.toolKey */
-export const SEARCH_CHATS_TOOL_KEY = `${ToolSource.BROWSER}:${SEARCH_CHATS_TOOL_NAME}`;
+export const SEARCH_CHATS_TOOL_KEY = `${ToolSource.BROWSER}:search_chats`;
 
 export const SEARCH_CHATS_OUTPUT_MAX_CHARS = 8192;
 

@@ -25,9 +25,17 @@ static std::string join_path(const common_http_url & parts, const std::string & 
     return prefix + path;
 }
 
+static std::pair<httplib::Client, common_http_url> make_client(const cli_client & client) {
+    auto http = common_http_client(client.server_base);
+    if (!client.api_key.empty()) {
+        http.first.set_bearer_token_auth(client.api_key);
+    }
+    http.first.set_read_timeout(CLI_HTTP_READ_TIMEOUT_SEC, 0);
+    return http;
+}
+
 std::string cli_client::get(const std::string & path) {
-    auto [cli, parts] = common_http_client(server_base);
-    cli.set_read_timeout(CLI_HTTP_READ_TIMEOUT_SEC, 0);
+    auto [cli, parts] = make_client(*this);
     auto path_with_model = path + (model.empty() ? "" : ("?model=" + model));
     auto res = cli.Get(join_path(parts, path_with_model));
     if (!res) {
@@ -40,8 +48,7 @@ std::string cli_client::get(const std::string & path) {
 }
 
 std::string cli_client::post(const std::string & path, const std::string & body) {
-    auto [cli, parts] = common_http_client(server_base);
-    cli.set_read_timeout(CLI_HTTP_READ_TIMEOUT_SEC, 0);
+    auto [cli, parts] = make_client(*this);
     auto res = cli.Post(join_path(parts, path), body, "application/json");
     if (!res) {
         throw std::runtime_error("failed to connect to " + server_base + ": " + httplib::to_string(res.error()));
@@ -56,8 +63,7 @@ std::string cli_client::post_sse(const std::string & path,
                                   const std::string & body,
                                   const std::function<bool()> & should_stop,
                                   const std::function<void(const std::string &)> & on_data) {
-    auto [cli, parts] = common_http_client(server_base);
-    cli.set_read_timeout(CLI_HTTP_READ_TIMEOUT_SEC, 0);
+    auto [cli, parts] = make_client(*this);
 
     std::string pending;  // buffer for incomplete SSE lines
     std::string raw_body; // accumulated body, used only for error reporting
@@ -110,12 +116,17 @@ std::string cli_client::post_sse(const std::string & path,
 bool cli_client::wait_health(const std::function<bool()> & is_aborted) {
     int connect_attempts = 0;
     while (!is_aborted()) {
-        auto [cli, parts] = common_http_client(server_base);
+        auto [cli, parts] = make_client(*this);
         cli.set_connection_timeout(1, 0);
+        cli.set_read_timeout(5, 0);
         auto res = cli.Get(join_path(parts, "/health"));
         if (res) {
             if (res->status == 200) {
                 return true;
+            }
+            if (res->status != 503) {
+                last_error = "GET /health failed with status " + std::to_string(res->status);
+                return false;
             }
             // any other status means the server is up but not ready yet
             // (e.g. 503 while the model is still loading)

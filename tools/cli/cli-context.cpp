@@ -1,4 +1,6 @@
 #include "cli-context.h"
+#include "cli-agent.h"
+#include "server-agent.h"
 #include "cli-ui.h"
 
 #include "arg.h"
@@ -93,11 +95,33 @@ static std::string media_type_from_ext(const std::string & fname) {
 
 bool cli_context::init() {
     ui::init(params);
+    if (!params.agent_resume.empty() && !params.server_agent) {
+        ui::show_error("--resume requires --agent");
+        return false;
+    }
+    if (!params.api_keys.empty()) {
+        client.api_key = params.api_keys.front();
+    }
 
     std::optional<ui::spinner> spinner;
 
     bool use_external_server = !params.server_base.empty();
+    if (params.server_agent) {
+        if (params.agent_key.empty() && use_external_server) {
+            ui::show_error("remote agent sessions require --agent-key or LLAMA_ARG_AGENT_KEY", "use --no-agent for plain chat");
+            return false;
+        }
+        if (params.agent_key.empty()) {
+            params.agent_key = server_agent_generate_key();
+        }
+        client.agent_key = params.agent_key;
+    }
     if (use_external_server) {
+        if (params.server_agent && (!params.server_tools.empty() || !params.server_tools_runtime.empty() ||
+                !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty())) {
+            ui::show_error("configure tools and MCP on the remote llama-server");
+            return false;
+        }
         std::string base = params.server_base;
         while (!base.empty() && base.back() == '/') {
             base.pop_back();
@@ -150,7 +174,7 @@ bool cli_context::init() {
         return false;
     }
 
-    if (use_external_server) {
+    if (use_external_server && params.agent_resume.empty()) {
         spinner.reset();
         try {
             if (!list_and_ask_models()) {
@@ -185,6 +209,10 @@ bool cli_context::init() {
 void cli_context::fetch_server_props() {
     try {
         json props = json::parse(client.get("/props"));
+        if (server && params.server_agent && !props.value("agent_enabled", true)) {
+            params.server_agent = false;
+            client.agent_key.clear();
+        }
         model_name = props.value("model_alias", "");
         if (model_name.empty()) {
             const std::string path = props.value("model_path", "");
@@ -284,23 +312,14 @@ void cli_context::add_system_prompt() {
     }
 }
 
-void cli_context::push_user_message(const std::string & text) {
-    json content;
+json cli_context::take_user_content(const std::string & text) {
     if (impl->pending_media.empty()) {
-        content = text;
-    } else {
-        // multimodal message: media parts first, then the text
-        content = impl->pending_media;
-        content.push_back({
-            {"type", "text"},
-            {"text", text}
-        });
-        impl->pending_media = json::array();
+        return text;
     }
-    impl->messages.push_back({
-        {"role",    "user"},
-        {"content", content}
-    });
+    auto content = std::move(impl->pending_media);
+    impl->pending_media = json::array();
+    content.push_back({{"type", "text"}, {"text", text}});
+    return content;
 }
 
 bool cli_context::stage_media_file(const std::string & fname, const std::string & type) {
@@ -411,7 +430,12 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
 }
 
 int cli_context::run() {
-    add_system_prompt();
+    std::optional<cli_agent> agent;
+    if (params.server_agent) {
+        agent.emplace(client, params);
+    } else {
+        add_system_prompt();
+    }
 
     std::string modalities = "text";
     if (has_vision) {
@@ -434,14 +458,31 @@ int cli_context::run() {
         banner += "ftype      : " + model_ftype + "\n";
     }
     banner += "modalities : " + modalities + "\n";
+    if (agent) {
+        banner += "agent mode : enabled (use --no-agent to disable)\n";
+        try {
+            banner += "tools      : " + agent->available_tools() + "\n";
+        } catch (const std::exception & e) {
+            ui::show_error(e.what(), "use --no-agent for plain chat");
+            return 1;
+        }
+    } else {
+        banner += "agent mode : disabled\n";
+    }
     if (!params.system_prompt.empty()) {
         banner += "using custom system prompt\n";
     }
     banner += "\n";
     banner += "available commands:\n";
     banner += "  /exit or Ctrl+C     stop or exit\n";
-    banner += "  /regen              regenerate the last response\n";
-    banner += "  /clear              clear the chat history\n";
+    if (agent) {
+        banner += "  /new                start a new agent session\n";
+        banner += "  /resume [id|number] continue a saved session\n";
+        banner += "  /compact [on|off]  summarize now or toggle automatic compaction\n";
+    } else {
+        banner += "  /regen              regenerate the last response\n";
+        banner += "  /clear              clear the chat history\n";
+    }
     banner += "  /read <file>        add a text file\n";
     banner += "  /glob <pattern>     add text files using globbing pattern\n";
     if (has_vision) {
@@ -456,6 +497,16 @@ int cli_context::run() {
     banner += "\n";
 
     ui::show_message(banner);
+    if (agent && !params.agent_resume.empty()) {
+        try {
+            if (!agent->resume(params.agent_resume)) {
+                return 1;
+            }
+        } catch (const std::exception & e) {
+            ui::show_error(e.what());
+            return 1;
+        }
+    }
 
     // interactive loop
     std::string cur_msg;
@@ -522,6 +573,30 @@ int cli_context::run() {
         // process commands
         if (string_starts_with(buffer, "/exit")) {
             break;
+        } else if (agent && (buffer == "/compact" || string_starts_with(buffer, "/compact "))) {
+            try {
+                agent->compact(string_strip(buffer.substr(8)));
+            } catch (const std::exception & e) {
+                cli_context::interrupted().store(false);
+                ui::show_error(e.what());
+            }
+            continue;
+        } else if (agent && (buffer == "/new" || buffer == "/clear" || buffer == "/resume" || string_starts_with(buffer, "/resume "))) {
+            try {
+                if (string_starts_with(buffer, "/resume")) {
+                    if (!agent->resume(string_strip(buffer.substr(7)))) {
+                        continue;
+                    }
+                } else {
+                    agent->reset();
+                }
+                cur_msg.clear();
+                impl->pending_media = json::array();
+            } catch (const std::exception & e) {
+                cli_context::interrupted().store(false);
+                ui::show_error(e.what());
+            }
+            continue;
         } else if (string_starts_with(buffer, "/regen")) {
             if (impl->messages.size() >= 2) {
                 size_t last_idx = impl->messages.size() - 1;
@@ -618,24 +693,43 @@ int cli_context::run() {
         }
 
         // generate response
+        json user_content;
         if (add_user_msg) {
-            push_user_message(cur_msg);
+            user_content = take_user_content(cur_msg);
             write_output_file(string_format("User:\n%s\n\n", cur_msg.c_str()));
             cur_msg.clear();
         }
 
         cli_timings timings;
         generated_content content;
-        generate_completion(content, timings);
-
-        json assistant_msg = {
-            {"role",    "assistant"},
-            {"content", content.content}
-        };
-        if (!content.reasoning.empty()) {
-            assistant_msg["reasoning_content"] = content.reasoning;
+        if (agent) {
+            try {
+                if (agent->session.empty() && !server && client.model.empty() && !list_and_ask_models()) {
+                    return 1;
+                }
+                agent->send(user_content, content.content, content.reasoning);
+            } catch (const std::exception & e) {
+                cli_context::interrupted().store(false);
+                ui::show_error(e.what());
+                if (params.single_turn) {
+                    return 1;
+                }
+                continue;
+            }
+        } else {
+            if (add_user_msg) {
+                impl->messages.push_back({{"role", "user"}, {"content", std::move(user_content)}});
+            }
+            generate_completion(content, timings);
+            json assistant_msg = {
+                {"role",    "assistant"},
+                {"content", content.content}
+            };
+            if (!content.reasoning.empty()) {
+                assistant_msg["reasoning_content"] = content.reasoning;
+            }
+            impl->messages.push_back(std::move(assistant_msg));
         }
-        impl->messages.push_back(std::move(assistant_msg));
 
         if (output_file) {
             std::string out_content = "Assistant:\n";
@@ -652,7 +746,7 @@ int cli_context::run() {
             write_output_file(out_content);
         }
 
-        if (params.show_timings) {
+        if (params.show_timings && !agent) {
             ui::show_info(string_format(
                 "\n[ Prompt: %.1f t/s | Generation: %.1f t/s ]",
                 timings.prompt_per_second,
