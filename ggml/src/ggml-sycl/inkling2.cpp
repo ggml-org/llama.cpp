@@ -926,35 +926,32 @@ static int try_fuse_short_conv(ggml_backend_sycl_context & ctx, ggml_cgraph * cg
     int k = i;
     add_node(k++);
 
-    // the state store: the last K - 1 columns of x copied to the cell of each sequence (VIEW, VIEW, CPY), or with rollback slots the windows that end at the last kw tokens set into slots kw - 1 .. 0 (VIEW, ARANGE, SCALE, CPY, VIEW, VIEW, SET_ROWS)
+    // the state store: the last K - 1 columns of x copied to the cell of each sequence (VIEW, VIEW, CPY), or with rollback slots the windows that end at the last kw tokens set into slots kw - 1 .. 0 (VIEW, VIEW, VIEW, SET_ROWS)
     const ggml_tensor * cell   = nullptr;
     int                 st_idx = -1;
     int64_t             kw     = 1;
     int64_t             slot_s = 0;
     int64_t             ch_s   = K1;
     int64_t             seq_s  = 0;
-    if (cgraph->nodes[k + 1]->op == GGML_OP_ARANGE) {
-        if (k + 7 > cgraph->n_nodes) {
+    if (cgraph->nodes[k + 3]->op == GGML_OP_SET_ROWS) {
+        const ggml_tensor * win = cgraph->nodes[k];
+        const ggml_tensor * ord = cgraph->nodes[k + 1];
+        const ggml_tensor * sl  = cgraph->nodes[k + 2];
+        const ggml_tensor * sr  = cgraph->nodes[k + 3];
+        if (win->op != GGML_OP_VIEW || ord->op != GGML_OP_VIEW || sl->op != GGML_OP_VIEW) {
             return 0;
         }
-        const ggml_tensor * win = cgraph->nodes[k];
-        const ggml_tensor * ar  = cgraph->nodes[k + 1];
-        const ggml_tensor * sb  = cgraph->nodes[k + 2];
-        const ggml_tensor * cs  = cgraph->nodes[k + 3];
-        const ggml_tensor * ord = cgraph->nodes[k + 4];
-        const ggml_tensor * sl  = cgraph->nodes[k + 5];
-        const ggml_tensor * sr  = cgraph->nodes[k + 6];
 
+        // the slot order {n_slots - 1, ..., 0}, computed once for all the convs, and its last kw entries
+        const ggml_tensor * srt = ord->src[0];
+        const ggml_tensor * ar  = srt->op == GGML_OP_ARGSORT ? srt->src[0] : nullptr;
+        if (!ar || ar->op != GGML_OP_ARANGE || ggml_get_op_params_i32(srt, 0) != GGML_SORT_ORDER_DESC ||
+            ggml_get_op_params_f32(ar, 0) != 0.0f || ggml_get_op_params_f32(ar, 2) != 1.0f) {
+            return 0;
+        }
         const int64_t n_slots = ar->ne[0];
         kw                    = ord->ne[0];
-
-        // the slot order {n_slots - 1, ..., 0}, its last kw entries
-        if (win->op != GGML_OP_VIEW || sb->op != GGML_OP_SCALE || cs->op != GGML_OP_CPY || ord->op != GGML_OP_VIEW ||
-            sl->op != GGML_OP_VIEW || sr->op != GGML_OP_SET_ROWS || ggml_get_op_params_f32(ar, 0) != 0.0f ||
-            ggml_get_op_params_f32(ar, 2) != 1.0f || sb->src[0] != ar || ggml_get_op_params_f32(sb, 0) != -1.0f ||
-            ggml_get_op_params_f32(sb, 1) != (float) (n_slots - 1) || cs->src[0] != sb || cs->type != GGML_TYPE_I32 ||
-            ord->view_src != cs || ord->view_offs != (size_t) (n_slots - kw) * sizeof(int32_t) || kw < 1 ||
-            kw > n_slots || kw > Ts) {
+        if (ord->view_offs != (size_t) (n_slots - kw) * sizeof(int32_t) || kw < 1 || kw > n_slots || kw > Ts) {
             return 0;
         }
         // window w is x[Ts - (kw - 1) + w, +K - 1) of each channel
@@ -968,20 +965,14 @@ static int try_fuse_short_conv(ggml_backend_sycl_context & ctx, ggml_cgraph * cg
             sl->nb[0] != sizeof(float) || sl->ne[0] != K1 || sl->ne[1] != n_slots || sl->ne[2] != C || sl->ne[3] != S) {
             return 0;
         }
-        // the slot order is a constant the kernel does not need; the cast is its own src[1], so its uses are checked here
-        if (ggml_node_get_use_count(cgraph, k + 1) != 1 || ggml_node_get_use_count(cgraph, k + 2) != 1 ||
-            ggml_node_get_use_count(cgraph, k + 3) != 1 + (cs->src[1] == cs ? 1 : 0) ||
-            ggml_node_get_use_count(cgraph, k + 4) != 1) {
-            return 0;
-        }
         cell   = sl;
-        st_idx = k + 6;
+        st_idx = k + 3;
         slot_s = sl->nb[1] / sizeof(float);
         ch_s   = sl->nb[2] / sizeof(float);
         seq_s  = sl->nb[3] / sizeof(float);
         add_node(k);      // windows
-        add_node(k + 6);  // set_rows, the slots are a view of the state outside the group
-        k += 7;
+        add_node(k + 3);  // set_rows, the slots are a view of the state outside the group
+        k += 4;
     } else {
         const ggml_tensor * tail = cgraph->nodes[k];
         const ggml_tensor * cpy  = cgraph->nodes[k + 2];

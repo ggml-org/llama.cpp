@@ -351,6 +351,9 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
+    // the rollback slot order {n_rs_seq, ..., 0}, shared per graph by conv layers with the same state buffer type
+    std::map<ggml_backend_buffer_type_t, ggml_tensor *> slot_orders; // I32 [n_rs_seq + 1]
+
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
