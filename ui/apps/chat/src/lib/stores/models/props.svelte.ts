@@ -26,6 +26,7 @@ import type { ReasoningEffortLevel } from '#lib/types/index.ts';
 // into the stores, and going through it here would read a half-built module
 import { TTLCache } from '#lib/utils/cache-ttl.ts';
 import { detectThinkingSupport } from '#lib/utils/chat-template-thinking-detector.ts';
+import { untrack } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 
 /**
@@ -73,7 +74,7 @@ export class ModelPropsManager {
 
 		if (!modelId) return false;
 
-		if (!this.cache.get(modelId)) {
+		if (!this.cache.isFresh(modelId)) {
 			this.fetchModelProps(modelId);
 		}
 
@@ -109,7 +110,7 @@ export class ModelPropsManager {
 
 		if (!modelId) return false;
 
-		if (!this.cache.get(modelId)) {
+		if (!this.cache.isFresh(modelId)) {
 			this.fetchModelProps(modelId);
 		}
 
@@ -160,15 +161,26 @@ export class ModelPropsManager {
 	 * @returns Props data or null if fetch failed or model not loaded
 	 */
 	async fetchModelProps(modelId: string): Promise<ApiLlamaCppServerProps | null> {
-		const cached = this.cache.get(modelId);
-
-		if (cached) return cached;
+		if (this.cache.isFresh(modelId)) return this.cache.peek(modelId);
 
 		if (serverStore.isRouterMode && !this.host.isModelLoaded(modelId)) {
+			if (this.cache.peek(modelId)) {
+				// yield so getters read inside $derived do not mutate $state synchronously
+				await Promise.resolve();
+
+				if (
+					serverStore.isRouterMode &&
+					!this.host.isModelLoaded(modelId) &&
+					!this.cache.isFresh(modelId)
+				) {
+					this.invalidateModelProps(modelId);
+				}
+			}
+
 			return null;
 		}
 
-		const inFlight = this.fetching.get(modelId);
+		const inFlight = untrack(() => this.fetching.get(modelId));
 
 		if (inFlight) return inFlight;
 
@@ -195,7 +207,9 @@ export class ModelPropsManager {
 		const props = this.getModelProps(modelId);
 		const nCtx = props?.default_generation_settings?.n_ctx;
 
-		return typeof nCtx === 'number' ? nCtx : null;
+		if (typeof nCtx === 'number') return nCtx;
+
+		return !serverStore.isRouterMode ? serverStore.contextSize : null;
 	}
 
 	getModelModalities(modelId: string): ModelModalities | null {
@@ -209,7 +223,7 @@ export class ModelPropsManager {
 			return model.modalities;
 		}
 
-		const props = this.cache.get(modelId);
+		const props = this.cache.peek(modelId);
 
 		if (props?.modalities) {
 			return this.buildModalities(props.modalities);
@@ -235,7 +249,7 @@ export class ModelPropsManager {
 	}
 
 	getModelProps(modelId: string): ApiLlamaCppServerProps | null {
-		return this.cache.get(modelId);
+		return this.cache.peek(modelId);
 	}
 
 	/**
@@ -249,7 +263,7 @@ export class ModelPropsManager {
 		if (serverStore.isRouterMode) {
 			if (!modelId) return [];
 
-			if (!this.cache.get(modelId)) {
+			if (!this.cache.isFresh(modelId)) {
 				this.fetchModelProps(modelId);
 			}
 
@@ -276,8 +290,19 @@ export class ModelPropsManager {
 		];
 	}
 
+	/** Drop cached props for a model, e.g. when the router unloads it. */
+	invalidateModelProps(modelId: string): void {
+		if (this.cache.delete(modelId)) {
+			this.cacheVersion++;
+		}
+	}
+
 	isModelPropsFetching(modelId: string): boolean {
 		return this.fetching.has(modelId);
+	}
+
+	isModelPropsFresh(modelId: string): boolean {
+		return this.cache.isFresh(modelId);
 	}
 
 	modelSupportsAudio(modelId: string): boolean {

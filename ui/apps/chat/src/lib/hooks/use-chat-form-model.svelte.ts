@@ -12,6 +12,7 @@ import { conversationsStore, modelsStore, serverStore } from '#lib/stores/index.
 import type { DatabaseMessage } from '#lib/types/database.js';
 import { getConversationModel } from '#lib/utils/index.ts';
 import { getChatFormModelState } from '#lib/utils/model-selection.ts';
+import { untrack } from 'svelte';
 
 export function useChatFormModel() {
 	const isRouter = $derived(serverStore.isRouterMode);
@@ -57,14 +58,12 @@ export function useChatFormModel() {
 	let modelPropsVersion = $state(0); // Used to trigger reactivity after fetch
 
 	$effect(() => {
-		if (activeModelId) {
-			const cached = modelsStore.props.getModelProps(activeModelId);
-
-			if (!cached) {
-				modelsStore.props.fetchModelProps(activeModelId).then(() => {
+		if (activeModelId && !modelsStore.props.isModelPropsFresh(activeModelId)) {
+			untrack(() => {
+				void modelsStore.props.fetchModelProps(activeModelId).then(() => {
 					modelPropsVersion++;
 				});
-			}
+			});
 		}
 	});
 

@@ -778,6 +778,7 @@ export class ModelStatusManager {
 		// an instance killed while it downloads its files never sends the download result
 		if (status === ServerModelStatus.UNLOADED) {
 			this.downloadProgress.delete(model);
+			this.host.props.invalidateModelProps(model);
 			// the listing of a loaded model carries the context the server picked for it
 			void this.host.fetchRouterModels();
 		}

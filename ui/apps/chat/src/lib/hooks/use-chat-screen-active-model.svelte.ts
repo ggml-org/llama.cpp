@@ -10,6 +10,7 @@
 
 import { conversationsStore, modelsStore, serverStore } from '#lib/stores/index.ts';
 import { getConversationModel } from '#lib/utils/index.ts';
+import { untrack } from 'svelte';
 
 export function useChatScreenActiveModel() {
 	const isRouter = $derived(serverStore.isRouterMode);
@@ -21,14 +22,12 @@ export function useChatScreenActiveModel() {
 	let modelPropsVersion = $state(0);
 
 	$effect(() => {
-		if (activeModelId) {
-			const cached = modelsStore.props.getModelProps(activeModelId);
-
-			if (!cached) {
-				modelsStore.props.fetchModelProps(activeModelId).then(() => {
+		if (activeModelId && !modelsStore.props.isModelPropsFresh(activeModelId)) {
+			untrack(() => {
+				void modelsStore.props.fetchModelProps(activeModelId).then(() => {
 					modelPropsVersion++;
 				});
-			}
+			});
 		}
 	});
 
