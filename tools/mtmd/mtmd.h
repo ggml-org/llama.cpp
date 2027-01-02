@@ -275,6 +275,7 @@ MTMD_API llama_pos                  mtmd_input_chunk_get_n_pos       (const mtmd
 
 // in case you want to use custom logic to handle the chunk (i.e. KV cache management)
 // you can move the chunk ownership to your own code by copying it
+// the copy shares the image/audio data with the original, either one can be freed first
 // remember to free the chunk when you are done with it
 MTMD_API mtmd_input_chunk * mtmd_input_chunk_copy(const mtmd_input_chunk * chunk);
 MTMD_API void               mtmd_input_chunk_free(mtmd_input_chunk * chunk);
