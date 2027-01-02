@@ -2575,6 +2575,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(
+        {"--use-replayssm"},
+        "use input replay for Mamba-2 speculative rollback (experimental, default: disabled)",
+        [](common_params & params) {
+            params.use_replayssm = true;
+        }
+    ));
+    add_opt(common_arg(
         {"--act-type"}, "TYPE",
         string_format(
             "activation data type, bf16 is used only where the model and the devices support it, else f32\n"

@@ -80,6 +80,7 @@ public:
 
     // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
     bool rs_replay = false;
+    uint32_t mamba_capacity = 0; // pending inputs per sequence
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
@@ -126,7 +127,7 @@ public:
     std::vector<ggml_tensor *> s_l;
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
-    // rs_replay pending gdn inputs: k, v, and the gates then the betas
+    // rs_replay: GDN k, v, gates and betas, or Mamba-2 B, x and dt
     std::vector<ggml_tensor *> spk_l;
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
@@ -150,10 +151,11 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+                          const std::vector<uint32_t> & pending, llama_state_seq_flags flags) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
-    bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
+    bool state_read_data(llama_io_read_i & io, uint32_t cell_count, llama_state_seq_flags flags);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 };
