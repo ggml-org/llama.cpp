@@ -1827,6 +1827,7 @@ static void test_filters(testing & t) {
 
     test_template(t, "format with hex type",
         "{{ '%5x'|format(10) }}",
+        json::object(),
         "    a"
     );
 
