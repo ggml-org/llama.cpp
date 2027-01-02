@@ -2639,6 +2639,13 @@ static bool ggml_metal_buffer_data_span(const void * const * data, const size_t 
         }
     }
 
+    if (found) {
+        // newBufferWithBytesNoCopy needs a page-aligned pointer and length
+        const uintptr_t size_page = sysconf(_SC_PAGESIZE);
+        *min_data = *min_data / size_page * size_page;
+        *max_data = (*max_data + size_page - 1) / size_page * size_page;
+    }
+
     return found;
 }
 
@@ -2666,8 +2673,6 @@ void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor 
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
 
-        GGML_ASSERT(buf_src);
-
         id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
 
         {
@@ -2683,8 +2688,20 @@ void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor 
                 struct ggml_metal_buffer_id bid_dst = ggml_metal_buffer_get_id(tensor_buf, tensors[i]);
                 bid_dst.offs += offsets[i];
 
-                [encoder copyFromBuffer:buf_src
-                           sourceOffset:(uintptr_t) data[i] - min_data
+                id<MTLBuffer> buf_src_i  = buf_src;
+                size_t        offs_src_i = (uintptr_t) data[i] - min_data;
+                if (!buf_src) {
+                    // copy each range separately, the gaps between them may not be readable
+                    buf_src_i  = [[buf->dev->mtl_device newBufferWithBytes:data[i]
+                                                                    length:sizes[i]
+                                                                   options:MTLResourceStorageModeShared] autorelease];
+                    offs_src_i = 0;
+
+                    GGML_ASSERT(buf_src_i);
+                }
+
+                [encoder copyFromBuffer:buf_src_i
+                           sourceOffset:offs_src_i
                                toBuffer:bid_dst.metal
                       destinationOffset:bid_dst.offs
                                    size:sizes[i]];
