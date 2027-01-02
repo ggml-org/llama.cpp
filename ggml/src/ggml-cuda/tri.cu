@@ -9,33 +9,31 @@ static __global__ void tri_kernel(
         const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
         const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
         const int64_t nb0,  const int64_t nb1,  const int64_t nb2,  const int64_t nb3) {
-    const int64_t i3 = blockIdx.z;
-    const int64_t i2 = blockIdx.y;
     const int64_t i1 = blockIdx.x;
     const int64_t split_point = i1 + add_to_split;
 
     GGML_UNUSED_VARS(nb00, nb0);
 
-    if (i3 >= ne03 || i2 >= ne02 || i1 >= ne01) {
-        return;
-    }
+    for (int64_t i3 = blockIdx.z; i3 < ne03; i3 += gridDim.z) {
+        for (int64_t i2 = blockIdx.y; i2 < ne02; i2 += gridDim.y) {
+            const T * src_row = src + i1*nb01 + i2*nb02 + i3*nb03;
+            T       * dst_row = dst + i1*nb1  + i2*nb2  + i3*nb3;
 
-    const T * src_row = src + i1*nb01 + i2*nb02 + i3*nb03;
-    T       * dst_row = dst + i1*nb1  + i2*nb2  + i3*nb3;
-
-    if constexpr (prefix_keep) {
-        for (int64_t i0 = threadIdx.x; i0 < split_point; i0 += blockDim.x) {
-            dst_row[i0] = src_row[i0];
-        }
-        for (int64_t i0 = threadIdx.x + split_point; i0 < ne00; i0 += blockDim.x) {
-            dst_row[i0] = ggml_cuda_cast<T, float>(0.0f);
-        }
-    } else {
-        for (int64_t i0 = threadIdx.x; i0 < split_point; i0 += blockDim.x) {
-            dst_row[i0] = ggml_cuda_cast<T, float>(0.0f);
-        }
-        for (int64_t i0 = threadIdx.x + split_point; i0 < ne00; i0 += blockDim.x) {
-            dst_row[i0] = src_row[i0];
+            if constexpr (prefix_keep) {
+                for (int64_t i0 = threadIdx.x; i0 < split_point; i0 += blockDim.x) {
+                    dst_row[i0] = src_row[i0];
+                }
+                for (int64_t i0 = threadIdx.x + split_point; i0 < ne00; i0 += blockDim.x) {
+                    dst_row[i0] = ggml_cuda_cast<T, float>(0.0f);
+                }
+            } else {
+                for (int64_t i0 = threadIdx.x; i0 < split_point; i0 += blockDim.x) {
+                    dst_row[i0] = ggml_cuda_cast<T, float>(0.0f);
+                }
+                for (int64_t i0 = threadIdx.x + split_point; i0 < ne00; i0 += blockDim.x) {
+                    dst_row[i0] = src_row[i0];
+                }
+            }
         }
     }
 }
@@ -50,7 +48,7 @@ static void tri_cuda(
         cudaStream_t stream) {
 
     dim3 block_dims(CUDA_TRI_BLOCK_SIZE, 1, 1);
-    dim3 grid_dims(ne01, ne02, ne03);
+    dim3 grid_dims(ne01, std::min<int64_t>(ne02, 65535), std::min<int64_t>(ne03, 65535));
     const size_t type_size = sizeof(T);
 
     const int add_to_split = (ttype == GGML_TRI_TYPE_LOWER_DIAG || ttype == GGML_TRI_TYPE_UPPER) ? 1 : 0;
