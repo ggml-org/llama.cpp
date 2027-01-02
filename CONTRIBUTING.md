@@ -37,6 +37,7 @@ If you use AI tools, see [AGENTS.md](AGENTS.md).
     - provide [perplexity](https://github.com/ggml-org/llama.cpp/tree/master/tools/perplexity) comparisons to FP16/BF16 (whichever is the native precision) as well as to types of similar size
     - provide KL divergence data calculated vs. the FP16/BF16 (whichever is the native precision) version for both the new type as well as types of similar size
     - provide [performance data](https://github.com/ggml-org/llama.cpp/tree/master/tools/llama-bench) for the new type in comparison to types of similar size on pure CPU
+- For any fixes for numerical issues, demonstrate how it fixes a failure *on a real use case*. A synthetic benchmark is not enough unless the fix is simple and does not cause any performance regressions.
 - Consider allowing write access to your branch for faster reviews, as reviewers can push commits directly
 
 ### After submitting your PR
