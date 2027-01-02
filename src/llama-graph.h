@@ -697,7 +697,10 @@ public:
         ggml_tensor * rows = nullptr;       // I32 [n_kv*n_slices], null: view of stream `strm`
         uint32_t      strm = 0;
 
+        int64_t       n_kv    = 0;
         ggml_tensor * kq_mask = nullptr;    // [n_kv, n_batch/n_slices, 1, n_slices]
+        ggml_tensor * n_vis   = nullptr;    // F32 [n_batch], instead of the mask: each token sees the columns [0, n_vis)
+        bool          chunked = false;      // with n_vis: too large for one mask
 
         std::vector<ggml_tensor *> k_rot;
     };
@@ -722,6 +725,9 @@ public:
     const comp_input & get_lid() const { return inp_lid; } // the CSA plan and rows, its own F16 mask
 
     int64_t get_n_slices() const { return n_slices; }
+
+    // the indexer and the attention to its picks process at most this many [pools, tokens] elements at once
+    static constexpr int64_t n_chunk_max = INT64_C(1) << 26;
 
     std::unique_ptr<llm_graph_input_dsv4_raw> inp_raw;
 

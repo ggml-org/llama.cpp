@@ -1081,6 +1081,12 @@ static ggml_tensor * dsv4_build_mask(ggml_context * ctx, ggml_type type, int64_t
     return res;
 }
 
+// the pools that go through the indexer: their mask is large and is built on the device from the number of visible
+// pools of each token. All pools of V4.1, only the CSA pools of V4
+static bool dsv4_use_n_vis(const llama_kv_cache_dsv4_context * mctx, const llama_cparams & cparams, bool csa) {
+    return cparams.flash_attn && (csa || mctx->get_kv()->is_v41());
+}
+
 static void dsv4_build_comp_inputs(
         ggml_context * ctx,
         llm_graph_input_dsv4::comp_input & inp,
@@ -1088,7 +1094,8 @@ static void dsv4_build_comp_inputs(
         const llama_kv_cache_dsv4_context::read_info & ri,
         const char * name,
         ggml_type mask_type,
-        int64_t n_tokens) {
+        int64_t n_tokens,
+        bool use_n_vis) {
     const std::string pfx = std::string("dsv4_") + name;
 
     inp.state_pos  = dsv4_build_input(ctx, GGML_TYPE_I32, plan.state_pos.size(),  pfx + "_state_pos");
@@ -1100,7 +1107,14 @@ static void dsv4_build_comp_inputs(
     inp.strm = ri.strm;
     inp.rows = ri.view ? nullptr : dsv4_build_input(ctx, GGML_TYPE_I32, ri.n_kv*ri.n_slices, pfx + "_rows");
 
-    inp.kq_mask = dsv4_build_mask(ctx, mask_type, ri.n_kv, n_tokens, ri.n_slices, pfx + "_kq_mask");
+    inp.n_kv = ri.n_kv;
+    if (use_n_vis) {
+        inp.n_vis   = dsv4_build_input(ctx, GGML_TYPE_F32, n_tokens, pfx + "_n_vis");
+        // the reserve of a large context is chunked: below the size of a part, so that a batch in one piece fits in it
+        inp.chunked = ri.n_kv*n_tokens > llm_graph_input_dsv4::n_chunk_max/4*3 && ri.n_slices <= 16;
+    } else {
+        inp.kq_mask = dsv4_build_mask(ctx, mask_type, ri.n_kv, n_tokens, ri.n_slices, pfx + "_kq_mask");
+    }
 }
 
 static void dsv4_set_comp_inputs(
@@ -1117,6 +1131,11 @@ static void dsv4_set_comp_inputs(
     dsv4_set_i32(inp.write_pos,  plan.write_pos);
     dsv4_set_i32(inp.rows,       ri.rows);
     dsv4_set_comp_mask(inp.kq_mask, ri);
+    if (inp.n_vis && inp.n_vis->buffer) {
+        const std::vector<float> n_vis(ri.n_visible.begin(), ri.n_visible.end());
+        GGML_ASSERT(ggml_nelements(inp.n_vis) == (int64_t) n_vis.size());
+        ggml_backend_tensor_set(inp.n_vis, n_vis.data(), 0, n_vis.size()*sizeof(float));
+    }
 }
 
 static bool dsv4_can_reuse_1d(ggml_tensor * t, int64_t ne0) {
@@ -1127,7 +1146,8 @@ static bool dsv4_can_reuse_comp_input(
         const llm_graph_input_dsv4::comp_input & inp,
         const llama_kv_cache_dsv4_context::pool_plan & plan,
         const llama_kv_cache_dsv4_context::read_info & ri,
-        int64_t n_tokens) {
+        int64_t n_tokens,
+        bool use_n_vis) {
     bool res = true;
     res &= dsv4_can_reuse_1d(inp.state_pos,  plan.state_pos.size());
     res &= dsv4_can_reuse_1d(inp.read_idxs,  plan.read_idxs.size());
@@ -1138,6 +1158,9 @@ static bool dsv4_can_reuse_comp_input(
         return false;
     }
     res &= ri.view ? inp.strm == ri.strm : inp.rows->ne[0] == ri.n_kv*ri.n_slices;
+    if (use_n_vis) {
+        return res && inp.n_vis && inp.n_vis->ne[0] == n_tokens && inp.n_kv == ri.n_kv;
+    }
     res &= inp.kq_mask != nullptr &&
            inp.kq_mask->ne[0] == ri.n_kv &&
            inp.kq_mask->ne[1] == n_tokens/ri.n_slices &&
@@ -1230,8 +1253,10 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
 
     res &= inp_raw->can_reuse(params);
 
-    res &= dsv4_can_reuse_comp_input(inp_csa, mctx->get_plan_csa(params.ubatch), mctx->get_read_csa(params.ubatch), n_tokens);
-    res &= dsv4_can_reuse_comp_input(inp_hca, mctx->get_plan_hca(params.ubatch), mctx->get_read_hca(params.ubatch), n_tokens);
+    res &= dsv4_can_reuse_comp_input(inp_csa, mctx->get_plan_csa(params.ubatch), mctx->get_read_csa(params.ubatch), n_tokens,
+            dsv4_use_n_vis(mctx, params.cparams, true));
+    res &= dsv4_can_reuse_comp_input(inp_hca, mctx->get_plan_hca(params.ubatch), mctx->get_read_hca(params.ubatch), n_tokens,
+            dsv4_use_n_vis(mctx, params.cparams, false));
 
     return res;
 }
@@ -4467,8 +4492,10 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     const auto & plan_csa = mctx_cur->get_plan_csa(ubatch);
     const auto & read_csa = mctx_cur->get_read_csa(ubatch);
 
-    dsv4_build_comp_inputs(ctx0, inp->inp_csa, plan_csa, read_csa, "csa", type_fa, ubatch.n_tokens);
-    dsv4_build_comp_inputs(ctx0, inp->inp_hca, mctx_cur->get_plan_hca(ubatch), mctx_cur->get_read_hca(ubatch), "hca", type_fa, ubatch.n_tokens);
+    dsv4_build_comp_inputs(ctx0, inp->inp_csa, plan_csa, read_csa, "csa", type_fa, ubatch.n_tokens,
+            dsv4_use_n_vis(mctx_cur, cparams, true));
+    dsv4_build_comp_inputs(ctx0, inp->inp_hca, mctx_cur->get_plan_hca(ubatch), mctx_cur->get_read_hca(ubatch), "hca", type_fa, ubatch.n_tokens,
+            dsv4_use_n_vis(mctx_cur, cparams, false));
 
     // the lightning indexer wants an F16 mask
     inp->inp_lid = inp->inp_csa;

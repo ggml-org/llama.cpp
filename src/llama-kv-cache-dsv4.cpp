@@ -452,6 +452,10 @@ llama_kv_cache_dsv4::comp_type llama_kv_cache_dsv4::get_type_hca() const {
     return res;
 }
 
+bool llama_kv_cache_dsv4::is_out_of_window(llama_pos p, llama_pos p_min) const {
+    return p < p_min && llama_hparams::is_masked_swa(n_swa, hparams_raw.swa_type, p, p_min);
+}
+
 uint32_t llama_kv_cache_dsv4::get_span() const {
     uint32_t span = std::max<uint32_t>(1, n_swa);
     for (const comp_type & t : { get_type_csa(), get_type_hca() }) {
@@ -1411,6 +1415,11 @@ void llama_kv_cache_dsv4_context::build_reads() {
             size_t n_max = 0;
             for (int64_t s = 0; s < n_slices; ++s) {
                 dsv4_seq_rows(swa, slice_seq[s], lists[s]);
+                // only the cells in the window of some token: the cache keeps older ones until it needs their place
+                const llama_pos p_min = *std::min_element(ubatch.pos + s*n_tps, ubatch.pos + (s + 1)*n_tps);
+                lists[s].erase(std::remove_if(lists[s].begin(), lists[s].end(), [&](const auto & x) {
+                    return kv->is_out_of_window(x.first, p_min);
+                }), lists[s].end());
                 // cell order, as a view of the cache reads them
                 std::sort(lists[s].begin(), lists[s].end(), [](const auto & x, const auto & y) { return x.second < y.second; });
                 n_max = std::max(n_max, lists[s].size());

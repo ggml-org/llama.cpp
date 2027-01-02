@@ -155,8 +155,13 @@ public:
     // reads are views of the streams of the slices, else rows of a unified stream shared by several sequences
     bool get_reads_view() const { return !unified || n_seq_max == 1; }
 
+    bool is_v41() const { return v41; }
+
     // how far back from a position the window must reach for the next token: attention window or pool members
     uint32_t get_span() const;
+
+    // true if no token at a position >= p_min attends to the window cell at position p
+    bool is_out_of_window(llama_pos p, llama_pos p_min) const;
 
     // V4.1 prefill pruning: the layers after get_prune_layer() skip the tokens of a batch that are get_prune_keep()
     // or more positions before the sequence's first output, so their raw K is not written there. -1 = no pruning
