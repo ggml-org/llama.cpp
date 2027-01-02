@@ -3162,6 +3162,9 @@ static inline uint32_t (*stage_act_scales_to_l1d(
 #define HMX_INT_FIN_ROW_NONE(acc_qf, row_idx, bias_base, bias_rb, c) \
     Q6_Vsf_equals_Vqf32(acc_qf)
 
+#define HMX_INT_FIN_ROW_QF32(acc_qf, row_idx, bias_base, bias_rb, c) \
+    (acc_qf)
+
 #define HMX_INT_FIN_ROW_F16(acc_qf, row_idx, bias_base, bias_rb, c) \
     Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf((acc_qf), hmx_load_bias_f32_32_f16((bias_base) + (row_idx) * (bias_rb), (c))))
 
@@ -3172,49 +3175,51 @@ static inline uint32_t (*stage_act_scales_to_l1d(
 #define HMX_INT_BIAS_ROW_f16(bias, off)  ((const uint8_t *) (bias) + (off))
 #define HMX_INT_BIAS_ROW_f32(bias, off)  ((const uint8_t *) (bias) + (off))
 
-static inline HVX_Vector hmx_pack_f32_to_f16_bias_f16(
-        HVX_Vector v_lo, HVX_Vector v_hi, const uint8_t * bias_row, size_t c) {
-    const HVX_VectorPair vp_b = hmx_load_bias_f32_64_f16(bias_row, c);
-    return hvx_vec_f32_to_f16_clamped(
-            hvx_vec_add_f32_f32(v_lo, Q6_V_lo_W(vp_b)),
-            hvx_vec_add_f32_f32(v_hi, Q6_V_hi_W(vp_b)));
+static inline HVX_Vector hmx_pack_qf32_to_f16_bias_f16(
+        HVX_Vector q_lo, HVX_Vector q_hi, const uint8_t * bias_row, size_t c) {
+    const HVX_Vector     v_one_f16 = hvx_vec_splat_f16(1.0f);
+    const HVX_VectorPair vp_b      = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(hvx_vmemu((const __fp16 *) bias_row + c)), v_one_f16);
+    return hvx_vec_qf32_to_f16_clamped(
+            Q6_Vqf32_vadd_Vqf32Vqf32(q_lo, Q6_V_lo_W(vp_b)),
+            Q6_Vqf32_vadd_Vqf32Vqf32(q_hi, Q6_V_hi_W(vp_b)));
 }
 
-static inline HVX_Vector hmx_pack_f32_to_f16_bias_f32(
-        HVX_Vector v_lo, HVX_Vector v_hi, const uint8_t * bias_row, size_t c) {
-    return hvx_vec_f32_to_f16_clamped(
-            hvx_vec_add_f32_f32(v_lo, hmx_load_bias_f32_32_f32(bias_row, c)),
-            hvx_vec_add_f32_f32(v_hi, hmx_load_bias_f32_32_f32(bias_row, c + 32)));
+static inline HVX_Vector hmx_pack_qf32_to_f16_bias_f32(
+        HVX_Vector q_lo, HVX_Vector q_hi, const uint8_t * bias_row, size_t c) {
+    return hvx_vec_qf32_to_f16_clamped(
+            Q6_Vqf32_vadd_Vqf32Vsf(q_lo, hmx_load_bias_f32_32_f32(bias_row, c)),
+            Q6_Vqf32_vadd_Vqf32Vsf(q_hi, hmx_load_bias_f32_32_f32(bias_row, c + 32)));
 }
 
-static inline HVX_Vector hmx_pack_f32_to_f16_tail_bias_f16(
-        HVX_Vector v_lo, HVX_Vector v_hi, const uint8_t * bias_row, size_t c, size_t valid_c) {
-    const HVX_VectorPair vp_b = hmx_load_bias_f32_64_f16(bias_row, c);
-    const HVX_Vector     s0   = hvx_vec_add_f32_f32(v_lo, Q6_V_lo_W(vp_b));
-    const HVX_Vector     s1   = (valid_c > 32) ? hvx_vec_add_f32_f32(v_hi, Q6_V_hi_W(vp_b)) : Q6_V_vzero();
-    return hvx_vec_f32_to_f16_clamped(s0, s1);
+static inline HVX_Vector hmx_pack_qf32_to_f16_tail_bias_f16(
+        HVX_Vector q_lo, HVX_Vector q_hi, const uint8_t * bias_row, size_t c, size_t valid_c) {
+    const HVX_Vector     v_one_f16 = hvx_vec_splat_f16(1.0f);
+    const HVX_VectorPair vp_b      = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(hvx_vmemu((const __fp16 *) bias_row + c)), v_one_f16);
+    const HVX_Vector     s0        = Q6_Vqf32_vadd_Vqf32Vqf32(q_lo, Q6_V_lo_W(vp_b));
+    const HVX_Vector     s1        = (valid_c > 32) ? Q6_Vqf32_vadd_Vqf32Vqf32(q_hi, Q6_V_hi_W(vp_b)) : Q6_V_vzero();
+    return hvx_vec_qf32_to_f16_clamped(s0, s1);
 }
 
-static inline HVX_Vector hmx_pack_f32_to_f16_tail_bias_f32(
-        HVX_Vector v_lo, HVX_Vector v_hi, const uint8_t * bias_row, size_t c, size_t valid_c) {
-    const HVX_Vector s0 = hvx_vec_add_f32_f32(v_lo, hmx_load_bias_f32_32_f32(bias_row, c));
-    const HVX_Vector s1 = (valid_c > 32) ? hvx_vec_add_f32_f32(v_hi, hmx_load_bias_f32_32_f32(bias_row, c + 32)) : Q6_V_vzero();
-    return hvx_vec_f32_to_f16_clamped(s0, s1);
+static inline HVX_Vector hmx_pack_qf32_to_f16_tail_bias_f32(
+        HVX_Vector q_lo, HVX_Vector q_hi, const uint8_t * bias_row, size_t c, size_t valid_c) {
+    const HVX_Vector s0 = Q6_Vqf32_vadd_Vqf32Vsf(q_lo, hmx_load_bias_f32_32_f32(bias_row, c));
+    const HVX_Vector s1 = (valid_c > 32) ? Q6_Vqf32_vadd_Vqf32Vsf(q_hi, hmx_load_bias_f32_32_f32(bias_row, c + 32)) : Q6_V_vzero();
+    return hvx_vec_qf32_to_f16_clamped(s0, s1);
 }
 
-#define HMX_INT_PACK_FP16_ROW_none(v_lo, v_hi, bias_base, bias_rb, row_idx, c) \
-    hvx_vec_f32_to_f16_clamped((v_lo), (v_hi))
-#define HMX_INT_PACK_FP16_ROW_f16(v_lo, v_hi, bias_base, bias_rb, row_idx, c) \
-    hmx_pack_f32_to_f16_bias_f16((v_lo), (v_hi), (bias_base) + (row_idx) * (bias_rb), (c))
-#define HMX_INT_PACK_FP16_ROW_f32(v_lo, v_hi, bias_base, bias_rb, row_idx, c) \
-    hmx_pack_f32_to_f16_bias_f32((v_lo), (v_hi), (bias_base) + (row_idx) * (bias_rb), (c))
+#define HMX_INT_PACK_FP16_ROW_none(q_lo, q_hi, bias_base, bias_rb, row_idx, c) \
+    hvx_vec_qf32_to_f16_clamped((q_lo), (q_hi))
+#define HMX_INT_PACK_FP16_ROW_f16(q_lo, q_hi, bias_base, bias_rb, row_idx, c) \
+    hmx_pack_qf32_to_f16_bias_f16((q_lo), (q_hi), (bias_base) + (row_idx) * (bias_rb), (c))
+#define HMX_INT_PACK_FP16_ROW_f32(q_lo, q_hi, bias_base, bias_rb, row_idx, c) \
+    hmx_pack_qf32_to_f16_bias_f32((q_lo), (q_hi), (bias_base) + (row_idx) * (bias_rb), (c))
 
-#define HMX_INT_PACK_FP16_TAIL_none(v_lo, v_hi, bias_base, bias_rb, row_idx, c, valid_c) \
-    hvx_vec_f32_to_f16_clamped((v_lo), (v_hi))
-#define HMX_INT_PACK_FP16_TAIL_f16(v_lo, v_hi, bias_base, bias_rb, row_idx, c, valid_c) \
-    hmx_pack_f32_to_f16_tail_bias_f16((v_lo), (v_hi), (bias_base) + (row_idx) * (bias_rb), (c), (valid_c))
-#define HMX_INT_PACK_FP16_TAIL_f32(v_lo, v_hi, bias_base, bias_rb, row_idx, c, valid_c) \
-    hmx_pack_f32_to_f16_tail_bias_f32((v_lo), (v_hi), (bias_base) + (row_idx) * (bias_rb), (c), (valid_c))
+#define HMX_INT_PACK_FP16_TAIL_none(q_lo, q_hi, bias_base, bias_rb, row_idx, c, valid_c) \
+    hvx_vec_qf32_to_f16_clamped((q_lo), (q_hi))
+#define HMX_INT_PACK_FP16_TAIL_f16(q_lo, q_hi, bias_base, bias_rb, row_idx, c, valid_c) \
+    hmx_pack_qf32_to_f16_tail_bias_f16((q_lo), (q_hi), (bias_base) + (row_idx) * (bias_rb), (c), (valid_c))
+#define HMX_INT_PACK_FP16_TAIL_f32(q_lo, q_hi, bias_base, bias_rb, row_idx, c, valid_c) \
+    hmx_pack_qf32_to_f16_tail_bias_f32((q_lo), (q_hi), (bias_base) + (row_idx) * (bias_rb), (c), (valid_c))
 
 #define DEFINE_W8A8_EVAL_TILE_QUAD(SFX, FIN_ROW)                                                                                            \
 static inline void w8a8_sm_eval_tile_quad_1g_##SFX(                                                                                         \
@@ -3443,6 +3448,7 @@ static inline void w8a8_sm_eval_tile_quad_chunked_##SFX(                        
 }
 
 DEFINE_W8A8_EVAL_TILE_QUAD(none, HMX_INT_FIN_ROW_NONE)
+DEFINE_W8A8_EVAL_TILE_QUAD(qf32, HMX_INT_FIN_ROW_QF32)
 DEFINE_W8A8_EVAL_TILE_QUAD(f16,  HMX_INT_FIN_ROW_F16)
 DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
 
@@ -3604,9 +3610,9 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
     for (size_t c = 0; c < limit_c_aligned; c += 64) {                                                              \
         HVX_Vector v0_lo, v1_lo, v2_lo, v3_lo;                                                                      \
         HVX_Vector v0_hi, v1_hi, v2_hi, v3_hi;                                                                      \
-        w8a8_sm_eval_tile_quad_1g_none(tile_base, dw_base, c, da, NULL, 0, n_rows, r, true,                         \
+        w8a8_sm_eval_tile_quad_1g_qf32(tile_base, dw_base, c, da, NULL, 0, n_rows, r, true,                         \
                                        &v0_lo, &v1_lo, &v2_lo, &v3_lo);                                             \
-        w8a8_sm_eval_tile_quad_1g_none(tile_base, dw_base, c + 32, da, NULL, 0, n_rows, r, true,                    \
+        w8a8_sm_eval_tile_quad_1g_qf32(tile_base, dw_base, c + 32, da, NULL, 0, n_rows, r, true,                    \
                                        &v0_hi, &v1_hi, &v2_hi, &v3_hi);                                             \
         HMX_INT_STORE_VEC_##STORE_MODE(out_row0 + c + 0 * dst_stride,                                               \
                                        HMX_INT_PACK_FP16_ROW_##SFX(v0_lo, v0_hi, bias_row0, bias_row_bytes, 0, c)); \
@@ -3627,9 +3633,9 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
         for (size_t c = 0; c < limit_c_aligned; c += 64) {                                                         \
             HVX_Vector v0_lo, v1_lo = Q6_V_vzero(), v2_lo = Q6_V_vzero(), v3_lo = Q6_V_vzero();                    \
             HVX_Vector v0_hi, v1_hi = Q6_V_vzero(), v2_hi = Q6_V_vzero(), v3_hi = Q6_V_vzero();                    \
-            w8a8_sm_eval_tile_quad_1g_none(tile_base, dw_base, c, da, NULL, 0, n_rows, r, false,                   \
+            w8a8_sm_eval_tile_quad_1g_qf32(tile_base, dw_base, c, da, NULL, 0, n_rows, r, false,                   \
                                            &v0_lo, &v1_lo, &v2_lo, &v3_lo);                                        \
-            w8a8_sm_eval_tile_quad_1g_none(tile_base, dw_base, c + 32, da, NULL, 0, n_rows, r, false,              \
+            w8a8_sm_eval_tile_quad_1g_qf32(tile_base, dw_base, c + 32, da, NULL, 0, n_rows, r, false,              \
                                            &v0_hi, &v1_hi, &v2_hi, &v3_hi);                                        \
             hvx_vmemu(out_row0 + c + 0 * dst_stride) =                                                             \
                 HMX_INT_PACK_FP16_ROW_##SFX(v0_lo, v0_hi, bias_row0, bias_row_bytes, 0, c);                        \
@@ -3653,10 +3659,10 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
         const size_t valid_bytes = valid_c * sizeof(__fp16);                                                       \
         HVX_Vector v0_lo, v1_lo = Q6_V_vzero(), v2_lo = Q6_V_vzero(), v3_lo = Q6_V_vzero();                        \
         HVX_Vector v0_hi = Q6_V_vzero(), v1_hi = Q6_V_vzero(), v2_hi = Q6_V_vzero(), v3_hi = Q6_V_vzero();         \
-        w8a8_sm_eval_tile_quad_1g_none(tile_base, dw_base, c, da, NULL, 0, n_rows, r, false,                       \
+        w8a8_sm_eval_tile_quad_1g_qf32(tile_base, dw_base, c, da, NULL, 0, n_rows, r, false,                       \
                                        &v0_lo, &v1_lo, &v2_lo, &v3_lo);                                            \
         if (valid_c > 32) {                                                                                        \
-            w8a8_sm_eval_tile_quad_1g_none(tile_base, dw_base, c + 32, da, NULL, 0, n_rows, r, false,              \
+            w8a8_sm_eval_tile_quad_1g_qf32(tile_base, dw_base, c + 32, da, NULL, 0, n_rows, r, false,              \
                                            &v0_hi, &v1_hi, &v2_hi, &v3_hi);                                        \
         }                                                                                                          \
         hvx_vec_store_u(out_row0 + c + 0 * dst_stride, valid_bytes,                                                \
@@ -3679,9 +3685,9 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
     for (size_t c = 0; c < limit_c_aligned; c += 64) {                                                             \
         HVX_Vector v0_lo, v1_lo, v2_lo, v3_lo;                                                                     \
         HVX_Vector v0_hi, v1_hi, v2_hi, v3_hi;                                                                     \
-        w8a8_sm_eval_tile_quad_2g_none(tile_base0, tile_base1, dw_base, c, da0, da1, NULL, 0, n_rows, r, true,     \
+        w8a8_sm_eval_tile_quad_2g_qf32(tile_base0, tile_base1, dw_base, c, da0, da1, NULL, 0, n_rows, r, true,     \
                                        &v0_lo, &v1_lo, &v2_lo, &v3_lo);                                            \
-        w8a8_sm_eval_tile_quad_2g_none(tile_base0, tile_base1, dw_base, c + 32, da0, da1, NULL, 0, n_rows, r, true,\
+        w8a8_sm_eval_tile_quad_2g_qf32(tile_base0, tile_base1, dw_base, c + 32, da0, da1, NULL, 0, n_rows, r, true,\
                                        &v0_hi, &v1_hi, &v2_hi, &v3_hi);                                            \
         HMX_INT_STORE_VEC_##STORE_MODE(out_row0 + c + 0 * dst_stride,                                              \
                                        HMX_INT_PACK_FP16_ROW_##SFX(v0_lo, v0_hi, bias_row0, bias_row_bytes, 0, c));\
@@ -3702,9 +3708,9 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
         for (size_t c = 0; c < limit_c_aligned; c += 64) {                                                         \
             HVX_Vector v0_lo, v1_lo = Q6_V_vzero(), v2_lo = Q6_V_vzero(), v3_lo = Q6_V_vzero();                    \
             HVX_Vector v0_hi, v1_hi = Q6_V_vzero(), v2_hi = Q6_V_vzero(), v3_hi = Q6_V_vzero();                    \
-            w8a8_sm_eval_tile_quad_2g_none(tile_base0, tile_base1, dw_base, c, da0, da1, NULL, 0, n_rows, r, false,\
+            w8a8_sm_eval_tile_quad_2g_qf32(tile_base0, tile_base1, dw_base, c, da0, da1, NULL, 0, n_rows, r, false,\
                                            &v0_lo, &v1_lo, &v2_lo, &v3_lo);                                        \
-            w8a8_sm_eval_tile_quad_2g_none(tile_base0, tile_base1, dw_base, c + 32, da0, da1, NULL, 0, n_rows, r,  \
+            w8a8_sm_eval_tile_quad_2g_qf32(tile_base0, tile_base1, dw_base, c + 32, da0, da1, NULL, 0, n_rows, r,  \
                                            false, &v0_hi, &v1_hi, &v2_hi, &v3_hi);                                 \
             hvx_vmemu(out_row0 + c + 0 * dst_stride) =                                                             \
                 HMX_INT_PACK_FP16_ROW_##SFX(v0_lo, v0_hi, bias_row0, bias_row_bytes, 0, c);                        \
@@ -3728,10 +3734,10 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
         const size_t valid_bytes = valid_c * sizeof(__fp16);                                                       \
         HVX_Vector v0_lo, v1_lo = Q6_V_vzero(), v2_lo = Q6_V_vzero(), v3_lo = Q6_V_vzero();                        \
         HVX_Vector v0_hi = Q6_V_vzero(), v1_hi = Q6_V_vzero(), v2_hi = Q6_V_vzero(), v3_hi = Q6_V_vzero();         \
-        w8a8_sm_eval_tile_quad_2g_none(tile_base0, tile_base1, dw_base, c, da0, da1, NULL, 0, n_rows, r, false,    \
+        w8a8_sm_eval_tile_quad_2g_qf32(tile_base0, tile_base1, dw_base, c, da0, da1, NULL, 0, n_rows, r, false,    \
                                        &v0_lo, &v1_lo, &v2_lo, &v3_lo);                                            \
         if (valid_c > 32) {                                                                                        \
-            w8a8_sm_eval_tile_quad_2g_none(tile_base0, tile_base1, dw_base, c + 32, da0, da1, NULL, 0, n_rows, r,  \
+            w8a8_sm_eval_tile_quad_2g_qf32(tile_base0, tile_base1, dw_base, c + 32, da0, da1, NULL, 0, n_rows, r,  \
                                            false, &v0_hi, &v1_hi, &v2_hi, &v3_hi);                                 \
         }                                                                                                          \
         hvx_vec_store_u(out_row0 + c + 0 * dst_stride, valid_bytes,                                                \
@@ -3754,9 +3760,9 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
     for (size_t c = 0; c < limit_c_aligned; c += 64) {                                                                 \
         HVX_Vector v0_lo, v1_lo, v2_lo, v3_lo;                                                                         \
         HVX_Vector v0_hi, v1_hi, v2_hi, v3_hi;                                                                         \
-        w8a8_sm_eval_tile_quad_ng_none(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,              \
+        w8a8_sm_eval_tile_quad_ng_qf32(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,              \
                                        NULL, c, 0, n_rows, r, true, &v0_lo, &v1_lo, &v2_lo, &v3_lo);                   \
-        w8a8_sm_eval_tile_quad_ng_none(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,              \
+        w8a8_sm_eval_tile_quad_ng_qf32(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,              \
                                        NULL, c + 32, 0, n_rows, r, true, &v0_hi, &v1_hi, &v2_hi, &v3_hi);              \
         HMX_INT_STORE_VEC_##STORE_MODE(out_row_base + c + 0 * dst_stride,                                              \
                                        HMX_INT_PACK_FP16_ROW_##SFX(v0_lo, v0_hi, bias_row_base, bias_row_bytes, 0, c));\
@@ -3777,9 +3783,9 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
         for (size_t c = 0; c < limit_c_aligned; c += 64) {                                                             \
             HVX_Vector v0_lo, v1_lo = Q6_V_vzero(), v2_lo = Q6_V_vzero(), v3_lo = Q6_V_vzero();                        \
             HVX_Vector v0_hi, v1_hi = Q6_V_vzero(), v2_hi = Q6_V_vzero(), v3_hi = Q6_V_vzero();                        \
-            w8a8_sm_eval_tile_quad_ng_none(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,          \
+            w8a8_sm_eval_tile_quad_ng_qf32(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,          \
                                            NULL, c, 0, n_rows, r, false, &v0_lo, &v1_lo, &v2_lo, &v3_lo);              \
-            w8a8_sm_eval_tile_quad_ng_none(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,          \
+            w8a8_sm_eval_tile_quad_ng_qf32(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,          \
                                            NULL, c + 32, 0, n_rows, r, false, &v0_hi, &v1_hi, &v2_hi, &v3_hi);         \
             hvx_vmemu(out_row_base + c + 0 * dst_stride) =                                                             \
                 HMX_INT_PACK_FP16_ROW_##SFX(v0_lo, v0_hi, bias_row_base, bias_row_bytes, 0, c);                        \
@@ -3803,10 +3809,10 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
         const size_t valid_bytes = valid_c * sizeof(__fp16);                                                           \
         HVX_Vector v0_lo, v1_lo = Q6_V_vzero(), v2_lo = Q6_V_vzero(), v3_lo = Q6_V_vzero();                            \
         HVX_Vector v0_hi = Q6_V_vzero(), v1_hi = Q6_V_vzero(), v2_hi = Q6_V_vzero(), v3_hi = Q6_V_vzero();             \
-        w8a8_sm_eval_tile_quad_ng_none(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,              \
+        w8a8_sm_eval_tile_quad_ng_qf32(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,              \
                                        NULL, c, 0, n_rows, r, false, &v0_lo, &v1_lo, &v2_lo, &v3_lo);                  \
         if (valid_c > 32) {                                                                                            \
-            w8a8_sm_eval_tile_quad_ng_none(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,          \
+            w8a8_sm_eval_tile_quad_ng_qf32(tile_base, dw_base, group_stride, n_groups, da_quad_base, sign_80,          \
                                            NULL, c + 32, 0, n_rows, r, false, &v0_hi, &v1_hi, &v2_hi, &v3_hi);         \
         }                                                                                                              \
         hvx_vec_store_u(out_row_base + c + 0 * dst_stride, valid_bytes,                                                \
@@ -3829,10 +3835,10 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
     for (size_t c = 0; c < limit_c_aligned; c += 64) {                                                                 \
         HVX_Vector v0_lo, v1_lo, v2_lo, v3_lo;                                                                         \
         HVX_Vector v0_hi, v1_hi, v2_hi, v3_hi;                                                                         \
-        w8a8_sm_eval_tile_quad_chunked_none(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,             \
+        w8a8_sm_eval_tile_quad_chunked_qf32(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,             \
                                             n_groups, lane, da_ptr, sign_80, NULL, c, 0, n_rows, r, true,              \
                                             &v0_lo, &v1_lo, &v2_lo, &v3_lo);                                           \
-        w8a8_sm_eval_tile_quad_chunked_none(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,             \
+        w8a8_sm_eval_tile_quad_chunked_qf32(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,             \
                                             n_groups, lane, da_ptr, sign_80, NULL, c + 32, 0, n_rows, r, true,         \
                                             &v0_hi, &v1_hi, &v2_hi, &v3_hi);                                           \
         HMX_INT_STORE_VEC_##STORE_MODE(out_row_base + c + 0 * dst_stride,                                              \
@@ -3854,10 +3860,10 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
         for (size_t c = 0; c < limit_c_aligned; c += 64) {                                                             \
             HVX_Vector v0_lo, v1_lo = Q6_V_vzero(), v2_lo = Q6_V_vzero(), v3_lo = Q6_V_vzero();                        \
             HVX_Vector v0_hi, v1_hi = Q6_V_vzero(), v2_hi = Q6_V_vzero(), v3_hi = Q6_V_vzero();                        \
-            w8a8_sm_eval_tile_quad_chunked_none(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,         \
+            w8a8_sm_eval_tile_quad_chunked_qf32(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,         \
                                                 n_groups, lane, da_ptr, sign_80, NULL, c, 0, n_rows, r, false,         \
                                                 &v0_lo, &v1_lo, &v2_lo, &v3_lo);                                       \
-            w8a8_sm_eval_tile_quad_chunked_none(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,         \
+            w8a8_sm_eval_tile_quad_chunked_qf32(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,         \
                                                 n_groups, lane, da_ptr, sign_80, NULL, c + 32, 0, n_rows, r, false,    \
                                                 &v0_hi, &v1_hi, &v2_hi, &v3_hi);                                       \
             hvx_vmemu(out_row_base + c + 0 * dst_stride) =                                                             \
@@ -3882,11 +3888,11 @@ DEFINE_W8A8_EVAL_TILE_QUAD(f32,  HMX_INT_FIN_ROW_F32)
         const size_t valid_bytes = valid_c * sizeof(__fp16);                                                           \
         HVX_Vector v0_lo, v1_lo = Q6_V_vzero(), v2_lo = Q6_V_vzero(), v3_lo = Q6_V_vzero();                            \
         HVX_Vector v0_hi = Q6_V_vzero(), v1_hi = Q6_V_vzero(), v2_hi = Q6_V_vzero(), v3_hi = Q6_V_vzero();             \
-        w8a8_sm_eval_tile_quad_chunked_none(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,             \
+        w8a8_sm_eval_tile_quad_chunked_qf32(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,             \
                                             n_groups, lane, da_ptr, sign_80, NULL, c, 0, n_rows, r, false,             \
                                             &v0_lo, &v1_lo, &v2_lo, &v3_lo);                                           \
         if (valid_c > 32) {                                                                                            \
-            w8a8_sm_eval_tile_quad_chunked_none(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,         \
+            w8a8_sm_eval_tile_quad_chunked_qf32(tile_base, dw_base, act_scales_blk_base, group_stride, mc_pad,         \
                                                 n_groups, lane, da_ptr, sign_80, NULL, c + 32, 0, n_rows, r, false,    \
                                                 &v0_hi, &v1_hi, &v2_hi, &v3_hi);                                       \
         }                                                                                                              \
