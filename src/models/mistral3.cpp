@@ -8,6 +8,16 @@ void llama_model_mistral3::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_REALTIME_DELAY_TOKENS, hparams.n_tokens_delay, false);
 
+    if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false) && hparams.n_swa > 0) {
+        if (hparams.n_swa > INT32_MAX) {
+            throw std::runtime_error("mistral3: sliding window exceeds the supported position range");
+        }
+        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+        hparams.set_swa_pattern(0);
+        hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+        hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+    }
+
     hparams.f_attn_temp_offset = 0.0f;
 
     // TODO: maybe add n_attn_temp_floor_scale as a separate KV?
@@ -122,10 +132,15 @@ public:
 };
 
 std::unique_ptr<llm_graph_context> llama_model_mistral3::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(params);
+    if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
+        return std::make_unique<graph<true>>(params);
+    } else {
+        return std::make_unique<graph<false>>(params);
+    }
 }
 
-llama_model_mistral3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+template <bool iswa>
+llama_model_mistral3::graph<iswa>::graph(const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -145,7 +160,14 @@ llama_model_mistral3::graph::graph(const llm_graph_params & params) : llm_graph_
         inp_attn_scale = build_inp_attn_scale();
     }
 
-    auto * inp_attn = build_attn_inp_kv();
+    using inp_attn_type = std::conditional_t<iswa, llm_graph_input_attn_kv_iswa, llm_graph_input_attn_kv>;
+    inp_attn_type * inp_attn = nullptr;
+
+    if constexpr (iswa) {
+        inp_attn = build_attn_inp_kv_iswa();
+    } else {
+        inp_attn = build_attn_inp_kv();
+    }
 
     // (optional) time conditioning of the ada rms norm
     ggml_tensor * t_cond = nullptr;
