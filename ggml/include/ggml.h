@@ -524,6 +524,7 @@ extern "C" {
         struct ggml_backend_buffer * buffer;
 
         int64_t ne[GGML_MAX_DIMS]; // number of elements
+        // TODO: consider uint64_t instead of size_t for sizes/offsets/strides, ref: https://github.com/ggml-org/llama.cpp/pull/32498 [TAG_GGML_VERSION_MAJOR_UPDATE]
         size_t  nb[GGML_MAX_DIMS]; // stride in bytes:
                                    // nb[0] = ggml_type_size(type)
                                    // nb[1] = nb[0]   * (ne[0] / ggml_blck_size(type)) + padding
