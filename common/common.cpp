@@ -183,8 +183,18 @@ static bool is_running_on_efficiency_core(void) {
     return core_type == intel_atom;
 }
 
+// physical core id of the current cpu, -1 if leaf 0xB does not report an SMT level
+static int cpu_core_id(void) {
+    unsigned eax, ebx, ecx, edx;
+    cpuid(0x0b, 0, &eax, &ebx, &ecx, &edx);
+    if (((ecx & 0xff00) >> 8) != 1) {
+        return -1;
+    }
+    return (int) (edx >> (eax & 0x1f));
+}
+
 static int cpu_count_math_cpus(int n_cpu) {
-    int result = 0;
+    std::vector<int> core_ids;
     for (int cpu = 0; cpu < n_cpu; ++cpu) {
         if (pin_cpu(cpu)) {
             return -1;
@@ -192,10 +202,15 @@ static int cpu_count_math_cpus(int n_cpu) {
         if (is_running_on_efficiency_core()) {
             continue; // efficiency cores harm lockstep threading
         }
-        ++cpu; // hyperthreading isn't useful for linear algebra
-        ++result;
+        int core_id = cpu_core_id();
+        if (core_id < 0) {
+            return -1;
+        }
+        if (std::find(core_ids.begin(), core_ids.end(), core_id) == core_ids.end()) {
+            core_ids.push_back(core_id);
+        }
     }
-    return result;
+    return (int) core_ids.size();
 }
 
 #endif // __x86_64__ && __linux__
