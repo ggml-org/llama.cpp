@@ -2185,49 +2185,158 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
 
     const int m0 = std::min(M, TILE_M);
     const int m1 = std::max(M - TILE_M, 0);
-    //const int lda = KB * sizeof(TA);
+    const int lda = KB * sizeof(TA);
+    constexpr bool is_q6k = std::is_same<TB, block_q6_K>::value;
 
     alignas(64) static thread_local int8_t Tile0[TILE_N * TILE_K];
     alignas(64) static thread_local int8_t Tile1[TILE_N * TILE_K];
     alignas(64) static thread_local int8_t Tile23[TILE_M * TILE_K];
 
-    // mat mul result for each group
-    alignas(64) static thread_local int32_t Tile4[TILE_M * TILE_N];
-    alignas(64) static thread_local int32_t Tile5[TILE_M * TILE_N];
-    alignas(64) static thread_local int32_t Tile6[TILE_M * TILE_N];
-    alignas(64) static thread_local int32_t Tile7[TILE_M * TILE_N];
+    // double buffering C to interleave avx512 scale_C and amx tdpbssd
+    alignas(64) static thread_local int32_t TileC0[TILE_M * TILE_N * 4];
+    alignas(64) static thread_local int32_t TileC1[TILE_M * TILE_N * 4];
+    int32_t * C_cur = TileC0;
+    int32_t * C_pre = TileC1;
 
-    // sum of each QK_K block, contains 8 groups, int32
+    auto Tile4 = [](int32_t * base) { return base; };
+    auto Tile5 = [](int32_t * base) { return base + TILE_M * TILE_N; };
+    auto Tile6 = [](int32_t * base) { return base + 2 * TILE_M * TILE_N; };
+    auto Tile7 = [](int32_t * base) { return base + 3 * TILE_M * TILE_N; };
+
+    // sum of each QK_K block, contains 8 or 16 groups, int32
     alignas(64) static thread_local int32_t Sumi4[TILE_M * TILE_N];
     alignas(64) static thread_local int32_t Sumi5[TILE_M * TILE_N];
     alignas(64) static thread_local int32_t Sumi6[TILE_M * TILE_N];
     alignas(64) static thread_local int32_t Sumi7[TILE_M * TILE_N];
 
-    const int k_group_size = std::is_same<TB, block_q6_K>::value ? 16 : 32;
+    constexpr int k_group_size = is_q6k ? 16 : 32;
+    constexpr int n_groups = QK_K / k_group_size;
+
+    if (M == 2 * TILE_M) {
+        for (int i = 0; i < KB; ++i) {
+            const char * B_blk0 = B + PACKED_INDEX(0, i, KB, TILE_SIZE);
+            const char * B_blk1 = B + PACKED_INDEX(1, i, KB, TILE_SIZE);
+
+            auto load_a0 = [&](int k) {
+                if constexpr (!is_q6k) {
+                    _tile_loadd(TMM2, A[i].qs + k * 32, lda);
+                } else {
+                    unpack_A<TB>(Tile23, &A[i], KB, k, TILE_M);
+                    _tile_loadd(TMM2, Tile23, TILE_K);
+                }
+            };
+            auto load_a1 = [&](int k) {
+                if constexpr (!is_q6k) {
+                    _tile_loadd(TMM3, A[TILE_M * KB + i].qs + k * 32, lda);
+                } else {
+                    unpack_A<TB>(Tile23, &A[TILE_M * KB + i], KB, k, TILE_M);
+                    _tile_loadd(TMM3, Tile23, TILE_K);
+                }
+            };
+
+            // k = 0 prologue
+            unpack_B<TB>(Tile0, B_blk0, 0);
+            _tile_loadd(TMM0, Tile0, TILE_N * VNNI_BLK);
+
+            _tile_zero(TMM4);
+            load_a0(0);
+            _tile_dpbssd(TMM4, TMM2, TMM0);
+            _tile_stored(TMM4, Tile4(C_pre), TILE_N * sizeof(int32_t));
+
+            _tile_zero(TMM5);
+            load_a1(0);
+            _tile_dpbssd(TMM5, TMM3, TMM0);
+            _tile_stored(TMM5, Tile5(C_pre), TILE_N * sizeof(int32_t));
+
+            unpack_B<TB>(Tile1, B_blk1, 0);
+            _tile_loadd(TMM1, Tile1, TILE_N * VNNI_BLK);
+
+            _tile_zero(TMM6);
+            _tile_dpbssd(TMM6, TMM2, TMM1);
+            _tile_stored(TMM6, Tile6(C_pre), TILE_N * sizeof(int32_t));
+
+            _tile_zero(TMM7);
+            _tile_dpbssd(TMM7, TMM3, TMM1);
+            _tile_stored(TMM7, Tile7(C_pre), TILE_N * sizeof(int32_t));
+
+            for (int k = 1; k < n_groups; ++k) {
+                const int kk = k - 1;
+                GGML_DISPATCH_BOOL(kk > 0, is_acc, [&] {
+                    unpack_B<TB>(Tile0, B_blk0, k);
+                    _tile_loadd(TMM0, Tile0, TILE_N * VNNI_BLK);
+
+                    _tile_zero(TMM4);
+                    load_a0(k);
+                    scale_C<TB, is_acc>(Tile4(C_pre), Sumi4, B_blk0, kk, TILE_M);
+                    _tile_dpbssd(TMM4, TMM2, TMM0);
+                    _tile_stored(TMM4, Tile4(C_cur), TILE_N * sizeof(int32_t));
+
+                    _tile_zero(TMM5);
+                    load_a1(k);
+                    scale_C<TB, is_acc>(Tile5(C_pre), Sumi5, B_blk0, kk, TILE_M);
+                    _tile_dpbssd(TMM5, TMM3, TMM0);
+                    _tile_stored(TMM5, Tile5(C_cur), TILE_N * sizeof(int32_t));
+
+                    unpack_B<TB>(Tile1, B_blk1, k);
+                    _tile_loadd(TMM1, Tile1, TILE_N * VNNI_BLK);
+
+                    _tile_zero(TMM6);
+                    scale_C<TB, is_acc>(Tile6(C_pre), Sumi6, B_blk1, kk, TILE_M);
+                    _tile_dpbssd(TMM6, TMM2, TMM1);
+                    _tile_stored(TMM6, Tile6(C_cur), TILE_N * sizeof(int32_t));
+
+                    _tile_zero(TMM7);
+                    scale_C<TB, is_acc>(Tile7(C_pre), Sumi7, B_blk1, kk, TILE_M);
+                    _tile_dpbssd(TMM7, TMM3, TMM1);
+                    _tile_stored(TMM7, Tile7(C_cur), TILE_N * sizeof(int32_t));
+
+                    std::swap(C_cur, C_pre);
+                });
+            }
+
+            scale_C<TB, true>(Tile4(C_pre), Sumi4, B_blk0, n_groups - 1, TILE_M);
+            scale_C<TB, true>(Tile5(C_pre), Sumi5, B_blk0, n_groups - 1, TILE_M);
+            scale_C<TB, true>(Tile6(C_pre), Sumi6, B_blk1, n_groups - 1, TILE_M);
+            scale_C<TB, true>(Tile7(C_pre), Sumi7, B_blk1, n_groups - 1, TILE_M);
+
+            GGML_DISPATCH_BOOL(i > 0, is_acc, [&] {
+                acc_C<TA, TB, is_acc>::apply(C,                        ldc, Sumi4, &A[i],              KB, B_blk0, TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_N,               ldc, Sumi6, &A[i],              KB, B_blk1, TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc,         ldc, Sumi5, &A[TILE_M * KB + i], KB, B_blk0, TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc + TILE_N, ldc, Sumi7, &A[TILE_M * KB + i], KB, B_blk1, TILE_M);
+            });
+        }
+        return;
+    }
+
     for (int i = 0; i < KB; ++i) {
-        // step 1: accumulate the quants across 8 groups, each group with 32
-        for (int k = 0; k < QK_K / k_group_size; ++k) {
+        const char * B_blk0 = B + PACKED_INDEX(0, i, KB, TILE_SIZE);
+        const char * B_blk1 = B + PACKED_INDEX(1, i, KB, TILE_SIZE);
+
+        // step 1: accumulate the quants across groups
+        for (int k = 0; k < n_groups; ++k) {
             GGML_DISPATCH_BOOL(k > 0, is_acc, [&] {
                 _tile_zero(TMM4);
                 _tile_zero(TMM6);
 
-                unpack_B<TB>(Tile0, B + PACKED_INDEX(0, i, KB, TILE_SIZE), k);
+                unpack_B<TB>(Tile0, B_blk0, k);
                 _tile_loadd(TMM0, Tile0, TILE_N * VNNI_BLK);
 
-                unpack_B<TB>(Tile1, B + PACKED_INDEX(1, i, KB, TILE_SIZE), k);
+                unpack_B<TB>(Tile1, B_blk1, k);
                 _tile_loadd(TMM1, Tile1, TILE_N * VNNI_BLK);
 
-                unpack_A<TB>(Tile23, &A[i], KB, k, m0);
-                _tile_loadd(TMM2, Tile23, TILE_K);
+                if (!is_q6k && m0 == TILE_M) {
+                    _tile_loadd(TMM2, A[i].qs + k * 32, lda);
+                } else {
+                    unpack_A<TB>(Tile23, &A[i], KB, k, m0);
+                    _tile_loadd(TMM2, Tile23, TILE_K);
+                }
 
                 _tile_dpbssd(TMM4, TMM2, TMM0);
                 _tile_dpbssd(TMM6, TMM2, TMM1);
 
-                _tile_stored(TMM4, Tile4, TILE_N * sizeof(int32_t));
-                _tile_stored(TMM6, Tile6, TILE_N * sizeof(int32_t));
-
-                scale_C<TB, is_acc>(Tile4, Sumi4, B + PACKED_INDEX(0, i, KB, TILE_SIZE), k, m0);
-                scale_C<TB, is_acc>(Tile6, Sumi6, B + PACKED_INDEX(1, i, KB, TILE_SIZE), k, m0);
+                _tile_stored(TMM4, Tile4(C_cur), TILE_N * sizeof(int32_t));
+                _tile_stored(TMM6, Tile6(C_cur), TILE_N * sizeof(int32_t));
 
                 if (m1 != 0) {
                     _tile_zero(TMM5);
@@ -2239,22 +2348,26 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
                     _tile_dpbssd(TMM5, TMM3, TMM0);
                     _tile_dpbssd(TMM7, TMM3, TMM1);
 
-                    _tile_stored(TMM5, Tile5, TILE_N * sizeof(int32_t));
-                    _tile_stored(TMM7, Tile7, TILE_N * sizeof(int32_t));
+                    _tile_stored(TMM5, Tile5(C_cur), TILE_N * sizeof(int32_t));
+                    _tile_stored(TMM7, Tile7(C_cur), TILE_N * sizeof(int32_t));
+                }
 
-                    scale_C<TB, is_acc>(Tile5, Sumi5, B + PACKED_INDEX(0, i, KB, TILE_SIZE), k, m1);
-                    scale_C<TB, is_acc>(Tile7, Sumi7, B + PACKED_INDEX(1, i, KB, TILE_SIZE), k, m1);
+                scale_C<TB, is_acc>(Tile4(C_cur), Sumi4, B_blk0, k, m0);
+                scale_C<TB, is_acc>(Tile6(C_cur), Sumi6, B_blk1, k, m0);
+                if (m1 != 0) {
+                    scale_C<TB, is_acc>(Tile5(C_cur), Sumi5, B_blk0, k, m1);
+                    scale_C<TB, is_acc>(Tile7(C_cur), Sumi7, B_blk1, k, m1);
                 }
             });
         }
 
-        // step 2: accmulate the mins
+        // step 2: accumulate the mins
         GGML_DISPATCH_BOOL(i > 0, is_acc, [&] {
-            acc_C<TA, TB, is_acc>::apply(C,          ldc, Sumi4, &A[i], KB, B + PACKED_INDEX(0, i, KB, TILE_SIZE), m0);
-            acc_C<TA, TB, is_acc>::apply(C + TILE_N, ldc, Sumi6, &A[i], KB, B + PACKED_INDEX(1, i, KB, TILE_SIZE), m0);
+            acc_C<TA, TB, is_acc>::apply(C,          ldc, Sumi4, &A[i], KB, B_blk0, m0);
+            acc_C<TA, TB, is_acc>::apply(C + TILE_N, ldc, Sumi6, &A[i], KB, B_blk1, m0);
             if (m1 != 0) {
-                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc,          ldc, Sumi5, &A[TILE_M * KB + i], KB, B + PACKED_INDEX(0, i, KB, TILE_SIZE), m1);
-                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc + TILE_N, ldc, Sumi7, &A[TILE_M * KB + i], KB, B + PACKED_INDEX(1, i, KB, TILE_SIZE), m1);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc,          ldc, Sumi5, &A[TILE_M * KB + i], KB, B_blk0, m1);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc + TILE_N, ldc, Sumi7, &A[TILE_M * KB + i], KB, B_blk1, m1);
             }
         });
     }
@@ -2468,11 +2581,16 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
         return;
     }
 
-    // handle 4 tiles at a tile
+    // sweep N across L2-sized M strips so each packed_B column pair stays hot in L2
     constexpr int BLOCK_M = TILE_M * 2;
     constexpr int BLOCK_N = TILE_N * 2;
+    constexpr int M_GROUP = 4;
     const int MB = div_up(M, BLOCK_M);
     const int NB = div_up(N, BLOCK_N);
+    const int full_groups = MB / M_GROUP;
+    const int full_mb = full_groups * M_GROUP;
+    const int full_tiles = full_mb * NB;
+    const int rem_mb = MB - full_mb;
 
     parallel_for_ggml(params, n_batch * MB * NB, [&](int begin, int end) {
         // init tile config for each thread
@@ -2486,8 +2604,18 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
             for (int i = begin; i < end; ++i) {
                 int batch_idx = i / (MB * NB);
                 int remaining = i % (MB * NB);
-                int mb = remaining / NB;
-                int nb = remaining % NB;
+                int mb;
+                int nb;
+                if (remaining < full_tiles) {
+                    int grp = remaining / (M_GROUP * NB);
+                    int rem = remaining % (M_GROUP * NB);
+                    nb = rem / M_GROUP;
+                    mb = grp * M_GROUP + (rem % M_GROUP);
+                } else {
+                    int rem = remaining - full_tiles;
+                    nb = rem / rem_mb;
+                    mb = full_mb + (rem % rem_mb);
+                }
 
                 int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2);
                 int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);

@@ -34,27 +34,21 @@ template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::
 inline T div_up(T x, T y) { return (x + y - 1) / y; }
 
 template <typename T>
-inline void balance211(T n, T nth, T ith, T& n_start, T& n_end) {
-#if 0
-    // onednn partition pattern
-    T& n_my = n_end;
-    if (nth <= 1 || n == 0) {
+inline void balance211(T n, T nth, T ith, T & n_start, T & n_end) {
+    if (nth <= 1 || n <= 0) {
         n_start = 0;
-        n_my = n;
-    } else {
-        T n1 = div_up(n, nth);
-        T n2 = n1 - 1;
-        T T1 = n - n2 * nth;
-        n_my = ith < T1 ? n1 : n2;
-        n_start = ith <= T1 ? ith*n1 : T1 * n1 + (ith - T1) * n2;
+        n_end = n;
+        return;
     }
-    n_end += n_start;
-#else
-    // pytorch aten partition pattern
-    T n_my = div_up(n, nth);
-    n_start = ith * n_my;
-    n_end = std::min(n_start + n_my, n);
-#endif
+    T n1 = n / nth;
+    T rem = n % nth;
+    if (ith < rem) {
+        n_start = ith * (n1 + 1);
+        n_end = n_start + n1 + 1;
+    } else {
+        n_start = rem * (n1 + 1) + (ith - rem) * n1;
+        n_end = n_start + n1;
+    }
 }
 
 template <typename func_t>
