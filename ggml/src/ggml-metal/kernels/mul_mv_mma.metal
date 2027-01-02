@@ -651,7 +651,7 @@ template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt4_rt2")]] kernel mul_mv_mma_t
 
 // few-row mat-mat for any type with a 16-weight dequantizer: a lane dequantizes 16 consecutive weights of a 64-weight chunk once for all src1 rows.
 // MMA step s at MMA-k index j reads chunk weight 16*(j/2) + 8*(j%2) + s.
-template<short NT, short RT, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
+template<short NT, short RT, typename block_q, short nl, typename type4x4, void (*dequantize_func)(device const block_q *, short, thread type4x4 &)>
 kernel void kernel_mul_mv_mma_gen(
         constant ggml_metal_kargs_mul_mv_ext & args,
         device const char * src0,
@@ -663,6 +663,7 @@ kernel void kernel_mul_mv_mma_gen(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const short NSG = FC_mul_mv_mma_nsg;
+    typedef typename value_type<type4x4>::type type_a;
 
     const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
 
@@ -706,11 +707,11 @@ kernel void kernel_mul_mv_mma_gen(
         const int ci = 4*g + tile.fn/2;
 
         FOR_UNROLL (short t = 0; t < NT; ++t) {
-            float4x4 w;
+            type4x4 w;
             dequantize_func(x[t] + ci/nl, ci%nl, w);
 
             FOR_UNROLL (short s = 0; s < 8; ++s) {
-                simdgroup_float8x8 ma;
+                simdgroup_matrix<type_a, 8, 8> ma;
                 ma.thread_elements()[0] = w[s/4    ][s%4];
                 ma.thread_elements()[1] = w[s/4 + 2][s%4];
 
@@ -732,18 +733,27 @@ kernel void kernel_mul_mv_mma_gen(
     mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
 }
 
-#define MUL_MV_MMA_GEN(tname, bq, nl, deq) \
-template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 1, bq, nl, deq>; \
-template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 1, bq, nl, deq>; \
-template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 1, bq, nl, deq>; \
-template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 2, bq, nl, deq>; \
-template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 2, bq, nl, deq>; \
-template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 2, bq, nl, deq>;
+#define MUL_MV_MMA_GEN_T(tname, bq, nl, t4x4, deq) \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 1, bq, nl, t4x4, deq>; \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 1, bq, nl, t4x4, deq>; \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 1, bq, nl, t4x4, deq>; \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 2, bq, nl, t4x4, deq>; \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 2, bq, nl, t4x4, deq>; \
+template [[host_name("kernel_mul_mv_mma_" tname "_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 2, bq, nl, t4x4, deq>;
 
-// q8_0 with 9..16 src1 rows: the per-block scaling above is slower than dequantizing to f32
-template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 2, block_q8_0, 2, dequantize_q8_0>;
-template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 2, block_q8_0, 2, dequantize_q8_0>;
-template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 2, block_q8_0, 2, dequantize_q8_0>;
+#define MUL_MV_MMA_GEN(tname, bq, nl, deq) MUL_MV_MMA_GEN_T(tname, bq, nl, float4x4, deq)
+
+// q8_0 and q6_K with 9..16 src1 rows (rt == 2): dequantize to half4x4 to cut register pressure (th_max 384 -> 512 / 448)
+template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 2, block_q8_0, 2,     half4x4, dequantize_q8_0>;
+template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 2, block_q8_0, 2,     half4x4, dequantize_q8_0>;
+template [[host_name("kernel_mul_mv_mma_q8_0_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 2, block_q8_0, 2,     half4x4, dequantize_q8_0>;
+
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 1, block_q6_K, QK_NL, float4x4, dequantize_q6_K>;
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 1, block_q6_K, QK_NL, float4x4, dequantize_q6_K>;
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 1, block_q6_K, QK_NL, float4x4, dequantize_q6_K>;
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<1, 2, block_q6_K, QK_NL, half4x4,  dequantize_q6_K>;
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<2, 2, block_q6_K, QK_NL, half4x4,  dequantize_q6_K>;
+template [[host_name("kernel_mul_mv_mma_q6_K_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_gen<4, 2, block_q6_K, QK_NL, half4x4,  dequantize_q6_K>;
 
 MUL_MV_MMA_GEN("f32",  float4x4,   1,     dequantize_f32)
 MUL_MV_MMA_GEN("f16",  half4x4,    1,     dequantize_f16)
@@ -751,10 +761,9 @@ MUL_MV_MMA_GEN("q4_1", block_q4_1, 2,     dequantize_q4_1)
 MUL_MV_MMA_GEN("q5_0", block_q5_0, 2,     dequantize_q5_0)
 MUL_MV_MMA_GEN("q5_1", block_q5_1, 2,     dequantize_q5_1)
 MUL_MV_MMA_GEN("q4_K", block_q4_K, QK_NL, dequantize_q4_K)
-MUL_MV_MMA_GEN("q6_K", block_q6_K, QK_NL, dequantize_q6_K)
 
 #if defined(GGML_METAL_HAS_BF16)
-MUL_MV_MMA_GEN("bf16",    bfloat4x4,     1,     dequantize_bf16)
+MUL_MV_MMA_GEN("bf16",  bfloat4x4,     1,     dequantize_bf16)
 #endif
 MUL_MV_MMA_GEN("q1_0",    block_q1_0,    8,     dequantize_q1_0)
 MUL_MV_MMA_GEN("q2_0",    block_q2_0,    4,     dequantize_q2_0)
@@ -774,3 +783,4 @@ MUL_MV_MMA_GEN("iq4_xs",  block_iq4_xs,  QK_NL, dequantize_iq4_xs)
 MUL_MV_MMA_GEN("tq2_0",   block_tq2_0,   QK_NL, dequantize_tq2_0)
 
 #undef MUL_MV_MMA_GEN
+#undef MUL_MV_MMA_GEN_T
