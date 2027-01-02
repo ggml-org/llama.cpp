@@ -3565,7 +3565,7 @@ void ggml_cann_softplus(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
 
 void ggml_cann_geglu_quick(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     auto gelu_quick_fn = [](ggml_backend_cann_context & ctx, aclTensor * acl_src, aclTensor * acl_dst) {
-        GGML_CANN_CALL_ACLNN_OP(ctx, GeluV2, acl_src, 0, acl_dst);
+        GGML_CANN_CALL_ACLNN_OP(ctx, FastGelu, acl_src, acl_dst);
     };
     ggml_cann_op_unary_gated(gelu_quick_fn, ctx, dst);
 }

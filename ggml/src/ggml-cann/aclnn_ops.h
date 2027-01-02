@@ -36,8 +36,8 @@
 #include <aclnnop/aclnn_tril.h>
 #include <aclnnop/aclnn_triu.h>
 #include <aclnnop/aclnn_exp.h>
+#include <aclnnop/aclnn_fast_gelu.h>
 #include <aclnnop/aclnn_gelu.h>
-#include <aclnnop/aclnn_gelu_v2.h>
 #include <aclnnop/aclnn_hardsigmoid.h>
 #include <aclnnop/aclnn_hardswish.h>
 #include <aclnnop/aclnn_leaky_relu.h>
