@@ -14,6 +14,7 @@
 
 layout(constant_id = 0) const uint FaTypeK = GGML_TYPE_F32;
 layout(constant_id = 1) const uint FaBlockBytesK = 4;
+layout(constant_id = 2) const uint BK = 64;
 
 #include "flash_attn_dequant.glsl"
 
@@ -21,7 +22,6 @@ layout(constant_id = 1) const uint FaBlockBytesK = 4;
 // the queries one head at a time, and each invocation owns one key for TPI tokens
 #define HEAD_SIZE 128
 #define WG_SIZE   256
-#define BK        64
 #define BT        8
 #define TS        (WG_SIZE / BK)
 #define TPI       (BT / TS)
