@@ -1950,6 +1950,8 @@ See [Anthropic Messages API documentation](https://docs.anthropic.com/en/api/mes
 
 `extra_params`: llama.cpp parameters that the Anthropic API has no field for, such as `seed`, `min_p` or `repeat_penalty`, as an object (e.g. `{"seed": 42, "min_p": 0.05}`). Its keys are merged into the converted request and behave as on `/v1/chat/completions`.
 
+`output_config`: `effort` sets the reasoning effort, `format` constrains the output to a JSON schema (e.g. `{"format": {"type": "json_schema", "schema": {...}}}`). `format` cannot be used with `tools`
+
 `stop_sequences`: Array of stop sequences
 
 `stream`: Enable streaming (default: false)

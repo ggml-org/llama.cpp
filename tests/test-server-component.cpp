@@ -2142,6 +2142,24 @@ static json canonicalize_anthropic_content(testing & t, const json & content, bo
     return aggregate ? json{{"thinking", thinking}, {"text", text}, {"tools", tools}} : out;
 }
 
+static void test_anthropic_output_format(testing & t) {
+    const json format = {
+        {"type",   "json_schema"},
+        {"schema", {{"type", "object"}, {"properties", {{"city", {{"type", "string"}}}}}}},
+    };
+    json body = {
+        {"messages",      json::array({{{"role", "user"}, {"content", "Hello"}}})},
+        {"output_config", {{"effort", "low"}, {"format", format}}},
+    };
+
+    const json with_format = server_chat_convert_anthropic_to_oai(body);
+    t.assert_equal("format is forwarded", format.dump(), json_value(with_format, "response_format", json()).dump());
+    t.assert_equal("effort is kept", std::string("low"), json_value(with_format, "reasoning_effort", std::string()));
+
+    body["output_config"]["format"] = nullptr;
+    t.assert_true("null format is skipped", !server_chat_convert_anthropic_to_oai(body).contains("response_format"));
+}
+
 static void test_anthropic_stream_lifecycle(testing & t) {
     struct anthropic_stream_case {
         const char * name, * expected_stop;
@@ -2428,6 +2446,7 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",                    test_stop_strings);
     t.test("speech_convert",                  test_speech_convert);
     t.test("anthropic_text_content",          test_anthropic_text_content);
+    t.test("anthropic_output_format",         test_anthropic_output_format);
     t.test("anthropic_stream_lifecycle",      test_anthropic_stream_lifecycle);
     t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
     t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
