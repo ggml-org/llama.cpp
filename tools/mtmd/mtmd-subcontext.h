@@ -29,6 +29,7 @@ enum mtmd_flash_attn_type {
 struct mtmd_subctx_params {
     enum mtmd_flash_attn_type flash_attn_type;
     bool warmup;
+    int batch_max_tokens;
 };
 
 // the device the weights and the graphs are placed on, nullptr means CPU
@@ -224,6 +225,7 @@ struct mtmd_subcontext {
     std::vector<uint8_t> buf_compute_meta;
 
     int max_nodes = 8192;
+    int batch_max_tokens = 0;
     mtmd_flash_attn_type flash_attn_type = MTMD_FLASH_ATTN_TYPE_AUTO;
     bool is_allocated = false;
 
@@ -276,6 +278,8 @@ private:
     };
 
     mtmd_image_f32_batch get_dummy_batch() const;
+    // repeat the single image of the batch up to batch_max_tokens, if the model supports batching
+    void fill_dummy_batch(mtmd_image_f32_batch & batch) const;
 
     // kokoro GEN_WAV: codes are the phoneme tokens, feats the voice row followed by the backbone state of each token
     bool encode_kokoro(mtmd_subctx_encode_params * params);
