@@ -31,6 +31,7 @@ constexpr float MAX_DOT_PRODUCT_ERROR_LOWBIT = 0.04f;
 constexpr float MAX_DOT_PRODUCT_ERROR_FP4 = 0.03f;
 constexpr float MAX_DOT_PRODUCT_ERROR_BINARY = 0.40f;
 constexpr float MAX_DOT_PRODUCT_ERROR_TERNARY = 0.15f;
+constexpr double MAX_ROW_ERROR_BIAS = 0.03;
 
 static const char* RESULT_STR[] = {"ok", "FAILED"};
 
@@ -560,6 +561,105 @@ static int test_ptq1_0_roundtrip(bool verbose) {
     return failed || byte_failures != 0;
 }
 
+// The IQ2/IQ3 grids have no zero: an exact 0.0f is stored as +-scale*q. If the zeros of a row all get the same sign, their errors add up.
+// RMSE does not depend on the sign and cannot see this.
+static int test_quantize_zero_sign(bool verbose) {
+    const int64_t nrows     = 4;
+    const int64_t n_per_row = 32768;
+    const int64_t n         = nrows*n_per_row;
+
+    std::vector<float> x(n);
+    std::vector<float> out(n);
+    std::vector<float> imatrix(n_per_row);
+
+    // fixed parity: in each group of 8, the number of negative values is even with 2 zeros and odd with 1 zero
+    // zero imatrix: 75% of the groups of 32 have tiny values and no importance
+    const char * inputs[] = {"+0", "+0/-0", "zero groups", "fixed parity", "zero imatrix"};
+
+    int num_failed = 0;
+
+    printf("Testing rows with exact zeros:\n");
+    for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
+        printf("  - %s\n", ggml_type_name(type));
+
+        uint32_t seed = 1;
+        const auto rnd = [&seed]() {
+            seed = seed*1664525u + 1013904223u;
+            return (seed >> 8)/16777216.0f;
+        };
+
+        const size_t row_size = ggml_row_size(type, n_per_row);
+        std::vector<uint8_t> q(nrows*row_size);
+        std::vector<uint8_t> q_rows(nrows*row_size);
+        ggml_quantize_init(type);
+
+        for (int input = 0; input < 5; ++input) {
+            bool z = false;
+            int n_neg = 0;
+            for (int64_t i = 0; i < n; ++i) {
+                float v = -2.0f;
+                for (int k = 0; k < 4; ++k) {
+                    v += rnd();
+                }
+                if (input < 2 || (input == 2 && i%32 == 0)) {
+                    z = rnd() < (input < 2 ? 0.12f : 0.75f);
+                } else if (input == 3) {
+                    const int odd = (i/8)%2;
+                    z = i%8 < 2 - odd;
+                    n_neg = i%8 == 0 ? 0 : n_neg;
+                    if (i%8 == 7 && (v < 0.0f) != (n_neg%2 != odd)) {
+                        v = -v;
+                    }
+                    n_neg += !z && v < 0.0f;
+                } else if (input == 4) {
+                    z = i%128 >= 32;
+                }
+                x[i] = !z ? v : input == 4 ? 1e-5f*v : input == 1 && v < 0.0f ? -0.0f : 0.0f;
+            }
+            for (int64_t i = 0; i < n_per_row; ++i) {
+                imatrix[i] = input == 4 && i%128 >= 32 ? 0.0f : 1.0f;
+            }
+            if (input == 2 && type == GGML_TYPE_IQ3_S) {
+                continue; // zero groups shift the signs of the next groups (#32676)
+            }
+
+            ggml_quantize_chunk(type, x.data(), q.data(), 0, nrows, n_per_row, imatrix.data());
+            for (int64_t r = nrows - 1; r >= 0; --r) {
+                ggml_quantize_chunk(type, x.data(), q_rows.data(), r*n_per_row, 1, n_per_row, imatrix.data());
+            }
+            ggml_get_type_traits(type)->to_float(q.data(), out.data(), n);
+
+            // per row: |sum of the errors| over the sum of |errors|, near 0 if the errors have no preferred sign
+            double sum2 = 0.0;
+            for (int64_t r = 0; r < nrows; ++r) {
+                double sum     = 0.0;
+                double sum_abs = 0.0;
+                for (int64_t i = r*n_per_row; i < (r + 1)*n_per_row; ++i) {
+                    const double err = (double) out[i] - x[i];
+                    sum     += err;
+                    sum_abs += std::fabs(err);
+                }
+                if (sum_abs > 0.0) {
+                    sum2 += (sum/sum_abs)*(sum/sum_abs);
+                }
+            }
+            const double bias = std::sqrt(sum2/nrows);
+
+            const bool failed_bias = !(bias < MAX_ROW_ERROR_BIAS);
+            const bool failed_rows = q != q_rows;
+            num_failed += failed_bias + failed_rows;
+            if (failed_bias || verbose) {
+                printf("%7s row error bias with zeros (%s): %s (%f)\n", ggml_type_name(type), inputs[input], RESULT_STR[failed_bias], bias);
+            }
+            if (failed_rows || verbose) {
+                printf("%7s quantized row by row (%s): %s\n", ggml_type_name(type), inputs[input], RESULT_STR[failed_rows]);
+            }
+        }
+    }
+
+    return num_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -585,6 +685,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_quantize_zero_sign(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);
