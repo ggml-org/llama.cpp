@@ -32,14 +32,15 @@ kernel void kernel_im2col_f32(
     dst = (global float*)((global char*)dst + offsetd);
 
     long  ksize = OW * KH;
-    long  kx = i / ksize;
+    // 64-bit division is emulated and slow on some Adreno GPUs
+    long  kx = (int)i / (int)ksize;
     long  kd = kx * ksize;
-    long  ky = (i - kd) / OW;
-    long  ix = i % OW;
+    long  ky = (int)(i - kd) / (int)OW;
+    long  ix = (int)i % (int)OW;
 
     long  oh = get_group_id(1);
-    long  batch = get_group_id(2) / IC;
-    long  ic = get_group_id(2) % IC;
+    long  batch = (int)get_group_id(2) / (int)IC;
+    long  ic = (int)get_group_id(2) % (int)IC;
 
     long iiw = ix * s0 + kx * d0 - p0;
     long iih = oh * s1 + ky * d1 - p1;

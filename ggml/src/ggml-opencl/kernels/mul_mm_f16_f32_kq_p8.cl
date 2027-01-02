@@ -126,8 +126,8 @@ __kernel void mul_mm_f16_f32_kq_p8(
     // Match the n-tile-first grid in ggml_cl_fa_kq_p8_dispatch.
     const uint m_blocks = (M+TILESIZE_M-1)/TILESIZE_M;
     uint block_id_n = get_global_id(1);
-    uint block_id_m = get_global_id(2) % m_blocks;
-    uint block_id_d = get_global_id(2) / m_blocks;
+    uint block_id_m = (uint)get_global_id(2) % m_blocks;
+    uint block_id_d = (uint)get_global_id(2) / m_blocks;
 
     __private float16  regA;
     __private float8   regB;

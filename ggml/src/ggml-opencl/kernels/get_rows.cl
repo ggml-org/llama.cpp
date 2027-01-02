@@ -89,7 +89,7 @@ kernel void kernel_get_rows_f32(
     src1 = (global int*)((global char*)src1 + offset1);
     dst = (global float*)((global char*)dst + offsetd);
 
-    int nchunks = get_num_groups(0) / ne10;
+    int nchunks = (int)get_num_groups(0) / ne10;
     int g       = get_group_id(0);
     int i10     = g / nchunks;
     int chunk   = g - i10 * nchunks;
@@ -136,7 +136,7 @@ kernel void kernel_get_rows_i32(
     src1 = (global int*)((global char*)src1 + offset1);
     dst = (global int*)((global char*)dst + offsetd);
 
-    int nchunks = get_num_groups(0) / ne10;
+    int nchunks = (int)get_num_groups(0) / ne10;
     int g       = get_group_id(0);
     int i10     = g / nchunks;
     int chunk   = g - i10 * nchunks;

@@ -201,8 +201,8 @@ __kernel void mul_mm_f16_f32_kq(
 ) {
 
     uint block_id_m = get_global_id(1);
-    uint block_id_n = get_global_id(2) % ((N+TILESIZE_N-1)/TILESIZE_N);
-    uint block_id_d = get_global_id(2) / ((N+TILESIZE_N-1)/TILESIZE_N);
+    uint block_id_n = (uint)get_global_id(2) % ((N+TILESIZE_N-1)/TILESIZE_N);
+    uint block_id_d = (uint)get_global_id(2) / ((N+TILESIZE_N-1)/TILESIZE_N);
 
     __private float16  regA;
     __private float8   regB;

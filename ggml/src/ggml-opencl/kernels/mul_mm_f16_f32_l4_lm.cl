@@ -79,8 +79,8 @@ kernel void KERNEL_NAME_LM(
     local half  buf_a[BM * BK];
     local float buf_b[BN * BK];
 
-    const int nbatch    = get_global_size(2) / nsplit;
-    const int ks        = get_global_id(2) / nbatch;
+    const int nbatch    = (int)get_global_size(2) / nsplit;
+    const int ks        = (int)get_global_id(2) / nbatch;
     const int batch_idx = get_global_id(2) - ks * nbatch;
 
     const int k_begin = ks * kslice;

@@ -265,8 +265,8 @@ kernel void kernel_mul_mv_id_q4_0_f32_8x_flat(
     src2 = (global char  *)((global char *)src2 + offset2);
     dst  = (global float *)((global char *)dst  + offsetd);
 
-    const int iid1 = get_group_id(2)/ne20;
-    const int idx  = get_group_id(2)%ne20;
+    const int iid1 = (int)get_group_id(2)/ne20;
+    const int idx  = (int)get_group_id(2)%ne20;
 
     const int i02 = ((global int *)(src2 + iid1*nb21))[idx];
     if (i02 == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst

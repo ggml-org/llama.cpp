@@ -97,8 +97,8 @@ kernel void kernel_mul_mv_id_mxfp4_f32_flat(
 ) {
     dst  = dst  + offsetd;
 
-    const int iid1 = get_group_id(2) / ne20;
-    const int idx  = get_group_id(2) % ne20;
+    const int iid1 = (int)get_group_id(2) / ne20;
+    const int idx  = (int)get_group_id(2) % ne20;
 
     uint i02 = ((global uint *) (src2 + offset2 + iid1 * nb21))[idx];
     if ((int)i02 == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
