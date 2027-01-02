@@ -784,8 +784,11 @@ def test_completion_checkpoint_after_unrelated_prompt():
 
 # a restored context checkpoint must be kept for the next request that shares the same prefix
 @pytest.mark.fresh_server
-def test_completion_checkpoint_kept_after_restore():
+@pytest.mark.parametrize("placement", ["auto", "prefix", "overshoot"])
+def test_completion_checkpoint_kept_after_restore(placement, monkeypatch):
     global server
+    if placement != "auto":
+        monkeypatch.setenv("LLAMA_ARG_CTX_CHECKPOINTS", "2")
     server = ServerPreset.tinygemma3()
     server.n_slots = 1
     server.n_batch = 16
@@ -804,6 +807,7 @@ def test_completion_checkpoint_kept_after_restore():
             "prompt": prompt,
             "n_predict": 1,
             "cache_prompt": True,
+            **({"prefix_checkpoint": boundary} if boundary else {}),
         })
         assert res.status_code == 200
         return res.body["timings"]["cache_n"]
@@ -815,8 +819,9 @@ def test_completion_checkpoint_kept_after_restore():
         "Green apples rolled down the hill toward the river, where a curious otter collected them one by one and stacked them on a flat stone",
     ]]
 
-    # 4 tokens: the checkpoint 4 tokens before the end of the prompt holds exactly the prefix
-    cache_n(prefix + suffixes[0][:4])
+    # A hint inside the first suffix must not suppress the automatic checkpoint four tokens from the end.
+    boundary = {"auto": 0, "prefix": len(prefix), "overshoot": len(prefix) + 2}[placement]
+    cache_n(prefix + (suffixes[0] if placement == "prefix" else suffixes[0][:4]))
 
     # suffixes longer than n_ubatch + 4: no new checkpoint within the prefix, only the restored one can be reused
     for suffix in suffixes[1:]:

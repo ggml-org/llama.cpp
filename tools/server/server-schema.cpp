@@ -33,6 +33,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("cache_prompt", params.cache_prompt))
         ->set_desc("Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests"));
 
+    add((new field_num("prefix_checkpoint", params.prefix_checkpoint))
+        ->set_hard_limits(-1, INT32_MAX)
+        ->set_desc("Request a checkpoint at this token boundary alongside automatic checkpoints when space permits; zero uses automatic placement, -1 skips new checkpoints"));
+
     add((new field_bool("return_tokens", params.return_tokens))
         ->set_desc("Return the raw generated token ids in the `tokens` field"));
 
