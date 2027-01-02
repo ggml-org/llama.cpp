@@ -21,9 +21,12 @@
 #extension GL_KHR_memory_scope_semantics : enable
 #endif
 
-#if defined(COOPMAT) || defined(MUL_MAT_ID_USE_SUBGROUPS)
+#if defined(COOPMAT) || defined(MUL_MAT_ID_USE_SUBGROUPS) || defined(SUBGROUP_ROWS)
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_ballot : enable
+#endif
+#ifdef SUBGROUP_ROWS
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
 #endif
 
 #ifdef MUL_MAT_ID
@@ -281,6 +284,10 @@ void main() {
     const uint storestride = WARP / TM;
     const uint store_r = tiw % TM;
     const uint store_c = tiw / TM;
+#elif defined(SUBGROUP_ROWS)
+    // each invocation computes one row (WM == WARP), the columns of B are shared through the subgroup
+    const uint warp_i = gl_SubgroupID;
+    const uint tiw = gl_SubgroupInvocationID;
 #else
     const uint warp_i = gl_LocalInvocationID.x / WARP;
 
@@ -391,6 +398,11 @@ void main() {
     [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
         sums[i] = coopmat<ACC_TYPE, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
     }
+#elif defined(SUBGROUP_ROWS)
+    ACC_TYPE sums[WN];
+    [[unroll]] for (uint i = 0; i < WN; i++) {
+        sums[i] = ACC_TYPE(0.0f);
+    }
 #else
     ACC_TYPEV2 sums[WMITER * TM * WNITER * TN/2];
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
@@ -448,6 +460,16 @@ void main() {
 #ifdef MUL_MAT_ID
         }
 #endif
+#elif defined(SUBGROUP_ROWS)
+        [[unroll]] for (uint i = 0; i < BK / 2; i++) {
+            const FLOAT_TYPEV2 a = buf_a[(warp_r * WM + tiw) * SHMEM_STRIDE + i];
+            [[unroll]] for (uint n = 0; n < WN; n += WARP) {
+                const FLOAT_TYPEV2 b = buf_b[(warp_c * WN + n + tiw) * SHMEM_STRIDE + i];
+                [[unroll]] for (uint j = 0; j < WARP; j++) {
+                    sums[n + j] = dot_product(a, subgroupBroadcast(b, j), sums[n + j]);
+                }
+            }
+        }
 #else
         [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
             // Load from shared into cache
@@ -493,6 +515,10 @@ void main() {
         [[unroll]] for (uint i = 0; i < sums[j].length(); ++i) {
             sums[j][i] = clamp(sums[j][i], -ACC_TYPE_MAX, ACC_TYPE_MAX);
         }
+    }
+#elif defined(SUBGROUP_ROWS)
+    [[unroll]] for (uint i = 0; i < WN; i++) {
+        sums[i] = clamp(sums[i], -ACC_TYPE_MAX, ACC_TYPE_MAX);
     }
 #else
     [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN/2; i++) {
@@ -595,6 +621,13 @@ void main() {
         }
     }
 #endif // MUL_MAT_ID
+#elif defined(SUBGROUP_ROWS)
+    const uint row = dr + tiw;
+    [[unroll]] for (uint n = 0; n < WN; n++) {
+        if (row < p.M && dc + n < p.N) {
+            data_d[offsets + (dc + n) * p.stride_d + row] = FLOAT_TO_D(apply_weight_scale(float(sums[n]), row, 0));
+        }
+    }
 #else
     [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
         [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
