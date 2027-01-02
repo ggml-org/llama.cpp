@@ -1825,9 +1825,9 @@ static void test_filters(testing & t) {
         "incomplete format"
     );
 
-    test_template_error(t, "format with unsupported type",
-        "{{ '%5x'|format(1) }}",
-        "format() only supports %s, %[0][width]d and %[0][width][.precision]f"
+    test_template(t, "format with hex type",
+        "{{ '%5x'|format(10) }}",
+        "    a"
     );
 
     test_template_error(t, "format with huge width",
