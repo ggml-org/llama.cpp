@@ -3067,7 +3067,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM;
                 clean_spaces = false;
             } else if (
-                tokenizer_pre == "kimi-k2") {
+                tokenizer_pre == "kimi-k2" || tokenizer_pre == "river1") {
+                ignore_merges = tokenizer_pre == "river1";
                 pre_type = LLAMA_VOCAB_PRE_TYPE_KIMI_K2;
                 clean_spaces = false;
             } else if (

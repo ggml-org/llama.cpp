@@ -820,6 +820,7 @@ class MODEL_ARCH(IntEnum):
     K2HORIZON        = auto()
     BIENENELFE1      = auto()
     LIMITE           = auto()
+    RIVER1           = auto()
     INKLING2         = auto()
     INKLING2_LOOP    = auto()
     DOMYN_EDGE       = auto()
@@ -1586,6 +1587,15 @@ class MODEL_TENSOR(IntEnum):
     DSPARK_MASK_EMBD       = auto()  # per-slot mask embeddings
     DSPARK_MARKOV_CTX_MIX  = auto()  # rnn markov head: target feature mix
     DSPARK_MARKOV_CTX_NORM = auto()  # rnn markov head: target feature norm
+    TOKEN_EMBD_NORM_DOWN   = auto()
+    TOKEN_EMBD_NORM_UP     = auto()
+    OUTPUT_NORM_DOWN       = auto()
+    OUTPUT_NORM_UP         = auto()
+    ATTN_NORM_DOWN         = auto()
+    ATTN_NORM_UP           = auto()
+    FFN_NORM_DOWN          = auto()
+    FFN_NORM_UP            = auto()
+    ENGRAM_TABLE           = auto()
     ENGRAM_KV              = auto()
     ENGRAM_GATE            = auto()
     ENGRAM_KV_B            = auto()
@@ -1886,6 +1896,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.K2HORIZON:        "k2-horizon",
     MODEL_ARCH.BIENENELFE1:      "bienenelfe1",
     MODEL_ARCH.LIMITE:           "limite",
+    MODEL_ARCH.RIVER1:           "river1",
     MODEL_ARCH.INKLING2:         "inkling2",
     MODEL_ARCH.INKLING2_LOOP:    "inkling2_loop",
     MODEL_ARCH.DOMYN_EDGE:       "domynedge",
@@ -2690,6 +2701,15 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DSPARK_MASK_EMBD:          "mask_embd",
     MODEL_TENSOR.DSPARK_MARKOV_CTX_MIX:     "markov_ctx_mix",
     MODEL_TENSOR.DSPARK_MARKOV_CTX_NORM:    "markov_ctx_norm",
+    MODEL_TENSOR.TOKEN_EMBD_NORM_DOWN:      "token_embd_norm_down",
+    MODEL_TENSOR.TOKEN_EMBD_NORM_UP:        "token_embd_norm_up",
+    MODEL_TENSOR.OUTPUT_NORM_DOWN:          "output_norm_down",
+    MODEL_TENSOR.OUTPUT_NORM_UP:            "output_norm_up",
+    MODEL_TENSOR.ATTN_NORM_DOWN:            "blk.{bid}.attn_norm_down",
+    MODEL_TENSOR.ATTN_NORM_UP:              "blk.{bid}.attn_norm_up",
+    MODEL_TENSOR.FFN_NORM_DOWN:             "blk.{bid}.ffn_norm_down",
+    MODEL_TENSOR.FFN_NORM_UP:               "blk.{bid}.ffn_norm_up",
+    MODEL_TENSOR.ENGRAM_TABLE:              "blk.{bid}.engram_table",
     MODEL_TENSOR.ENGRAM_KV:                 "blk.{bid}.engram_kv",
     MODEL_TENSOR.ENGRAM_GATE:               "blk.{bid}.engram_gate",
     MODEL_TENSOR.ENGRAM_KV_B:               "blk.{bid}.engram_kv_b",
@@ -7683,6 +7703,55 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_UP,
         MODEL_TENSOR.MUDD_DOWN,
         MODEL_TENSOR.MUDD_UP,
+    ],
+    MODEL_ARCH.RIVER1: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.TOKEN_EMBD_NORM,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.HC_HEAD_FN,
+        MODEL_TENSOR.HC_HEAD_BASE,
+        MODEL_TENSOR.HC_HEAD_SCALE,
+        MODEL_TENSOR.TOKEN_EMBD_NORM_DOWN,
+        MODEL_TENSOR.TOKEN_EMBD_NORM_UP,
+        MODEL_TENSOR.OUTPUT_NORM_DOWN,
+        MODEL_TENSOR.OUTPUT_NORM_UP,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_KV_A_MQA,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_K_CONV,
+        MODEL_TENSOR.ATTN_POST_CONV,
+        MODEL_TENSOR.FFN_POST_CONV,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.MOE_LATENT_DOWN,
+        MODEL_TENSOR.MOE_LATENT_UP,
+        MODEL_TENSOR.FFN_NORM_EXP,
+        MODEL_TENSOR.ENGRAM_KV,
+        MODEL_TENSOR.ENGRAM_GATE,
+        MODEL_TENSOR.FFN_GATE_EXP,
+        MODEL_TENSOR.FFN_GATE_UP_EXP,
+        MODEL_TENSOR.FFN_GATE_SHEXP,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.HC_ATTN_FN,
+        MODEL_TENSOR.HC_ATTN_BASE,
+        MODEL_TENSOR.HC_ATTN_SCALE,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.HC_FFN_FN,
+        MODEL_TENSOR.HC_FFN_BASE,
+        MODEL_TENSOR.HC_FFN_SCALE,
+        MODEL_TENSOR.ATTN_NORM_DOWN,
+        MODEL_TENSOR.ATTN_NORM_UP,
+        MODEL_TENSOR.FFN_NORM_DOWN,
+        MODEL_TENSOR.FFN_NORM_UP,
+        MODEL_TENSOR.ENGRAM_TABLE,
     ],
     MODEL_ARCH.INKLING2: [
         MODEL_TENSOR.TOKEN_EMBD,

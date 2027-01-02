@@ -335,6 +335,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("loop_gate_") != 0;
     }
 
+    if (arch == LLM_ARCH_RIVER1) {
+        quantize &= name.find("_conv.weight") == std::string::npos;
+        quantize &= name.find("hc_") == std::string::npos;
+    }
+
     // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         quantize &= name.find("_conv.weight")         == std::string::npos;

@@ -629,7 +629,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_SPARK2_5 ||
             arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_DOTS3NOTE ||
             arch == LLM_ARCH_BIENENELFE1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_BEAM || arch == LLM_ARCH_ERGO || arch == LLM_ARCH_RICURSIVE || arch == LLM_ARCH_DOMYN_EDGE ||
-            arch == LLM_ARCH_HY_V4_FLASH) {
+            arch == LLM_ARCH_HY_V4_FLASH || arch == LLM_ARCH_RIVER1) {
         std::vector<uint32_t> pattern;
         pattern.reserve(n_layer);
         for (uint32_t il = 0; il < n_layer; il++) {
@@ -1079,7 +1079,31 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, clamp_shexp);
     }
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,               n_embd/n_head);
-    ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(3));
+    ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(arch == LLM_ARCH_RIVER1 ? 4 : 3));
+    if (arch == LLM_ARCH_RIVER1) {
+        ms.add_kv(LLM_KV_ATTENTION_SCALE,                      0.1f);
+        ms.add_kv(LLM_KV_ATTENTION_XSA_EPS,                    1e-6f);
+        ms.add_kv(LLM_KV_ATTENTION_GATE_LORA_RANK,             uint32_t(32));
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,                 uint32_t(0));
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA,             n_embd_head/2);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,                 2.5f);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,               uint32_t(4));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, uint32_t(3));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,             1e-6f);
+        std::vector<int32_t> map(n_vocab);
+        for (uint32_t i = 0; i < n_vocab; ++i) {
+            map[i] = i % 53;
+        }
+        ms.add_kv(LLM_KV_PLE_LAYERS,                   std::vector<uint32_t>{1});
+        ms.add_kv(LLM_KV_PLE_NGRAM_SIZE,               uint32_t(4));
+        ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM,          uint32_t(1));
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,   uint32_t(32));
+        ms.add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS,        std::vector<uint64_t>{13, 31, 23, 7});
+        ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS,             std::vector<uint64_t>{0, 101, 204});
+        ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,         std::vector<uint64_t>{101, 103, 107});
+        ms.add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID,          uint32_t(2));
+        ms.add_kv(LLM_KV_ENGRAM_TOKEN_MAP,             map);
+    }
     ms.add_kv(LLM_KV_RESIDUAL_SCALE,              3.5565588200778455f);
     // the inkling2_loop core boundaries must be multiples of the block size
     ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(arch == LLM_ARCH_INKLING2_LOOP ? 1 : 12));
@@ -1432,6 +1456,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_BIENENELFE1:
         case LLM_ARCH_METIS16:
         case LLM_ARCH_ZONOS3:
+        case LLM_ARCH_RIVER1:
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_ERGO:

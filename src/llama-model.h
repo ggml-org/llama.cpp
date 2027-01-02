@@ -606,6 +606,13 @@ struct llama_layer {
     // hy_v4_flash: what the k-pool pools
     struct ggml_tensor * indexer_kpool_value = nullptr;
 
+    // River-1
+    struct ggml_tensor * attn_norm_down        = nullptr;
+    struct ggml_tensor * attn_norm_up          = nullptr;
+    struct ggml_tensor * ffn_norm_down         = nullptr;
+    struct ggml_tensor * ffn_norm_up           = nullptr;
+    struct ggml_tensor * engram_table          = nullptr;
+
     // deepseek41
     struct ggml_tensor * engram_kv   = nullptr;
     struct ggml_tensor * engram_gate = nullptr; // q_weight*k_weight folded
@@ -901,6 +908,12 @@ struct llama_model {
     struct ggml_tensor * cont_hidden_b           = nullptr;
     struct ggml_tensor * cont_output             = nullptr;
     struct ggml_tensor * cont_output_b           = nullptr;
+
+    // River-1
+    struct ggml_tensor * token_embd_norm_down  = nullptr;
+    struct ggml_tensor * token_embd_norm_up    = nullptr;
+    struct ggml_tensor * output_norm_down      = nullptr;
+    struct ggml_tensor * output_norm_up        = nullptr;
 
     // DeepSeek-V4
     struct ggml_tensor * hc_head_fn    = nullptr;
