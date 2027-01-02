@@ -69,7 +69,7 @@ int main(int argc, char ** argv) {
     // always enable embd, so that we can pass hidden states to the audio generation helper
     params.embedding = true;
 
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     //
@@ -256,7 +256,5 @@ int main(int argc, char ** argv) {
     fwrite(data, 1, data_len, f);
     fclose(f);
     LOG_INF("wrote %s\n", params.out_file.c_str());
-
-    llama_backend_free();
     return 0;
 }

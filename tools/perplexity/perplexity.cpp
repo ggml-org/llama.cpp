@@ -2024,7 +2024,7 @@ int llama_perplexity(int argc, char ** argv) {
         params.n_ctx += params.ppl_stride/2;
     }
 
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     // load the model and apply lora adapter, if any
@@ -2072,8 +2072,6 @@ int llama_perplexity(int argc, char ** argv) {
     LOG("\n");
     llama_perf_context_print(ctx);
     common_memory_breakdown_print(ctx);
-
-    llama_backend_free();
 
     return 0;
 }

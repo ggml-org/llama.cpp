@@ -192,7 +192,7 @@ int main(int argc, char ** argv) {
     const int32_t & sseed = params.sampling.seed;
 
     // init llama.cpp
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     // load the target model
@@ -499,8 +499,6 @@ int main(int argc, char ** argv) {
     // TODO: print sampling/grammar timings for all clients
     llama_perf_context_print(ctx);
 
-
-    llama_backend_free();
 
     LOG("\n\n");
 

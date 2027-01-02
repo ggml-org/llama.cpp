@@ -901,6 +901,7 @@ static const ggml_backend_reg_i ggml_backend_hrx_reg_interface = {
     /* .get_device_count = */ ggml_backend_hrx_reg_get_device_count,
     /* .get_device       = */ ggml_backend_hrx_reg_get_device,
     /* .get_proc_address = */ nullptr,
+    /* .free             = */ nullptr,
 };
 
 ggml_backend_reg_t ggml_backend_hrx_reg(void) {

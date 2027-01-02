@@ -845,9 +845,7 @@ int main(int argc, char ** argv) {
     output_printer->print_overall_summary(
         overall_summary_info(n_ok, ggml_backend_dev_count(), n_ok == ggml_backend_dev_count()));
 
-    if (n_ok != ggml_backend_dev_count()) {
-        return 1;
-    }
-
-    return 0;
+    const bool success = n_ok == ggml_backend_dev_count();
+    ggml_backend_reg_free_all();
+    return success ? 0 : 1;
 }

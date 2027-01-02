@@ -147,6 +147,7 @@ void llama_numa_init(enum ggml_numa_strategy numa) {
 }
 
 void llama_backend_free(void) {
+    ggml_backend_reg_free_all();
     ggml_quantize_free();
 }
 

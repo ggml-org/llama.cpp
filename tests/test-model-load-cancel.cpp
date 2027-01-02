@@ -22,6 +22,8 @@ int main(int argc, char *argv[] ) {
         return progress > 0.50;
     };
     auto * model = llama_model_load_from_file(model_path, params);
+    const int result = model == nullptr ? EXIT_SUCCESS : EXIT_FAILURE;
+    llama_model_free(model);
     llama_backend_free();
-    return model == nullptr ? EXIT_SUCCESS : EXIT_FAILURE;
+    return result;
 }

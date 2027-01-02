@@ -2857,6 +2857,7 @@ static struct ggml_backend_reg_i ggml_backend_opencl_reg_i = {
     /* .device_count     = */ ggml_backend_opencl_reg_device_count,
     /* .device_get       = */ ggml_backend_opencl_reg_device_get,
     /* .get_proc_address = */ NULL,
+    /* .free             = */ NULL,
 };
 
 ggml_backend_reg_t ggml_backend_opencl_reg(void) {

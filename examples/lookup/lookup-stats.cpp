@@ -27,7 +27,7 @@ int main(int argc, char ** argv){
     const int n_draft = params.speculative.draft.n_max;
 
     // init llama.cpp
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     // load the model
@@ -54,7 +54,7 @@ int main(int argc, char ** argv){
                 ngram_cache_static = common_ngram_cache_load(params.speculative.ngram_cache.lookup_cache_static);
             } catch (std::ifstream::failure const &) {
                 LOG_ERR("failed to open static lookup cache: %s", params.speculative.ngram_cache.lookup_cache_static.c_str());
-                exit(1);
+                return 1;
             }
         }
 
@@ -151,8 +151,6 @@ int main(int argc, char ** argv){
             t_draft_us*1e-3, 1.0f*t_draft_us/n_drafted, n_drafted/(1e-6*t_draft_us));
     LOG_INF("n_accept     = %d\n", n_accept);
     LOG_INF("accept       = %.3f%%\n", 100.0f * n_accept / n_drafted);
-
-    llama_backend_free();
 
     LOG("\n\n");
 

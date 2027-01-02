@@ -844,6 +844,15 @@ struct common_params {
 // initializes the logging system and prints info about the build
 void common_init();
 
+// Declare before model and context owners so they are destroyed before global cleanup.
+struct common_backend_guard {
+    common_backend_guard()  { llama_backend_init(); }
+    ~common_backend_guard() { llama_backend_free(); }
+
+    common_backend_guard(const common_backend_guard &) = delete;
+    common_backend_guard & operator=(const common_backend_guard &) = delete;
+};
+
 void common_params_print_info(const common_params & params, bool print_devices = true);
 std::string common_params_get_system_info(const common_params & params);
 

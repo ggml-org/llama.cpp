@@ -50,13 +50,15 @@ actor LlamaContext {
     deinit {
         llama_sampler_free(sampling)
         llama_batch_ext_free(batch)
-        llama_model_free(model)
         llama_free(context)
-        llama_backend_free()
+        llama_model_free(model)
     }
 
+    // Backend initialization is shared across all contexts in this process.
+    private static let backend: Void = llama_backend_init()
+
     static func create_context(path: String) throws -> LlamaContext {
-        llama_backend_init()
+        _ = backend
         var model_params = llama_model_default_params()
 
 #if targetEnvironment(simulator)

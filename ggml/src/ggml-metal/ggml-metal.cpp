@@ -1046,6 +1046,7 @@ static ggml_backend_reg_i ggml_backend_metal_reg_i = {
     /* .get_device_count = */ ggml_backend_metal_reg_device_count,
     /* .get_device       = */ ggml_backend_metal_reg_device_get,
     /* .get_proc_address = */ ggml_backend_metal_get_proc_address,
+    /* .free             = */ NULL,
 };
 
 static ggml_backend_dev_t ggml_backend_metal_device_init(ggml_backend_reg_t reg, int device) {

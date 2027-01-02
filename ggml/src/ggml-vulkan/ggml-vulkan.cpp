@@ -21001,6 +21001,7 @@ static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {
     /* .get_device_count = */ ggml_backend_vk_reg_get_device_count,
     /* .get_device       = */ ggml_backend_vk_reg_get_device,
     /* .get_proc_address = */ ggml_backend_vk_reg_get_proc_address,
+    /* .free             = */ NULL,
 };
 
 ggml_backend_reg_t ggml_backend_vk_reg() {

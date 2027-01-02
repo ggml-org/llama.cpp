@@ -3314,6 +3314,7 @@ static const struct ggml_backend_reg_i ggml_backend_rpc_reg_i = {
     /* .get_device_count = */ ggml_backend_rpc_reg_get_device_count,
     /* .get_device       = */ ggml_backend_rpc_reg_get_device,
     /* .get_proc_address = */ ggml_backend_rpc_get_proc_address,
+    /* .free             = */ NULL,
 };
 
 ggml_backend_reg_t ggml_backend_rpc_reg(void) {
@@ -3341,6 +3342,7 @@ static const ggml_backend_reg_i ggml_backend_rpc_reg_interface = {
     /* .get_device_count  = */ ggml_backend_rpc_reg_get_device_count,
     /* .get_device        = */ ggml_backend_rpc_reg_get_device,
     /* .get_proc_address  = */ ggml_backend_rpc_get_proc_address,
+    /* .free              = */ NULL,
 };
 
 ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint) {

@@ -829,7 +829,8 @@ static ggml_backend_reg_i ggml_backend_zdnn_reg_i = {
     /* .get_name         = */ ggml_backend_zdnn_reg_get_name,
     /* .get_device_count = */ ggml_backend_zdnn_reg_device_count,
     /* .get_device       = */ ggml_backend_zdnn_reg_device_get,
-    /* .get_proc_address = */ ggml_backend_zdnn_get_proc_address
+    /* .get_proc_address = */ ggml_backend_zdnn_get_proc_address,
+    /* .free             = */ NULL,
 };
 
 static void ggml_zdnn_cleanup(void) {

@@ -1352,10 +1352,12 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
                 ctx_arg.print_usage(argc, argv);
             }
             common_log_flush(common_log_main());
+            llama_backend_free();
             exit(0);
         }
         if (ctx_arg.params.completion) {
             common_params_print_completion(ctx_arg);
+            llama_backend_free();
             exit(0);
         }
         if (ctx_arg.params.moe_cache_host_size > 0 && ctx_arg.params.moe_cache_size == 0 && !ctx_arg.params.moe_cache_fit) {
@@ -1368,6 +1370,7 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
         return false;
     } catch (std::exception & ex) {
         fprintf(stderr, "%s\n", ex.what());
+        llama_backend_free();
         exit(1); // for other exceptions, we exit with status code 1
     }
 
@@ -1513,6 +1516,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "show version and build info",
         [](common_params &) {
             llama_print_build_info(llama_version());
+            llama_backend_free();
             exit(0);
         }
     ));
@@ -1525,6 +1529,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             for (size_t i = 0; i < models.size(); i++) {
                 printf("%4zu. %s\n", i + 1, models[i].to_string().c_str());
             }
+            llama_backend_free();
             exit(0);
         }
     ));
@@ -2872,6 +2877,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "print list of available devices and exit",
         [](common_params &) {
             common_print_available_devices();
+            llama_backend_free();
             exit(0);
         }
     ));
