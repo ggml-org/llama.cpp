@@ -436,7 +436,7 @@ struct server_slot {
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, const server_prompt_cache_state * keep = nullptr) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -451,7 +451,7 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, keep);
         if (cur == nullptr) {
             return false;
         }
@@ -2136,9 +2136,14 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
-
         const auto lora = get_task_lora(task);
+
+        // the state to restore must survive the save of the current one
+        int   lcp    = 0;
+        float f_keep = -1.0f;
+        const auto it_restore = prompt_cache->find_better(slot.prompt, task.tokens, lora, lcp, f_keep);
+
+        slot.prompt_save(*prompt_cache, it_restore != prompt_cache->states.cend() ? &*it_restore : nullptr);
 
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
