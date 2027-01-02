@@ -4344,7 +4344,22 @@ static void ggml_backend_cuda_fusion_set_enabled(void * finfo, bool enabled) {
     ggml_cuda_fusion_info_set_enabled((struct ggml_cuda_fusion_info *) finfo, enabled);
 }
 
+static bool ggml_backend_cuda_device_supports_kv_padding(ggml_backend_dev_t dev) {
+#ifdef GGML_USE_HIP
+    const auto * ctx = (ggml_backend_cuda_device_context *) dev->context;
+    const auto & info = ggml_cuda_info();
+    const int cc = info.devices[ctx->device].cc;
+    return GGML_CUDA_CC_IS_RDNA3_5(cc) && info.device_count == info.physical_device_count;
+#else
+    GGML_UNUSED(dev);
+    return false;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_dev_supports_kv_padding") == 0) {
+        return (void *) ggml_backend_cuda_device_supports_kv_padding;
+    }
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
         return (void *) ggml_backend_cuda_fusion_get;
