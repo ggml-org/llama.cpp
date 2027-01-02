@@ -37,6 +37,10 @@ void main() {
     const float timestep = float(data_a[i]);
     const float freq = float(exp(-log(p.max_period) * j / half_dim));
     const float arg = timestep * freq;
-    data_d[d_offset + j] = D_TYPE(cos(arg));
-    data_d[d_offset + j + half_dim] = D_TYPE(sin(arg));
+    // GPU cos/sin are not accurate for large arguments, reduce to [-pi, pi] first (2*pi = head + tail)
+    const float k = round(arg * 0.159154943091895336f);
+    float r = fma(-k, 6.28318548202514648f, arg);
+    r = fma(-k, -1.74845553146951367e-07f, r);
+    data_d[d_offset + j] = D_TYPE(cos(r));
+    data_d[d_offset + j + half_dim] = D_TYPE(sin(r));
 }
