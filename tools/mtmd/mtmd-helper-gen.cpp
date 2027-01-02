@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -201,6 +203,7 @@ public:
     using mtmd_gen_audio_pipeline::mtmd_gen_audio_pipeline;
 
     void reset() override {
+        timings = {};
         seq_id = 0;
         pos = 0;
         codes_buf.clear();
@@ -222,10 +225,12 @@ public:
     int32_t set_input(const mtmd_helper_gen_audio_inp * inp) override {
         reset();
         seq_id = inp->seq_id;
-
+        const char * profile = std::getenv("GGML_QWEN3TTS_TIMINGS");
+        timings.enabled = profile && std::strcmp(profile, "1") == 0;
         if (!ensure_cache()) {
             return 1;
         }
+        const auto setup_start = timings.enabled ? clock::now() : clock::time_point{};
 
         const std::string lang   = tts_resolve_lang((inp->lang && inp->lang[0]) ? inp->lang : "english");
         const llama_token c_lang = find_special_token(vocab, ("<|codec_language_" + lang + "|>").c_str());
@@ -237,7 +242,7 @@ public:
         std::vector<float> speaker_embd;
         if (inp->speaker_ref) {
             mtmd_bitmap_set_transcript(inp->speaker_ref, inp->speaker_ref_text);
-            if (!encode_speaker(inp->speaker_ref, speaker_embd)) {
+            if (!measure(timings.reference_us, [&] { return encode_speaker(inp->speaker_ref, speaker_embd); })) {
                 return 1;
             }
         }
@@ -343,7 +348,7 @@ public:
         }
         // the decoder continues from the reference codes of the encode above
         if (icl) {
-            if (mtmd_gen_state_set_ref(mctx, gen_state.get()) != 0) {
+            if (measure(timings.reference_us, [&] { return mtmd_gen_state_set_ref(mctx, gen_state.get()); }) != 0) {
                 return 1;
             }
             next_window_frames = window_frames - std::min(n_ref_frames, window_frames - 1);
@@ -352,6 +357,9 @@ public:
         // the prompt above holds the whole text stream up to tts_eos, so every generated
         // frame adds tts_pad on top of the codes embedding
         overlay = row(tts_pad);
+        if (timings.enabled) {
+            timings.prompt_us = elapsed_us(setup_start) - timings.reference_us;
+        }
 
         return 0;
     }
@@ -368,7 +376,14 @@ public:
             prompt_batch->logits[prompt_pos + n_tokens_batch - 1] = 1;
         }
 
-        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, prompt_batch->render(lctx, prompt_pos, n_tokens_batch)) != 0) {
+        if (measure(timings.prompt_us, [&] {
+                const int32_t result = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE,
+                        prompt_batch->render(lctx, prompt_pos, n_tokens_batch));
+                if (timings.enabled && result == 0) {
+                    llama_synchronize(lctx);
+                }
+                return result;
+            }) != 0) {
             LOG_ERR("mtmd_helper_gen_audio: prompt decode failed\n");
             return -1;
         }
@@ -405,11 +420,14 @@ public:
         inp.top_k = top_k;
         inp.top_p = top_p;
         mtmd_gen_out out{};
-        if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
+        if (measure(timings.code_us, [&] { return mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out); }) != 0) {
             LOG_ERR("mtmd_helper_gen_audio: gen_code process failed\n");
             return 1;
         }
 
+        if (timings.enabled && out.n_codes > 0) {
+            ++timings.frames;
+        }
         codes_buf.insert(codes_buf.end(), out.codes, out.codes + out.n_codes);
         if (out.n_codes > 0 && codes_buf.size() / out.n_codes >= next_window_frames) {
             if (!flush_gen_wav()) {
@@ -427,13 +445,17 @@ public:
         batch_embd.logits[0] = 1;
         pos++;
 
-        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, 0, 1)) != 0) {
+        if (measure(timings.code_us, [&] {
+                const int32_t result = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, 0, 1));
+                if (result == 0) {
+                    const float * he = llama_get_embeddings_ith(lctx, -1);
+                    h_state_buf.assign(he, he + n_embd);
+                }
+                return result;
+            }) != 0) {
             LOG_ERR("mtmd_helper_gen_audio: decode failed\n");
             return 1;
         }
-
-        const float * he = llama_get_embeddings_ith(lctx, -1);
-        h_state_buf.assign(he, he + n_embd);
         *h_state_out = h_state_buf.data();
 
         return 0;
@@ -444,7 +466,7 @@ public:
 
         if (!stream) {
             // one-shot call: force out whatever's left, regardless of window_frames
-            if (!flush_gen_wav()) {
+            if (flush() != 0) {
                 return 1;
             }
             if (out_n_samples) {
@@ -491,10 +513,50 @@ public:
     }
 
     int32_t flush() override {
-        return flush_gen_wav() ? 0 : 1;
+        if (!flush_gen_wav()) {
+            return 1;
+        }
+        if (timings.enabled && !timings.reported) {
+            const double frames_per_second = timings.code_us > 0 ? 1e6 * timings.frames / timings.code_us : 0.0;
+            LOG_INF("qwen3tts timings: reference_ms=%.3f prompt_ms=%.3f codes_ms=%.3f "
+                    "decode_ms=%.3f frames=%zu code_frames_per_second=%.2f decodes=%zu\n",
+                    timings.reference_us / 1000.0, timings.prompt_us / 1000.0,
+                    timings.code_us / 1000.0, timings.decode_us / 1000.0,
+                    timings.frames, frames_per_second, timings.decodes);
+            timings.reported = true;
+        }
+        return 0;
     }
 
 private:
+    using clock = std::chrono::steady_clock;
+
+    struct {
+        bool enabled = false;
+        bool reported = false;
+        int64_t reference_us = 0;
+        int64_t prompt_us = 0;
+        int64_t code_us = 0;
+        int64_t decode_us = 0;
+        size_t frames = 0;
+        size_t decodes = 0;
+    } timings;
+
+    static int64_t elapsed_us(clock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - start).count();
+    }
+
+    template<typename F>
+    auto measure(int64_t & total_us, F && run) -> decltype(run()) {
+        if (!timings.enabled) {
+            return run();
+        }
+        const auto start = clock::now();
+        auto result = run();
+        total_us += elapsed_us(start);
+        return result;
+    }
+
     bool ensure_cache() {
         if (specials_ok) {
             return true;
@@ -541,9 +603,12 @@ private:
         inp.codes      = codes_buf.data();
         inp.n_codes    = codes_buf.size();
         mtmd_gen_out out{};
-        if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
+        if (measure(timings.decode_us, [&] { return mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out); }) != 0) {
             LOG_ERR("mtmd_helper_gen_audio: gen_wav process failed\n");
             return false;
+        }
+        if (timings.enabled) {
+            ++timings.decodes;
         }
         audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
         codes_buf.clear();
