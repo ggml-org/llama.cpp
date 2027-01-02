@@ -2286,11 +2286,6 @@ private:
             }
         }
 
-        if (!task.tokens.validate(ctx_tgt)) {
-            send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
-            return false;
-        }
-
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
 
         if (task.type == SERVER_TASK_TYPE_TTS) {
@@ -2973,6 +2968,18 @@ private:
         return true;
     }
 
+    bool validate_tokens(const server_task & task) const {
+        if (!task.tokens.validate(ctx_tgt)) {
+            return false;
+        }
+        for (const auto & child : task.child_tasks) {
+            if (!child.tokens.validate(ctx_tgt)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     std::vector<server_slot *> get_free_slots(size_t n_slots_needed, int exclude_id_slot) {
         std::vector<server_slot *> free_slots;
         for (int id : slot_sched.get_free_slots(get_slot_infos(), n_slots_needed, exclude_id_slot)) {
@@ -3353,6 +3360,12 @@ private:
                         if (!tokenize_cli_input(task)) {
                             break;
                         }
+                    }
+
+                    // the token ids can come from the request, check them before the prompt is compared with the cached ones
+                    if (!validate_tokens(task)) {
+                        send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
+                        break;
                     }
 
                     const int id_task = task.id;

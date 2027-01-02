@@ -302,6 +302,33 @@ def test_vision_embeddings_oai_content():
     assert data[0]["embedding"] != data[2]["embedding"]
 
 
+# token id -1 marks media internally, a request that sends it where a cached prompt holds an image must be rejected
+def test_vision_null_token_at_cached_image():
+    global server
+    server.start()
+
+    def tokenize(content, add_special):
+        res = server.make_request("POST", "/tokenize", data={"content": content, "add_special": add_special, "parse_special": True})
+        assert res.status_code == 200
+        return res.body["tokens"]
+
+    def complete(prompt):
+        return server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": 1, "cache_prompt": True})
+
+    text = "What is this: "
+    res = complete({JSON_PROMPT_STRING_KEY: text + "<__media__>", JSON_MULTIMODAL_KEY: [get_img_url("IMG_BASE64_0")]})
+    assert res.status_code == 200
+
+    # the image comes after the text and the begin marker
+    prefix = tokenize(text, True) + tokenize("<start_of_image>", False)
+    res = complete(prefix + [-1, 5])
+    assert res.status_code == 400
+    assert "invalid tokens" in res.body["error"]["message"]
+
+    # the server is still there
+    assert complete(prefix).status_code == 200
+
+
 @pytest.mark.parametrize("allow_private", [False, True])
 def test_vision_image_url_private_address(allow_private: bool):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
