@@ -911,6 +911,12 @@ static bool llama_grammar_match_partial_char(
     return !is_positive_char;
 }
 
+static bool llama_grammar_stack_matches_partial_utf8(
+        const llama_grammar_stack & stack,
+        const llama_partial_utf8  & partial_utf8) {
+    return !stack.empty() && is_char_element(*stack.back()) && llama_grammar_match_partial_char(stack.back(), partial_utf8);
+}
+
 // returns true iff token matches the rule at pos (regular or inverse)
 // asserts that pos is pointing to a token element
 static std::pair<bool, const llama_grammar_element *> llama_grammar_match_token(
@@ -1789,8 +1795,19 @@ void llama_grammar_accept_str(struct llama_grammar & grammar, const std::string 
     const auto   decoded     = llama_grammar_decode_utf8(piece, grammar.partial_utf8);
     const auto & code_points = decoded.first;
 
+    if (decoded.second.n_remain < 0) {
+        throw std::runtime_error("Invalid UTF-8 continuation in piece: " + piece);
+    }
+
     for (auto it = code_points.begin(), end = code_points.end() - 1; it != end; ++it) {
         llama_grammar_accept(&grammar, *it);
+    }
+
+    if (decoded.second.n_remain > 0) {
+        auto & stacks = grammar.stacks;
+        stacks.erase(std::remove_if(stacks.begin(), stacks.end(), [&](const llama_grammar_stack & stack) {
+            return !llama_grammar_stack_matches_partial_utf8(stack, decoded.second);
+        }), stacks.end());
     }
 
     grammar.partial_utf8 = decoded.second;
@@ -1847,6 +1864,9 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
             }
 
             for (auto & surviving_stack : current_stacks) {
+                if (decoded.second.n_remain > 0 && !llama_grammar_stack_matches_partial_utf8(surviving_stack, decoded.second)) {
+                    continue;
+                }
                 if (std::find(stacks_new.begin(), stacks_new.end(), surviving_stack) == stacks_new.end()) {
                     stacks_new.emplace_back(surviving_stack);
                 }

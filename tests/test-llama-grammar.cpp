@@ -7,7 +7,58 @@
 #include "../src/llama-grammar.h"
 
 #include <cassert>
+#include <cmath>
+#include <filesystem>
 #include <stdexcept>
+
+static float eog_logit(const llama_grammar & grammar) {
+    llama_token_data eog = {llama_vocab_eos(grammar.vocab), 0.0f, 0.0f};
+    llama_token_data_array candidates = {&eog, 1, -1, false};
+    llama_grammar_apply_impl(grammar, &candidates);
+    return eog.logit;
+}
+
+static void test_partial_utf8(const llama_vocab * vocab, void (*accept)(llama_grammar &, const std::string &)) {
+    const struct {
+        const char * rule;
+        const char * prefix;
+    } cases[] = {
+        {R"(root ::= "a" "\u4e2d"?)",             "a\xe4"},
+        {R"(root ::= "\u4e2d" | "\u00e9")",       "\xe4"},
+        {R"(root ::= "a" ("\u4e2d" | "b"))",      "a\xe4"},
+        {R"(root ::= "a" (<[7]> | "\u4e2d"))",    "a\xe4"},
+        {R"(root ::= "a" (!<[7]> | "\u4e2d"))",   "a\xe4"},
+    };
+
+    for (const auto & tc : cases) {
+        auto * grammar = llama_grammar_init_impl(vocab, tc.rule, "root", false, nullptr, 0, nullptr, 0);
+        assert(grammar);
+        accept(*grammar, tc.prefix);
+        assert(grammar->partial_utf8.n_remain == 2);
+        assert(eog_logit(*grammar) == -INFINITY);
+        assert(grammar->stacks.size() == 1 && !grammar->stacks.front().empty());
+
+        accept(*grammar, "\xb8\xad");
+        assert(grammar->partial_utf8.n_remain == 0);
+        assert(grammar->stacks.size() == 1 && grammar->stacks.front().empty());
+        assert(eog_logit(*grammar) == 0.0f);
+        llama_grammar_accept_impl(*grammar, llama_vocab_eos(vocab));
+        llama_grammar_free_impl(grammar);
+    }
+
+    for (const char * piece : {"a\xe4", "\x80"}) {
+        auto * grammar = llama_grammar_init_impl(vocab, R"(root ::= "a")", "root", false, nullptr, 0, nullptr, 0);
+        assert(grammar);
+        bool rejected = false;
+        try {
+            accept(*grammar, piece);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        assert(rejected);
+        llama_grammar_free_impl(grammar);
+    }
+}
 
 int main()
 {
@@ -401,6 +452,18 @@ int main()
     }
 
     llama_grammar_free_impl(grammar);
+
+    auto params = llama_model_default_params();
+    params.vocab_only = true;
+    auto path = std::filesystem::path(__FILE__).parent_path().parent_path() / "models" / "ggml-vocab-qwen2.gguf";
+    auto * model = llama_model_load_from_file(path.string().c_str(), params);
+    assert(model);
+    const auto * vocab = llama_model_get_vocab(model);
+    test_partial_utf8(vocab, [](llama_grammar & grammar, const std::string & piece) {
+        llama_grammar_accept_token(grammar, 0, piece);
+    });
+    test_partial_utf8(vocab, llama_grammar_accept_str);
+    llama_model_free(model);
 
     return 0;
 }
