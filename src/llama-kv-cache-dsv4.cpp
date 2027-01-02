@@ -1663,12 +1663,12 @@ void llama_kv_cache_dsv4::seq_keep(llama_seq_id seq_id) {
     }
 }
 
-void llama_kv_cache_dsv4::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
-    kv_raw->seq_add(seq_id, p0, p1, shift);
+bool llama_kv_cache_dsv4::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    return kv_raw->seq_add(seq_id, p0, p1, shift);
 }
 
-void llama_kv_cache_dsv4::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
-    kv_raw->seq_div(seq_id, p0, p1, d);
+bool llama_kv_cache_dsv4::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    return kv_raw->seq_div(seq_id, p0, p1, d);
 }
 
 llama_pos llama_kv_cache_dsv4::seq_pos_min(llama_seq_id seq_id) const {

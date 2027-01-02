@@ -226,24 +226,36 @@ void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
     }
 }
 
-void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
-    llama_memory_hybrid::seq_add(seq_id, p0, p1, shift);
+bool llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    if (!llama_memory_hybrid::seq_add(seq_id, p0, p1, shift)) {
+        return false;
+    }
 
     if (mem_idx) {
         // a negative shift moves the cells below p0, so they regroup as well
         const llama_pos stale = mem_idx_stale_pos(seq_id, shift < 0 ? p0 + shift : p0);
-        mem_idx->seq_add(seq_id, p0, p1, shift);
+        if (!mem_idx->seq_add(seq_id, p0, p1, shift)) {
+            return false;
+        }
         mem_idx_stale_set(seq_id, stale);
     }
+
+    return true;
 }
 
-void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
-    llama_memory_hybrid::seq_div(seq_id, p0, p1, d);
+bool llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    if (!llama_memory_hybrid::seq_div(seq_id, p0, p1, d)) {
+        return false;
+    }
 
     if (mem_idx) {
-        mem_idx->seq_div(seq_id, p0, p1, d);
+        if (!mem_idx->seq_div(seq_id, p0, p1, d)) {
+            return false;
+        }
         mem_idx_stale_set(seq_id, 0);
     }
+
+    return true;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
