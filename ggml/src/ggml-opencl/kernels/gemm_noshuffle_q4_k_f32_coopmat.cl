@@ -99,10 +99,19 @@ inline void store_c16(global float * p, half16 h, int j0, int nv, int M) {
         MMA_K32(qv.s4, qv.s5, qv.s6, qv.s7, sb_, nb_, bp + 2048) \
         bp += 4096; }
 
+// Q4K_K128 builds the kernel with 128 of K per iteration (name suffix _k128), see the loop below.
 #ifdef Q4K_Q16
+#ifdef Q4K_K128
+kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat_q16_k128(
+#else
 kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat_q16(
+#endif
+#else
+#ifdef Q4K_K128
+kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat_k128(
 #else
 kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat(
+#endif
 #endif
         global const Q_T   * src0_q,   // A: q4_K quants, [K/8][M] u32 or [K/4][M] u16
         global const uchar * src0_s,   // A: 6-bit scale/min codes, [K/256*12][M] u8
@@ -131,6 +140,8 @@ kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat(
 
     mat_c_t acc = qcom_coop_mat_init(0.0);
 
+#ifdef Q4K_K128
+    // 128 of K per iteration: half the iterations, faster on short batches of narrow matrices
 #pragma unroll 1
     for (int k0 = 0; k0 < K; k0 += 128) {
         const int  sb  = k0 >> 8;
@@ -152,6 +163,35 @@ kernel void kernel_gemm_noshuffle_q4_k_f32_coopmat(
         STEP64(S.s0, Nm.s0, S.s1, Nm.s1)
         STEP64(S.s2, Nm.s2, S.s3, Nm.s3)
     }
+#else
+    // 64 of K per iteration, with only the scale bytes of its two sub-blocks: 128 of K kept 16 quant rows and
+    // 12 scale rows open at once, which is slow when the rows are a whole number of pages apart (M % 1024 == 0)
+#pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        const int  sb  = k0 >> 8;
+        const int  j   = (k0 >> 5) & 7;
+        const half dd  = src0_d [(ulong)sb * M + lrow];
+        const half dmm = src0_dm[(ulong)sb * M + lrow];
+
+        global const uchar * sp = src0_s + (ulong)(sb * K_SCALE_SIZE) * M + lrow;
+        uchar2 sc;
+        uchar2 mn;
+        if (j < 4) {
+            sc = (uchar2)(sp[(ulong)j * M], sp[(ulong)(j + 1) * M]) & (uchar)0x3F;
+            mn = (uchar2)(sp[(ulong)(4 + j) * M], sp[(ulong)(5 + j) * M]) & (uchar)0x3F;
+        } else {
+            const uchar2 c2 = (uchar2)(sp[(ulong)(4 + j) * M], sp[(ulong)(5 + j) * M]);
+            const uchar2 c0 = (uchar2)(sp[(ulong)(j - 4) * M], sp[(ulong)(j - 3) * M]);
+            const uchar2 c1 = (uchar2)(sp[(ulong)j * M], sp[(ulong)(j + 1) * M]);
+            sc = (c2 & (uchar)0x0F) | ((c0 >> (uchar)2) & (uchar)0x30);
+            mn = (c2 >> (uchar)4)   | ((c1 >> (uchar)2) & (uchar)0x30);
+        }
+        const half2 S  = dd * convert_half2(sc);
+        const half2 Nm = -(dmm * convert_half2(mn));
+
+        STEP64(S.s0, Nm.s0, S.s1, Nm.s1)
+    }
+#endif
 
     c_row_t uc;
     uc.v = __builtin_astype(acc, half4096);
