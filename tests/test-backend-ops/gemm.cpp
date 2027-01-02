@@ -1255,7 +1255,8 @@ static const ggml_type other_types[] = {
     GGML_TYPE_PTQ1_0,
     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
-    GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+    GGML_TYPE_IQ2_NL, GGML_TYPE_IQ3_NL, GGML_TYPE_IQ4_NL,
+    GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
     GGML_TYPE_BF16,
 };
 
@@ -1800,6 +1801,21 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 4, false, 72, 13, 2048, 0, false, true, 1));
     test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, false, 72, 13, 2048, 1, GGML_TYPE_COUNT, true));
     test_cases.emplace_back(new test_mul_mat_id_prec_src1_f32 (GGML_TYPE_F8_E4M3, 16, 4, false, 72,  8, 2048));
+
+    // Large-batch MUL_MAT cases to stress MMQ tiles
+    for (ggml_type type_a : {GGML_TYPE_IQ2_NL, GGML_TYPE_IQ3_NL}) {
+        for (int64_t n : {16, 32, 64, 128, 256, 512}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 256, n, 256, {1, 1}, {1, 1}));
+        }
+    }
+    // CUDA few-row MMQ
+    for (ggml_type type_a : {GGML_TYPE_IQ2_NL, GGML_TYPE_IQ3_NL}) {
+        for (int64_t k : {4608, 2304}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000,  8, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 6170, 13, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000, 21, k, {1, 1}, {1, 1}));
+        }
+    }
 
 #if 0
     {

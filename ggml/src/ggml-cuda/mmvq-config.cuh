@@ -141,6 +141,14 @@ struct ggml_cuda_mmvq_config {
                 case 4:  return vec_dot_iq4_xs_q8_1<4>;
                 default: return nullptr;
             }
+            case GGML_TYPE_IQ2_NL: switch (vdr) {
+                case 1:  return vec_dot_iq2_nl_q8_1<1>;
+                default: return nullptr;
+            }
+            case GGML_TYPE_IQ3_NL: switch (vdr) {
+                case 1:  return vec_dot_iq3_nl_q8_1<1>;
+                default: return nullptr;
+            }
             case GGML_TYPE_IQ4_NL: switch (vdr) {
                 case 1:  return vec_dot_iq4_nl_q8_1<1>;
                 case 2:  return vec_dot_iq4_nl_q8_1<2>;

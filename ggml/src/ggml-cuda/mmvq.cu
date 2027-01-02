@@ -859,6 +859,8 @@ static void ggml_cuda_mmvq_switch_type(
         CASE(GGML_TYPE_IQ3_XXS);
         CASE(GGML_TYPE_IQ3_S);
         CASE(GGML_TYPE_IQ4_XS);
+        CASE(GGML_TYPE_IQ2_NL);
+        CASE(GGML_TYPE_IQ3_NL);
         CASE(GGML_TYPE_IQ4_NL);
 // ---------------------------------------------------------------------------------------------
         CASE(GGML_TYPE_MXFP4);
