@@ -1411,7 +1411,8 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
                 k->type == GGML_TYPE_Q5_0 ||
                 k->type == GGML_TYPE_Q5_1 ||
                 k->type == GGML_TYPE_Q8_0 ||
-                k->type == GGML_TYPE_F8_E4M3);
+                k->type == GGML_TYPE_F8_E4M3 ||
+                k->type == GGML_TYPE_IQ4_NL);
     GGML_ASSERT(w->type == GGML_TYPE_F32);
     GGML_ASSERT(m->type == GGML_TYPE_F16);
     GGML_ASSERT(op->type == GGML_TYPE_F32);
