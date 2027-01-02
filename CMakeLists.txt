@@ -137,6 +137,7 @@ option(LLAMA_BUILD_APP       "llama: build the unified binary"                  
 option(LLAMA_BUILD_UI        "llama: build Llama Chat, the embedded chat app, for server"                         OFF)
 option(LLAMA_USE_PREBUILT_UI "llama: use prebuilt UI from HF Bucket when available" ON)
 option(LLAMA_CONNECT         "llama: include the llama-connect tool (downloads a prebuilt binary)"               OFF)
+option(LLAMA_BUILD_MANPAGES  "llama: generate and install man pages (needs LLAMA_BUILD_EXAMPLES)"                OFF)
 
 option(LLAMA_TOOLS_INSTALL "llama: install tools" ${LLAMA_TOOLS_INSTALL_DEFAULT})
 option(LLAMA_TESTS_INSTALL "llama: install tests" ON)
