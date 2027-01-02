@@ -1364,6 +1364,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4, 37, 2, 3}, true, true, GGML_TYPE_F16, {2, 3}, 0.1f, 8.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4, 300000, 1, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
+    // more than 65535 matrices in ne2 or ne3
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 2, 65537, 2}));
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 2, 1, 65537}));
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 2, 3, 1}, true, true, GGML_TYPE_F16, {21846, 1}, 0.1f, 0.0f));
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 2, 1, 3}, true, true, GGML_TYPE_F32, {1, 21846}, 0.1f, 0.0f));
     for (bool mask : {false, true}) {
         for (bool sinks : {false, true}) {
             for (float max_bias : {0.0f, 8.0f}) {
