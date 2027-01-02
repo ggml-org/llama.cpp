@@ -107,3 +107,23 @@ def test_ptq1_quantize_cli_roundtrip(tmp_path, width, qtype):
         np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), dequantize(expected, qtype))
         if qtype == GGMLQuantizationType.PTQ1_0:
             np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), expected_data)
+
+
+@pytest.mark.parametrize("expert_count,expert_used_count", [
+    (8, 2),
+    ([0, 8, 12], [0, 2, 4]),
+])
+def test_expert_count_scalar_and_sequence(tmp_path, expert_count, expert_used_count):
+    path = tmp_path / "experts.gguf"
+    writer = GGUFWriter(path, "ergo")
+    writer.add_expert_count(expert_count)
+    writer.add_expert_used_count(expert_used_count)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.close()
+
+    reader = GGUFReader(path)
+    got_count = reader.get_field("ergo.expert_count").contents()
+    got_used = reader.get_field("ergo.expert_used_count").contents()
+    assert got_count == expert_count
+    assert got_used == expert_used_count
