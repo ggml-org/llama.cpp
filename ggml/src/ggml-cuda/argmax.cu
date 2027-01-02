@@ -143,15 +143,19 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     cudaStream_t stream = ctx.stream();
 
-    // with fewer rows than SMs one block per row leaves the GPU mostly idle: split long rows into chunks
-    const int32_t chunk   = 4096;
-    const int64_t nchunks = (ne00 + chunk - 1) / chunk;
-    if (nchunks > 1 && nrows < ggml_cuda_info().devices[ggml_cuda_get_device()].nsm && nrows <= 65535) {
+    // with fewer rows than SMs one block per row leaves the GPU mostly idle: split long rows into chunks, for about 16 blocks per SM
+    const int     nsm         = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    const int     chunk_block = 256;
+    const int64_t min_chunk   = 4*chunk_block;
+    const int64_t nchunks_max = std::min<int64_t>((ne00 + min_chunk - 1) / min_chunk, (16*nsm + nrows - 1) / nrows);
+    if (nchunks_max > 1 && nrows < nsm && nrows <= 65535) {
+        const int64_t chunk   = ((ne00 + nchunks_max - 1) / nchunks_max + chunk_block - 1) / chunk_block * chunk_block;
+        const int64_t nchunks = (ne00 + chunk - 1) / chunk;
         GGML_ASSERT(ne00 <= INT32_MAX - chunk);
         ggml_cuda_pool_alloc<float>   max_alloc(ctx.pool(), nchunks * nrows);
         ggml_cuda_pool_alloc<int32_t> arg_alloc(ctx.pool(), nchunks * nrows);
 
-        argmax_f32_chunk<<<dim3(nchunks, nrows, 1), 256, 0, stream>>>(
+        argmax_f32_chunk<<<dim3(nchunks, nrows, 1), chunk_block, 0, stream>>>(
             src0_d, max_alloc.get(), arg_alloc.get(), ne00, src0->nb[0] / sizeof(float), src0->nb[1] / sizeof(float), chunk);
 
         const int combine_threads = std::min<int64_t>(1024, (nchunks + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE);
