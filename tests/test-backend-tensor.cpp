@@ -5,6 +5,7 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -918,6 +919,153 @@ static bool test_async_copy(ggml_backend_dev_t dev) {
     return true;
 }
 
+static bool test_async_copy_two_handles(ggml_backend_dev_t dev) {
+    ggml_backend_ptr backend_a(ggml_backend_dev_init(dev, nullptr));
+    ggml_backend_ptr backend_b(ggml_backend_dev_init(dev, nullptr));
+    if (!backend_a || !backend_b) {
+        return false;
+    }
+
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*16 + ggml_graph_overhead()*2 + 1024;
+    params.no_alloc = true;
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    const int64_t n = 1024*1024;
+    ggml_tensor * src         = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+    ggml_tensor * dst         = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+    ggml_tensor * saved       = ggml_scale(ctx.get(), dst, 3.0f);
+    ggml_tensor * saved_after = ggml_scale(ctx.get(), dst, 5.0f);
+    if (ggml_backend_supports_op(backend_b.get(), saved)) {
+        ggml_cgraph * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, saved);
+        ggml_cgraph * graph_after = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph_after, saved_after);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend_b.get()));
+        if (!buffer) {
+            return false;
+        }
+
+        std::vector<float> old_v(n), new_v(n), got_saved(n), got_after(n), got_dst(n);
+        for (int run = 0; run < 8; ++run) {
+            const float ov = float(1 + run);
+            const float nv = float(100 + run);
+            std::fill(old_v.begin(), old_v.end(), ov);
+            std::fill(new_v.begin(), new_v.end(), nv);
+            ggml_backend_tensor_set(dst, old_v.data(), 0, ggml_nbytes(dst));
+            ggml_backend_tensor_set(src, new_v.data(), 0, ggml_nbytes(src));
+
+            // backend_b reads old dst, backend_a overwrites dst, then backend_b reads new dst before any host sync
+            if (ggml_backend_graph_compute_async(backend_b.get(), graph) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_tensor_copy_async(backend_a.get(), backend_b.get(), src, dst);
+            if (ggml_backend_graph_compute_async(backend_b.get(), graph_after) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_synchronize(backend_a.get());
+            ggml_backend_synchronize(backend_b.get());
+
+            ggml_backend_tensor_get(saved,       got_saved.data(), 0, ggml_nbytes(saved));
+            ggml_backend_tensor_get(saved_after, got_after.data(), 0, ggml_nbytes(saved_after));
+            ggml_backend_tensor_get(dst,         got_dst.data(),   0, ggml_nbytes(dst));
+            for (int64_t i = 0; i < n; ++i) {
+                if (got_saved[i] != 3.0f*ov || got_after[i] != 5.0f*nv || got_dst[i] != nv) {
+                    fprintf(stderr, "two-handle async copy: run=%d index=%lld saved=%g (expected %g) after=%g (expected %g) dst=%g (expected %g)\n",
+                            run, (long long) i, got_saved[i], 3.0f*ov, got_after[i], 5.0f*nv, got_dst[i], nv);
+                    return false;
+                }
+            }
+        }
+
+        // distinct zero-sized tensors attached to zero-byte dummy buffers must not dereference null buffer contexts
+        {
+            ggml_init_params z_params = { ggml_tensor_overhead()*4 + 1024, nullptr, true };
+            ggml_context_ptr z_ctx(ggml_init(z_params));
+            if (!z_ctx) {
+                return false;
+            }
+            ggml_tensor * z_src = ggml_new_tensor_1d(z_ctx.get(), GGML_TYPE_F32, 0);
+            ggml_tensor * z_dst = ggml_new_tensor_1d(z_ctx.get(), GGML_TYPE_F32, 0);
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+            ggml_backend_buffer_ptr z_buf_src(ggml_backend_buft_alloc_buffer(buft, 0));
+            ggml_backend_buffer_ptr z_buf_dst(ggml_backend_buft_alloc_buffer(buft, 0));
+            if (!z_buf_src || !z_buf_dst) {
+                return false;
+            }
+            if (ggml_backend_tensor_alloc(z_buf_src.get(), z_src, nullptr) != GGML_STATUS_SUCCESS ||
+                ggml_backend_tensor_alloc(z_buf_dst.get(), z_dst, nullptr) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_tensor_copy_async(backend_a.get(), backend_b.get(), z_src, z_dst);
+            ggml_backend_synchronize(backend_a.get());
+            ggml_backend_synchronize(backend_b.get());
+        }
+
+        // releasing one handle must not tear down the shared device context for the remaining handle
+        backend_a.reset();
+        std::fill(old_v.begin(), old_v.end(), 5.0f);
+        ggml_backend_tensor_set_async(backend_b.get(), dst, old_v.data(), 0, ggml_nbytes(dst));
+        if (ggml_backend_graph_compute_async(backend_b.get(), graph) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        ggml_backend_tensor_get_async(backend_b.get(), saved, got_saved.data(), 0, ggml_nbytes(saved));
+        ggml_backend_synchronize(backend_b.get());
+        for (int64_t i = 0; i < n; ++i) {
+            if (got_saved[i] != 15.0f) {
+                fprintf(stderr, "two-handle post-free compute: index=%lld got=%g expected=15\n", (long long) i, got_saved[i]);
+                return false;
+            }
+        }
+    } else {
+        backend_a.reset();
+    }
+
+    // foreign CPU source named like a matmul weight must fall back cleanly instead of asserting or mis-casting
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpu_dev != nullptr && cpu_dev != dev) {
+        ggml_backend_ptr cpu_backend(ggml_backend_dev_init(cpu_dev, nullptr));
+        if (!cpu_backend) {
+            return false;
+        }
+        ggml_init_params w_params = { ggml_tensor_overhead()*8 + 1024, nullptr, true };
+        ggml_context_ptr cpu_ctx(ggml_init(w_params));
+        ggml_context_ptr dev_ctx(ggml_init(w_params));
+        if (!cpu_ctx || !dev_ctx) {
+            return false;
+        }
+        const int64_t w_n = 64 * 64;
+        ggml_tensor * cpu_src = ggml_new_tensor_2d(cpu_ctx.get(), GGML_TYPE_F32, 64, 64);
+        ggml_set_name(cpu_src, "output.weight");
+        ggml_tensor * dev_dst = ggml_new_tensor_2d(dev_ctx.get(), GGML_TYPE_F32, 64, 64);
+        ggml_set_name(dev_dst, "dst");
+        ggml_backend_buffer_ptr cpu_buf(ggml_backend_alloc_ctx_tensors(cpu_ctx.get(), cpu_backend.get()));
+        ggml_backend_buffer_ptr dev_buf(ggml_backend_alloc_ctx_tensors(dev_ctx.get(), backend_b.get()));
+        if (!cpu_buf || !dev_buf) {
+            return false;
+        }
+        std::vector<float> src_v(w_n), dst_v(w_n);
+        for (int64_t i = 0; i < w_n; ++i) {
+            src_v[i] = float(i % 97) * 0.25f;
+        }
+        ggml_backend_tensor_set(cpu_src, src_v.data(), 0, ggml_nbytes(cpu_src));
+        ggml_backend_tensor_copy_async(cpu_backend.get(), backend_b.get(), cpu_src, dev_dst);
+        ggml_backend_synchronize(backend_b.get());
+        ggml_backend_tensor_get(dev_dst, dst_v.data(), 0, ggml_nbytes(dev_dst));
+        for (int64_t i = 0; i < w_n; ++i) {
+            if (dst_v[i] != src_v[i]) {
+                fprintf(stderr, "foreign weight async copy: index=%lld got=%g expected=%g\n", (long long) i, dst_v[i], src_v[i]);
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -930,7 +1078,7 @@ int main() {
         const char * name = ggml_backend_dev_name(dev);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
 
-        const bool ok = test_buft(buft) && test_async_copy(dev);
+        const bool ok = test_buft(buft) && test_async_copy(dev) && test_async_copy_two_handles(dev);
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;

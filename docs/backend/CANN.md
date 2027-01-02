@@ -335,7 +335,7 @@ Controls automatic cleanup of the memory pool. This option is only effective whe
 
 ### GGML_CANN_WEIGHT_NZ
 
-Converting the matmul weight format from ND to NZ to improve performance. Enabled by default.
+Converting the matmul weight format from ND to NZ to improve performance. Enabled by default. Set `GGML_CANN_WEIGHT_NZ=off` before loading weights if you need partial slices or logical host readback of matmul weights, because this variable is cached on first use and `get_tensor` does not unpack FRACTAL_NZ back to ND.
 
 ### GGML_CANN_ACL_GRAPH
 

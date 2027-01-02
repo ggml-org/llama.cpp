@@ -1383,12 +1383,43 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
     }
 }
 
+static bool ggml_cann_is_nz_weight(const ggml_tensor * tensor) {
+    static bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
+    return !ggml_is_quantized(tensor->type) && tensor->type != GGML_TYPE_BF16 && weight_to_nz &&
+           is_matmul_weight(tensor);
+}
+
+static const ggml_tensor * ggml_cann_root_tensor(const ggml_tensor * tensor, size_t * total_offs = nullptr) {
+    const ggml_tensor * base = tensor;
+    size_t              offs = 0;
+    while (base->view_src != nullptr) {
+        offs += base->view_offs;
+        base = base->view_src;
+    }
+    if (total_offs != nullptr) {
+        *total_offs = offs;
+    }
+    return base;
+}
+
+static const ggml_tensor * ggml_cann_full_nz_alias(const ggml_tensor * tensor) {
+    size_t              offs = 0;
+    const ggml_tensor * base = ggml_cann_root_tensor(tensor, &offs);
+    if (!ggml_cann_is_nz_weight(base)) {
+        return nullptr;
+    }
+    if (offs == 0 && ggml_is_contiguous(tensor) && tensor->type == base->type &&
+        ggml_nbytes(tensor) == ggml_nbytes(base)) {
+        return base;
+    }
+    return nullptr;
+}
+
 /**
  * @brief Copy tensor data between CANN buffers if possible.
  *
- * This function copies tensor data between CANN buffers if the source and
- * destination buffers are CANN buffers and they meet the necessary conditions
- * (same device or devices can access each other).
+ * Uses device-to-device copy on the same device or with bidirectional peer access, and stages raw bytes via host memory for compatible full NZ weights without peer access.
+ * Partial views of NZ storage and NZ-to-ND copies are not unpacked here because `ggml_backend_cann_buffer_get_tensor` does not convert FRACTAL_NZ back to ND.
  *
  * @param buffer The destination CANN buffer where the tensor data will be
  * copied.
@@ -1399,34 +1430,73 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
 static bool ggml_backend_cann_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
                                                 const ggml_tensor *   src,
                                                 ggml_tensor *         dst) {
-    if (!ggml_backend_buft_is_cann(src->buffer->buft)) {
+    ggml_backend_buffer_t src_buf = src->view_src ? src->view_src->buffer : src->buffer;
+    if (src_buf == nullptr || !ggml_backend_buft_is_cann(src_buf->buft)) {
         return false;
     }
 
-    ggml_backend_cann_buffer_context * src_ctx = (ggml_backend_cann_buffer_context *) src->buffer->context;
-    ggml_backend_cann_buffer_context * dst_ctx = (ggml_backend_cann_buffer_context *) buffer->context;
+    const ggml_tensor * src_root = ggml_cann_root_tensor(src);
+    const ggml_tensor * dst_root = ggml_cann_root_tensor(dst);
+    const ggml_tensor * nz_src   = ggml_cann_full_nz_alias(src);
+    const ggml_tensor * nz_dst   = ggml_cann_full_nz_alias(dst);
+
+    // raw NZ copy requires full aliases of roots with identical physical NZ layout
+    if ((ggml_cann_is_nz_weight(src_root) && nz_src == nullptr) ||
+        (ggml_cann_is_nz_weight(dst_root) && nz_dst == nullptr) ||
+        ((nz_src != nullptr) != (nz_dst != nullptr)) ||
+        (nz_src != nullptr && !ggml_are_same_layout(nz_src, nz_dst))) {
+        return false;
+    }
 
     size_t memcpy_size = ggml_nbytes(src);
+    if (nz_src != nullptr) {
+        memcpy_size = ggml_backend_buft_get_alloc_size(src_buf->buft, nz_src);
+        GGML_ASSERT(memcpy_size == ggml_backend_buft_get_alloc_size(buffer->buft, nz_dst));
+    }
+    if (memcpy_size == 0) {
+        return true;
+    }
+
+    if (src_buf->context == nullptr || buffer->context == nullptr) {
+        return false;
+    }
+    ggml_backend_cann_buffer_context * src_ctx = (ggml_backend_cann_buffer_context *) src_buf->context;
+    ggml_backend_cann_buffer_context * dst_ctx = (ggml_backend_cann_buffer_context *) buffer->context;
+
     // Same device.
     if (src_ctx->device == dst_ctx->device) {
+        ggml_cann_set_device(dst_ctx->device);
         ACL_CHECK(aclrtMemcpy((char *) dst->data, memcpy_size, (const char *) src->data, memcpy_size,
                                 ACL_MEMCPY_DEVICE_TO_DEVICE));
         return true;
     } else {
-#ifdef ASCEND_310P
-        // TODO: Support 310p P2P copy
-        return false;
-#endif
-        // Different device but can access by peer.
-        int32_t canAccessPeer = 0;
-        ACL_CHECK(aclrtDeviceCanAccessPeer(&canAccessPeer, src_ctx->device, dst_ctx->device));
-        if (canAccessPeer) {
+#ifndef ASCEND_310P
+        int32_t can_src_to_dst = 0;
+        int32_t can_dst_to_src = 0;
+        ACL_CHECK(aclrtDeviceCanAccessPeer(&can_src_to_dst, src_ctx->device, dst_ctx->device));
+        ACL_CHECK(aclrtDeviceCanAccessPeer(&can_dst_to_src, dst_ctx->device, src_ctx->device));
+        if (can_src_to_dst && can_dst_to_src) {
+            ggml_cann_set_device(dst_ctx->device);
+            ACL_CHECK(aclrtDeviceEnablePeerAccess(src_ctx->device, 0));
             ggml_cann_set_device(src_ctx->device);
             ACL_CHECK(aclrtDeviceEnablePeerAccess(dst_ctx->device, 0));
             ACL_CHECK(aclrtMemcpy((char *) dst->data, memcpy_size, (const char *) src->data, memcpy_size,
                                     ACL_MEMCPY_DEVICE_TO_DEVICE));
             return true;
         }
+#endif
+        if (nz_src != nullptr) {
+            // stage raw NZ bytes directly so fallback get/set does not pack an NZ tensor twice
+            std::vector<uint8_t> staging(memcpy_size);
+            ggml_cann_set_device(src_ctx->device);
+            ACL_CHECK(aclrtMemcpy(staging.data(), memcpy_size, src->data, memcpy_size,
+                                  ACL_MEMCPY_DEVICE_TO_HOST));
+            ggml_cann_set_device(dst_ctx->device);
+            ACL_CHECK(aclrtMemcpy(dst->data, memcpy_size, staging.data(), memcpy_size,
+                                  ACL_MEMCPY_HOST_TO_DEVICE));
+            return true;
+        }
+        return false;
     }
 }
 
@@ -1579,7 +1649,10 @@ static size_t ggml_backend_cann_buffer_type_get_alloc_size(ggml_backend_buffer_t
         size_t              new_size;
         ACL_CHECK(aclnnCalculateMatmulWeightSizeV2(acl_shape, ggml_cann_type_mapping(tensor->type), &new_size));
         ACL_CHECK(aclDestroyIntArray(acl_shape));
-        size = std::max(size, new_size);
+        // aclnnCalculateMatmulWeightSizeV2 returns element count, not bytes
+        const size_t type_size = ggml_type_size(tensor->type);
+        GGML_ASSERT(new_size <= SIZE_MAX / type_size);
+        size = std::max(size, new_size * type_size);
     }
 
     return size;
@@ -2061,15 +2134,13 @@ static const char * ggml_backend_cann_name(ggml_backend_t backend) {
 /**
  * @brief Frees resources associated with the CANN backend.
  *
- * This function releases resources associated with the CANN backend context
- * and resets the device associated with the backend to its initial state.
- *
  * @param backend Pointer to the CANN backend structure to be freed.
  */
 static void ggml_backend_cann_free(ggml_backend_t backend) {
     ggml_backend_cann_context * cann_ctx = (ggml_backend_cann_context *) backend->context;
+    ggml_cann_set_device(cann_ctx->device);
     ACL_CHECK(aclrtSynchronizeDevice());
-    ACL_CHECK(aclrtResetDevice(cann_ctx->device));
+    // keep the ACL device context alive until process exit; other backends may share this device
 
     delete cann_ctx;
     delete backend;
@@ -2097,6 +2168,7 @@ static void ggml_backend_cann_set_tensor_async(ggml_backend_t backend,
     GGML_ASSERT(buf->buft == ggml_backend_cann_buffer_type(cann_ctx->device) && "unsupported buffer type");
     GGML_ASSERT(!ggml_is_quantized(tensor->type));
 
+    ggml_cann_set_device(cann_ctx->device);
     ACL_CHECK(aclrtMemcpyAsync((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE,
                                cann_ctx->stream()));
 }
@@ -2123,6 +2195,7 @@ static void ggml_backend_cann_get_tensor_async(ggml_backend_t      backend,
     GGML_ASSERT(buf->buft == ggml_backend_cann_buffer_type(cann_ctx->device) && "unsupported buffer type");
     GGML_ASSERT(!ggml_is_quantized(tensor->type));
 
+    ggml_cann_set_device(cann_ctx->device);
     ACL_CHECK(aclrtMemcpyAsync(data, size, (char *) tensor->data + offset, size, ACL_MEMCPY_DEVICE_TO_HOST,
                                cann_ctx->stream()));
 }
@@ -2144,42 +2217,56 @@ static bool ggml_backend_cann_cpy_tensor_async(ggml_backend_t      backend_src,
                                                ggml_backend_t      backend_dst,
                                                const ggml_tensor * src,
                                                ggml_tensor *       dst) {
-    GGML_ASSERT(ggml_backend_is_cann(backend_src) || ggml_backend_is_cann(backend_dst));
-
-    GGML_ASSERT(!is_matmul_weight((const ggml_tensor *) src));
-
-    if (!ggml_backend_buft_is_cann(src->buffer->buft) || !ggml_backend_buft_is_cann(dst->buffer->buft)) {
+    if (!ggml_backend_is_cann(backend_src) || !ggml_backend_is_cann(backend_dst)) {
         return false;
     }
 
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
-    ggml_backend_cann_context * cann_ctx_src = (ggml_backend_cann_context *) backend_src->context;
-    ggml_backend_cann_context * cann_ctx_dst = (ggml_backend_cann_context *) backend_dst->context;
+    if (buf_src == nullptr || buf_dst == nullptr ||
+        !ggml_backend_buft_is_cann(buf_src->buft) || !ggml_backend_buft_is_cann(buf_dst->buft)) {
+        return false;
+    }
 
     size_t copy_size = ggml_nbytes(dst);
     if (copy_size == 0) {
         return true;
     }
-    if (backend_src != backend_dst) {
+
+    if (buf_src->context == nullptr || buf_dst->context == nullptr) {
+        return false;
+    }
+
+    ggml_backend_cann_context * cann_ctx_src = (ggml_backend_cann_context *) backend_src->context;
+    ggml_backend_cann_context * cann_ctx_dst = (ggml_backend_cann_context *) backend_dst->context;
+
+    ggml_backend_cann_buffer_context * buf_ctx_src = (ggml_backend_cann_buffer_context *) buf_src->context;
+    ggml_backend_cann_buffer_context * buf_ctx_dst = (ggml_backend_cann_buffer_context *) buf_dst->context;
+
+    if (cann_ctx_src->device != buf_ctx_src->device || cann_ctx_dst->device != buf_ctx_dst->device) {
+        return false;
+    }
+
+    if (ggml_cann_is_nz_weight(ggml_cann_root_tensor(src)) || ggml_cann_is_nz_weight(ggml_cann_root_tensor(dst))) {
+        return false;
+    }
+    if (cann_ctx_src->device != cann_ctx_dst->device) {
 #ifdef ASCEND_310P
         // TODO: Support 310p P2P copy
         return false;
 #endif
-        ggml_backend_cann_buffer_context * buf_ctx_src = (ggml_backend_cann_buffer_context *) buf_src->context;
-        ggml_backend_cann_buffer_context * buf_ctx_dst = (ggml_backend_cann_buffer_context *) buf_dst->context;
-
-        GGML_ASSERT(cann_ctx_src->device == buf_ctx_src->device);
-        GGML_ASSERT(cann_ctx_dst->device == buf_ctx_dst->device);
-
-        int32_t canAccessPeer = 0;
-        ACL_CHECK(aclrtDeviceCanAccessPeer(&canAccessPeer, cann_ctx_src->device, cann_ctx_dst->device));
-        if (!canAccessPeer) {
+        int32_t can_src_to_dst = 0;
+        int32_t can_dst_to_src = 0;
+        ACL_CHECK(aclrtDeviceCanAccessPeer(&can_src_to_dst, cann_ctx_src->device, cann_ctx_dst->device));
+        ACL_CHECK(aclrtDeviceCanAccessPeer(&can_dst_to_src, cann_ctx_dst->device, cann_ctx_src->device));
+        if (!can_src_to_dst || !can_dst_to_src) {
             return false;
         }
 
-        // need open both directions for memcpyasync between devices.
+        // wait for prior dst stream work before overwriting dst from src stream
+        ggml_cann_set_device(cann_ctx_dst->device);
+        ACL_CHECK(aclrtSynchronizeStream(cann_ctx_dst->stream()));
         ACL_CHECK(aclrtDeviceEnablePeerAccess(cann_ctx_src->device, 0));
         ggml_cann_set_device(cann_ctx_src->device);
         ACL_CHECK(aclrtDeviceEnablePeerAccess(cann_ctx_dst->device, 0));
@@ -2199,9 +2286,16 @@ static bool ggml_backend_cann_cpy_tensor_async(ggml_backend_t      backend_src,
         // ACL_CHECK(aclrtStreamWaitEvent(cann_ctx_dst->stream(), cann_ctx_src->copy_event));
         ACL_CHECK(aclrtSynchronizeStream(cann_ctx_src->stream()));
     } else {
-        // src and dst are on the same backend
-        ACL_CHECK(aclrtMemcpyAsync(dst->data, copy_size, src->data, copy_size, ACL_MEMCPY_DEVICE_TO_DEVICE,
-                                   cann_ctx_dst->stream()));
+        ggml_cann_set_device(cann_ctx_dst->device);
+        if (backend_src != backend_dst) {
+            ACL_CHECK(aclrtSynchronizeStream(cann_ctx_dst->stream()));
+            ACL_CHECK(aclrtMemcpyAsync(dst->data, copy_size, src->data, copy_size, ACL_MEMCPY_DEVICE_TO_DEVICE,
+                                       cann_ctx_src->stream()));
+            ACL_CHECK(aclrtSynchronizeStream(cann_ctx_src->stream()));
+        } else {
+            ACL_CHECK(aclrtMemcpyAsync(dst->data, copy_size, src->data, copy_size, ACL_MEMCPY_DEVICE_TO_DEVICE,
+                                       cann_ctx_dst->stream()));
+        }
     }
 
     return true;
