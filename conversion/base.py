@@ -1078,6 +1078,8 @@ class ModelBase:
             gguf.MODEL_ARCH.QWEN35MOE,
             gguf.MODEL_ARCH.QWEN3NEXT,
             gguf.MODEL_ARCH.LFM3,
+            gguf.MODEL_ARCH.GEMMA4,
+            gguf.MODEL_ARCH.INKLING2_LOOP,
         }
         if self.model_arch not in _HADAMARD_ARCHS:
             raise ValueError(
