@@ -170,10 +170,16 @@ struct mtmd_cli_context {
         mparams.image_max_tokens = params.image_max_tokens;
         {
             // non-causal models need the whole image in one ubatch
+            // an M-RoPE image chunk must also fit a single ubatch when using a SWA cache since it uses a single temporal position
             const int n_ubatch = llama_n_ubatch(lctx);
             auto mem = mtmd_get_memory_usage(mmproj_path, mparams);
-            if (mem.use_non_causal && mem.image_max_tokens > n_ubatch) {
-                LOG_WRN("%s: cap image_max_tokens (original=%d) to n_ubatch (%d) because model needs non-causal attention on image\n", __func__, mem.image_max_tokens, n_ubatch);
+
+            const llama_rope_type rope_type = llama_model_rope_type(model);
+            const int n_swa = params.swa_full ? 0 : llama_model_n_swa(model);
+            const bool swa_pinned = (n_swa > 0) && (rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE);
+            if ((mem.use_non_causal || swa_pinned) && mem.image_max_tokens > n_ubatch) {
+                LOG_WRN("%s: cap image_max_tokens (original=%d) to n_ubatch (%d) because %s\n", __func__, mem.image_max_tokens, n_ubatch,
+                        swa_pinned ? "the sliding-window cache has to hold the whole image chunk" : "model needs non-causal attention on image");
                 LOG_WRN("%s: increase n_ubatch (-ub) to increase vision token budget\n", __func__);
                 mparams.image_max_tokens = n_ubatch;
                 mparams.image_min_tokens = std::min(mparams.image_min_tokens, n_ubatch);
