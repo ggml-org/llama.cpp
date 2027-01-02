@@ -153,19 +153,40 @@ kernel void kernel_norm_mul_add(
         const float mean = sum * inv_ne00;
         const float variance = mad(-mean, mean, sum_sq * inv_ne00);
 
-        sums[0] = (float2)(mean, rsqrt(variance + eps));
+        sums[0] = (float2)(mean, variance);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    const float2 mean_scale = sums[0];
-    const float mean = mean_scale.x;
-    const float scale = mean_scale.y;
-    const float neg_mean_scale = -mean * scale;
+    const float2 stats = sums[0];
+    const float mean = stats.x;
+    float variance = stats.y;
+
+    // Recompute from centered values if cancellation costs about half the mantissa.
+    if (variance < sqrt(FLT_EPSILON) * mean * mean) {
+        float centered = 0.0f;
+        for (int i = get_local_id(0); i < n_chunks; i += get_local_size(0)) {
+            const float4 d = x[i] - mean;
+            centered += dot(d, d);
+        }
+        centered = sub_group_reduce_add(centered);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (get_sub_group_local_id() == 0) {
+            sums[get_sub_group_id()].x = centered;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float total = 0.0f;
+        for (uint i = 0; i < get_num_sub_groups(); ++i) {
+            total += sums[i].x;
+        }
+        variance = total / ne00;
+    }
+    const float scale = rsqrt(variance + eps);
 
     for (int i00 = get_local_id(0); i00 < n_chunks; i00 += get_local_size(0)) {
         const int w_idx = ne10 > 1 ? i00 : 0;
         const int b_idx = ne20 > 1 ? i00 : 0;
-        const float4 norm_x = mad(x[i00], (float4)scale, (float4)neg_mean_scale);
+        const float4 norm_x = (x[i00] - mean) * scale;
         y[i00] = mad(norm_x, w[w_idx], b[b_idx]);
     }
 }
