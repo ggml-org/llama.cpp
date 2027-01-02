@@ -1705,13 +1705,6 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
 
-    template <bool is_enc>
-    struct graph : public llm_graph_context {
-        graph(const llm_graph_params & params);
-
-        ggml_tensor * build_inp_embd_enc() const;
-    };
-
     // inputs and stages shared by the decoder graphs of the heads
     struct graph_base : public llm_graph_context {
         int64_t n_embd_head;
@@ -1729,7 +1722,7 @@ struct llama_model_dflash : public llama_model_base {
         void          build_inject_ctx_mix();
         void          store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il);
         ggml_tensor * build_inp_tokens();
-        ggml_tensor * build_layers(ggml_tensor * inp_tokens);
+        ggml_tensor * build_layers(ggml_tensor * inp_tokens, ggml_tensor * inp_out_ids = nullptr);
         ggml_tensor * build_logits(ggml_tensor * cur);
         ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
     };
@@ -1765,6 +1758,7 @@ struct llama_model_dflash : public llama_model_base {
     };
 
     // graph helpers shared by the backbones
+    static bool          is_draft_block(const llm_graph_context & g);
     static ggml_tensor * build_inject_inp(llm_graph_context & g, const llama_model & model);
     static ggml_tensor * get_tok_embd(const llm_graph_context & g, const llama_model & model);
     static ggml_tensor * get_lm_head(const llm_graph_context & g, const llama_model & model);
@@ -2593,8 +2587,49 @@ struct llama_model_hy_v4 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// DFly2 and DFly2.1 share the HY4 Flash token embeddings, output head and selected MLA rows.
+struct llama_model_hy_v4_next_dfly : public llama_model_base {
+    using llama_model_base::llama_model_base;
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    uint32_t graph_nodes_per_tensor() const override { return 16 + hparams.dflash_block_size/4; }
+    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
+    // The block has no persistent KV of its own.
+    llama_memory_i * create_memory(const llama_memory_params &, const llama_cparams &) const override { return nullptr; }
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    struct graph : llm_graph_context {
+        explicit graph(const llm_graph_params & params);
+    };
+
+    // DFly2.1 corrects the logits instead of the hidden state, and its anchor position already gives a proposal
+    bool logit_correction() const { return correction_out != nullptr; }
+    int32_t draft_width(int32_t n_draft) const { return logit_correction() ? n_draft : n_draft + 1; }
+
+    ggml_tensor * fusion_enorm;
+    ggml_tensor * fusion_hnorm;
+    ggml_tensor * fusion_eh;
+    ggml_tensor * fusion_gate;
+    ggml_tensor * fusion_gate1 = nullptr;
+    ggml_tensor * fusion_gate2 = nullptr;
+    ggml_tensor * correction_enorm;
+    ggml_tensor * correction_hnorm;
+    ggml_tensor * correction_gate;
+    ggml_tensor * correction_up;
+    ggml_tensor * correction_down;
+    ggml_tensor * correction_scale = nullptr;
+    ggml_tensor * correction_out   = nullptr;
+    ggml_tensor * confidence;
+    ggml_tensor * confidence_b;
+
+    uint32_t correction_rank = 0; // DFly2.1 only
+};
+
 // hy_v4 iHC, gated MLA and sinks, with sparse and sliding-window layers, sandwich norms and latent routed experts
 struct llama_model_hy_v4_flash : public llama_model_base {
+    static ggml_tensor * rope_to_neox(ggml_context * ctx, ggml_tensor * x);
+
     llama_model_hy_v4_flash(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -2611,6 +2646,7 @@ struct llama_model_hy_v4_flash : public llama_model_base {
     class llm_graph_input_pool;
 
     struct graph : public llm_graph_context {
+        ggml_tensor * inp_out_ids;
         graph(const llama_model & model, const llm_graph_params & params);
 
         // iHC, same layout as hy_v4

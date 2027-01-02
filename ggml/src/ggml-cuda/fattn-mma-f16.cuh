@@ -730,7 +730,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     float KQ_max_new[cols_per_thread];
 #pragma unroll
     for (int col = 0; col < cols_per_thread; ++col) {
-        KQ_max_new[col] = KQ_max[col];
+        // the values of a KQ column are spread across up to 4 threads
+        KQ_max_new[col] = fattn_limit_KQ_sum(KQ_max[col], 4*KQ_rowsum[col]);
     }
     float KQ_rowsum_add[cols_per_thread] = {0.0f};
 

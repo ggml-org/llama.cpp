@@ -3,6 +3,7 @@
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "mmq-moe.cuh"
 
 #include <climits>
 #include <cstdint>
@@ -257,10 +258,15 @@ void ggml_cuda_mul_mat_q(
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
 
+    const bool use_mmq_moe = !fusion_device.x_scale && ggml_cuda_should_use_mmq_moe(src0, gate, src1, ids, id);
+
     int J_best        = 0;
     int nthreads_best = 0;
     int nstages_best  = 0;
-    {
+    if (use_mmq_moe) {
+        J_best        = GGML_CUDA_MMQ_MOE_J;
+        nthreads_best = GGML_CUDA_MMQ_MOE_NTHREADS;
+    } else {
         int64_t ncols_opt = ne11;
         if (ids) {
             const int64_t n_expert_used = ids->ne[0];
@@ -430,6 +436,10 @@ void ggml_cuda_mul_mat_q(
         ne03, ne13, s03, s13, s3,
         ntj, J_best, fusion_device, nstages_best};
 
+    if (use_mmq_moe) {
+        ggml_cuda_launch_mmq_moe(args, ggml_cuda_info().devices[id].nsm, stream);
+        return;
+    }
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 

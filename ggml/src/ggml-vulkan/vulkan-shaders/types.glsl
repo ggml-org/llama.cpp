@@ -614,7 +614,7 @@ struct block_iq1_m_packed64 {
 
 // IQ1/IQ2/IQ3 grid tables are read from a storage buffer and copied to shared memory by init_iq_shmem.
 // The binding and offsets must match IQ_GRID_BINDING and vk_iq_grids in ggml-vulkan.
-#define IQ_GRID_BINDING 12
+#define IQ_GRID_BINDING 15
 // Offsets are in bytes; divide by the element size when indexing.
 #define IQ1S_GRID_OFFSET     0
 #define IQ1S_GRID_GPU_OFFSET 4096
@@ -1114,8 +1114,10 @@ vec4 bf16_to_fp32(uvec4 u)
 #endif
 #if defined(DATA_B_BF16)
 #define B_TO_FLOAT(x) bf16_to_fp32(uint32_t(x))
+#define B_TO_VEC4(x) bf16_to_fp32(uvec4(x))
 #else
 #define B_TO_FLOAT(x) float(x)
+#define B_TO_VEC4(x) vec4(x)
 #endif
 #if defined(DATA_C_BF16)
 #define C_TO_FLOAT(x) bf16_to_fp32(uint32_t(x))

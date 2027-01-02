@@ -4313,6 +4313,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dup(GGML_TYPE_F16, {10, 10, 5, 1}, {1, 0, 2, 3})); // dup dst not-contiguous
     test_cases.emplace_back(new test_dup(GGML_TYPE_I16, {10,  8, 3, 1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_dup(GGML_TYPE_I16, {10,  8, 3, 1}, {1, 2, 0, 3}));
+    test_cases.emplace_back(new test_dup(GGML_TYPE_I64, {37, 19, 1, 1}, {1, 0, 2, 3}));
+    test_cases.emplace_back(new test_dup(GGML_TYPE_I64, {37, 19, 3, 1}, {1, 2, 0, 3}));
 
     for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
         test_cases.emplace_back(new test_set(GGML_TYPE_F32, GGML_TYPE_F32, {6, 5, 4, 3}, dim, false));
@@ -4486,6 +4488,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 
     // transpose with i32 and CPY with reshape
     test_cases.emplace_back(new test_cont(GGML_TYPE_I32, {33, 17, 5, 19}, false, {1, 2, 3, 0}));
+    test_cases.emplace_back(new test_cont(GGML_TYPE_I64, {37, 19, 1, 1}, false, {1, 0, 2, 3}));
+    test_cases.emplace_back(new test_cont(GGML_TYPE_I64, {37, 19, 3, 1}, false, {1, 2, 0, 3}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {33, 17, 5, 1}, {17, 33, 5, 1}, {0, 0, 0, 0}, {1, 0, 2, 3}));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {8, 52, 39, 1}, {8, 39, 52, 1}, {0, 0, 0, 0}, {0, 2, 1, 3}));
 
@@ -4874,6 +4878,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // rows that CUDA processes in several chunks (bitonic, radix)
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 500,  40000, 1, 1 }, 16));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1100, 33000, 1, 1 }, 16));  // small k: unfused fallback
+
+    // fused radix full-row and multi-batch dispatch boundaries
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 513,   4,   1, 1 }, 513));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 65536, 256, 1, 1 }, 512));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 65536, 256, 1, 1 }, 512, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 65537, 256, 1, 1 }, 512));
 
 
     // exhaustive top_k tests
@@ -5354,6 +5364,13 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         for (auto nrows : {1, 2, 4, 8, 16, 32}) {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048));
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048, true));
+        }
+    }
+    // qwen4exp indexer, one score per block of 4 cells: 8960 and 35840 cells
+    for (auto cols : {2240, 8960}) {
+        for (auto nrows : {1, 512}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512, true));
         }
     }
     // bitonic vs radix crossover

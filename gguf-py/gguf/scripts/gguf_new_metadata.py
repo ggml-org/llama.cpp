@@ -135,7 +135,17 @@ def main() -> None:
         new_metadata[gguf.Keys.General.DESCRIPTION] = MetadataDetails(gguf.GGUFValueType.STRING, args.general_description)
 
     if args.chat_template:
-        new_metadata[gguf.Keys.Tokenizer.CHAT_TEMPLATE] = MetadataDetails(gguf.GGUFValueType.STRING, json.loads(args.chat_template) if args.chat_template.startswith('[') else args.chat_template)
+        template = args.chat_template
+        if template.startswith('['):
+            try:
+                templates = json.loads(template)
+            except json.JSONDecodeError:
+                # Literal templates can start with tags such as [INST].
+                pass
+            else:
+                if all(isinstance(t, dict) and isinstance(t.get('name'), str) and isinstance(t.get('template'), str) for t in templates):
+                    template = templates
+        new_metadata[gguf.Keys.Tokenizer.CHAT_TEMPLATE] = MetadataDetails(gguf.GGUFValueType.STRING, template)
 
     if args.chat_template_config:
         with open(args.chat_template_config, 'r', encoding='utf-8') as fp:
@@ -208,7 +218,7 @@ def main() -> None:
     writer = gguf.GGUFWriter(args.output, arch=arch, endianess=reader.endianess)
 
     alignment = get_field_data(reader, gguf.Keys.General.ALIGNMENT)
-    if alignment is not None:
+    if alignment is not None and gguf.Keys.General.ALIGNMENT not in remove_metadata:
         logger.debug(f'Setting custom alignment: {alignment}')
         writer.data_alignment = alignment
 
