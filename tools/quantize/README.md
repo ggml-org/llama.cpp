@@ -63,6 +63,8 @@ Options:
 * `--dry-run` simulate the quantization process
 * `--max-buffer-size MiB` cap the amount of tensor rows kept in memory while quantizing one tensor (default: 8192). Lower it to quantize models with very large tensors on a machine with little RAM
 
+For importance-weighted `Q2_K`, `Q4_K`, and `Q5_K`, groups with zero total importance do not determine the shared scales of the other groups.
+
 Advanced options:
 * `--tensor-type` quantize specific tensor(s) to specific quant types. Supports regex syntax. May be specified multiple times
 * `--prune-layers` prune (remove) the layers in the list
