@@ -1696,6 +1696,8 @@ struct ggml_tensor_extra_cl_q6_K {
     cl_mem qh_img = nullptr;
     // Scales for each block.
     cl_mem s  = nullptr;
+    // Scales transposed for the two-row decode GEMV (bin layout only, s stays row-major there).
+    cl_mem s_t = nullptr;
     // Scales for each super block.
     cl_mem d  = nullptr;
 
@@ -1709,6 +1711,10 @@ struct ggml_tensor_extra_cl_q6_K {
     }
 
     void reset() {
+        if (s_t != nullptr) {
+            CL_CHECK(clReleaseMemObject(s_t));
+            s_t = nullptr;
+        }
         if (ql != nullptr) {
             CL_CHECK(clReleaseMemObject(ql));
             ql = nullptr;

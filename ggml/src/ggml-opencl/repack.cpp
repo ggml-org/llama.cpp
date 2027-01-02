@@ -2695,6 +2695,13 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
                 wimg_desc.image_width = static_cast<size_t>(ggml_nelements(tensor) / 16);
                 wimg_desc.buffer      = extra->qh;
                 CL_CHECK((extra->qh_img = clCreateImage(context, CL_MEM_READ_ONLY, &wimg_fmt, &wimg_desc, NULL, &err), err));
+
+                // the two-row decode GEMV reads the scales transposed as ushort, the bin GEMM row-major
+                if (backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_bin != nullptr) {
+                    CL_CHECK((extra->s_t = clCreateBuffer(context, CL_MEM_READ_WRITE, size_s, NULL, &err), err));
+                    transpose_2d_as_16b(backend_ctx,
+                        extra->s, extra->s_t, size_s, K/16/2, M);
+                }
             } else {
                 // Transpose ql as ushort
                 transpose_2d_as_16b(backend_ctx,
