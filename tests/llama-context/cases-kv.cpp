@@ -852,6 +852,93 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+// A queued cross-stream copy must not overwrite a subsequently restored state.
+struct case_state_pending_restore : ctx_test {
+    case_state_pending_restore(bool whole, bool file, bool unified) : whole(whole), file(file), unified(unified) {
+        label = std::string("pending_restore_") + (whole ? "full" : "seq") + (file ? "_file" : "") + (unified ? "_unified" : "_split");
+    }
+
+    const char * name() const override { return label.c_str(); }
+    const char * description() const override { return "restoring state supersedes deferred KV copies"; }
+
+    case_result run(model_run & mr) const override {
+        ctx_opts opts;
+        opts.n_ctx = 256;
+        opts.n_seq_max = 2;
+        opts.kv_unified = unified;
+        auto source = mr.ctx(opts);
+        auto reference = mr.ctx(opts);
+        CTX_REQUIRE(source && reference, "context creation failed");
+        auto memory = llama_get_memory(source.get());
+        if (!memory) return case_result::skip("model has no memory");
+        CTX_REQUIRE(mr.tokens.size() >= 2, "test needs at least two input tokens");
+        const size_t n = std::min<size_t>(8, mr.tokens.size() - 1);
+        llama_tokens prefix(mr.tokens.begin(), mr.tokens.begin() + n);
+        std::rotate(prefix.begin(), prefix.begin() + 1, prefix.end());
+        const llama_seq_id target = 1;
+        for (size_t i = 0; i < n; ++i) {
+            CTX_REQUIRE(decode_one(source.get(), mr.tokens[i], i, 0), "source decode failed");
+            CTX_REQUIRE(decode_one(reference.get(), prefix[i], i, target), "reference decode failed");
+            CTX_REQUIRE(decode_one(source.get(), prefix[i], i, target), "destination decode failed");
+        }
+
+        struct cleanup_file {
+            std::string path;
+            ~cleanup_file() { std::remove(path.c_str()); }
+        } cleanup { "pending-state." + mr.name + "." + label + ".tmp.bin" };
+        std::vector<uint8_t> state;
+        auto capture = [&]() {
+            if (file) {
+                return whole ? llama_state_save_file(source.get(), cleanup.path.c_str(), prefix.data(), prefix.size())
+                             : llama_state_seq_save_file(source.get(), cleanup.path.c_str(), target, prefix.data(), prefix.size()) != 0;
+            }
+            if (!whole) return get_seq_state(source.get(), target, 0, state);
+            state.resize(llama_state_get_size(source.get()));
+            return !state.empty() && llama_state_get_data(source.get(), state.data(), state.size()) == state.size();
+        };
+        auto load = [&](llama_context * ctx) {
+            if (file) {
+                llama_tokens tokens(prefix.size());
+                size_t count = 0;
+                bool ok = whole ? llama_state_load_file(ctx, cleanup.path.c_str(), tokens.data(), tokens.size(), &count)
+                                : llama_state_seq_load_file(ctx, cleanup.path.c_str(), target, tokens.data(), tokens.size(), &count) != 0;
+                return ok && count == prefix.size() && tokens == prefix;
+            }
+            return whole ? llama_state_set_data(ctx, state.data(), state.size()) == state.size()
+                         : set_seq_state(ctx, target, 0, state);
+        };
+
+        std::vector<uint8_t> expected_state;
+        CTX_REQUIRE(get_seq_state(source.get(), target, 0, expected_state), "saving reference state failed");
+        CTX_REQUIRE(capture(), "snapshot failed");
+        CTX_REQUIRE(llama_memory_seq_rm(memory, target, -1, -1), "removing destination failed");
+        llama_memory_seq_cp(memory, 0, target, -1, -1);
+        CTX_REQUIRE(load(source.get()), "restore after pending copy failed");
+
+        auto actual = source.get();
+        CTX_REQUIRE(decode_one(actual, mr.tokens[n], n, 0), "copy-triggering decode failed");
+        std::vector<uint8_t> actual_state;
+        CTX_REQUIRE(get_seq_state(actual, target, 0, actual_state), "saving restored state failed");
+        CTX_REQUIRE(blobs_equal(expected_state, actual_state), "pending copy overwrote the restored sequence");
+        CTX_REQUIRE(decode_one(reference.get(), mr.tokens[n], n, target), "reference continuation failed");
+        CTX_REQUIRE(decode_one(actual, mr.tokens[n], n, target), "restored continuation failed");
+        std::vector<float> expected_logits;
+        std::vector<float> actual_logits;
+        CTX_REQUIRE(get_current_logits(reference.get(), expected_logits) && get_current_logits(actual, actual_logits), "missing logits");
+        CTX_REQUIRE(expected_logits.size() == actual_logits.size(), "logits size changed");
+        const auto diff = compare_logits(expected_logits.data(), actual_logits.data(), expected_logits.size());
+        CTX_REQUIRE(diff.n_nan == 0 && diff.nmse() <= NMSE_THRESHOLD,
+                "pending memory edit changed restored logits: " + std::to_string(diff.nmse()));
+        return case_result::pass();
+    }
+
+private:
+    bool whole;
+    bool file;
+    bool unified;
+    std::string label;
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -869,6 +956,14 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
+
+    for (bool whole : { false, true }) {
+        for (bool file : { false, true }) {
+            for (bool unified : { false, true }) {
+                cases.push_back(std::make_unique<case_state_pending_restore>(whole, file, unified));
+            }
+        }
+    }
 
     return cases;
 }
