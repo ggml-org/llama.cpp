@@ -255,13 +255,46 @@ static inline void cpy_transpose_push_in(dma_queue * q, const struct htp_copy_tr
                                          const struct cpy_tile_cursor * c, uint8_t * buf) {
     const uint32_t a0  = c->ib0 * tp->blk0;
     const uint32_t ak  = c->ibk * tp->blkk;
-    const uint32_t off = a0 * tp->src_nb[0] + ak * tp->elem_size + c->i2 * tp->src_nb[1] + c->i3 * tp->src_nb[2];
+    const dma_addr_t off = (dma_addr_t) a0 * tp->src_nb[0] + (dma_addr_t) ak * tp->elem_size +
+                           (dma_addr_t) c->i2 * tp->src_nb[1] + (dma_addr_t) c->i3 * tp->src_nb[2];
     dma_queue_push(q, dma_make_data(buf, src + off), tp->in_stride, tp->src_nb[0],
                    MIN(tp->blkk, tp->ne[1] - ak) * tp->elem_size, MIN(tp->blk0, tp->ne[0] - a0));
 }
 
-// Pipelined tile worker: DMA in -> vgather transpose -> DMA out
-static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+static inline void cpy_transpose_vec(const struct htp_copy_transpose_params * tp,
+                                     const uint8_t * in, uint8_t * out, uint32_t n0, uint32_t nk) {
+    const uint32_t nvecs = tp->elem_size / 128;
+    for (uint32_t k = 0; k < nk; ++k) {
+        HVX_Vector * restrict d = (HVX_Vector *) (out + k * tp->out_stride);
+        const uint8_t * base = in + k * tp->elem_size;
+        if (nvecs == 2) {
+            for (uint32_t i = 0; i < n0; ++i) {
+                const HVX_Vector * s = (const HVX_Vector *) (base + i * tp->in_stride);
+                d[2 * i] = s[0];
+                d[2 * i + 1] = s[1];
+            }
+        } else if (nvecs == 4) {
+            for (uint32_t i = 0; i < n0; ++i) {
+                const HVX_Vector * s = (const HVX_Vector *) (base + i * tp->in_stride);
+                d[4 * i] = s[0];
+                d[4 * i + 1] = s[1];
+                d[4 * i + 2] = s[2];
+                d[4 * i + 3] = s[3];
+            }
+        } else {
+            for (uint32_t i = 0; i < n0; ++i) {
+                const HVX_Vector * s = (const HVX_Vector *) (base + i * tp->in_stride);
+                for (uint32_t v = 0; v < nvecs; ++v) {
+                    d[i * nvecs + v] = s[v];
+                }
+            }
+        }
+    }
+}
+
+// Pipelined tile worker: DMA in -> transpose -> DMA out
+static inline __attribute__((always_inline)) void cpy_transpose_tiled(
+    const htp_thread_t * th, unsigned int ith, void * data, bool vector_blocks) {
     struct htp_copy_context * ct = (struct htp_copy_context *) data;
     struct htp_ops_context * octx = ct->octx;
     const struct htp_copy_transpose_params * tp = &ct->kparams->u.transpose;
@@ -284,7 +317,7 @@ static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsi
     const uint32_t in_stride  = tp->in_stride;
     const uint32_t out_stride = tp->out_stride;
 
-    const HVX_Vector offsets   = tp->packed <= 1 ? cpy_transpose_offsets(tp) : Q6_V_vzero();
+    const HVX_Vector offsets   = (!vector_blocks && tp->packed <= 1) ? cpy_transpose_offsets(tp) : Q6_V_vzero();
     const uint32_t packed_mu   = (ne0 - 1) * in_stride + 127;
     const uint32_t packed_step = 128 >> tp->log2_r;
     const uint32_t epv         = 1u << tp->log2_r;
@@ -329,7 +362,9 @@ static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsi
         }
 
         htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t);
-        if (tp->packed == 1) {
+        if (vector_blocks) {
+            cpy_transpose_vec(tp, in, out, n0, nk);
+        } else if (tp->packed == 1) {
             const uint32_t nvec = (nk * ne0 * es + 127) >> 7;
             if (es != 2) {
                 #pragma unroll(4)
@@ -379,11 +414,14 @@ static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsi
                 }
             }
         }
-        hvx_gather_sync(out);
+        if (!vector_blocks) {
+            hvx_gather_sync(out);
+        }
         htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) t);
 
-        const uint32_t doff = a0 * es + ak * tp->dst_nb[0] + cur.i2 * tp->dst_nb[1] + cur.i3 * tp->dst_nb[2];
-        if (tp->packed) {
+        const dma_addr_t doff = (dma_addr_t) a0 * es + (dma_addr_t) ak * tp->dst_nb[0] +
+                                (dma_addr_t) cur.i2 * tp->dst_nb[1] + (dma_addr_t) cur.i3 * tp->dst_nb[2];
+        if (!vector_blocks && tp->packed) {
             const uint32_t n = nk * ne0 * es;
             dma_queue_push(dma_q, dma_make_data(dst + doff, out), n, n, n, 1);
         } else {
@@ -394,6 +432,14 @@ static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsi
     }
 
     dma_queue_flush(dma_q);
+}
+
+static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    cpy_transpose_tiled(th, ith, data, false);
+}
+
+static void cpy_thread_transpose_vec(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    cpy_transpose_tiled(th, ith, data, true);
 }
 
 #define DEFINE_CPY_CONVERT_BLOCK(NAME, CONV_FUNC)                                             \
@@ -755,7 +801,7 @@ static int cpy_transpose(struct htp_ops_context * octx, const struct htp_copy_ke
         ct.packed_offsets = tab;
     }
 
-    work_queue_run(octx->ctx->hvx_queue, cpy_thread_transpose, &ct, n_hvx);
+    work_queue_run(octx->ctx->hvx_queue, tp->elem_size > 128 ? cpy_thread_transpose_vec : cpy_thread_transpose, &ct, n_hvx);
     return HTP_STATUS_OK;
 }
 
