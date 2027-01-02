@@ -78,6 +78,7 @@
 #include "ggml-sycl/set_rows.hpp"
 #include "ggml-sycl/set.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
+#include "ggml-sycl/moe-reduce.hpp"
 #include "ggml-sycl/lightning-indexer.hpp"
 #include "ggml-sycl/conv2d.hpp"
 #include "ggml-sycl/conv2d-dw.hpp"
@@ -7257,6 +7258,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (nodes_to_skip != 0) {
             i += nodes_to_skip;
             continue;
+        }
+        if (node->op == GGML_OP_MUL) {
+            const int moe_skip = ggml_sycl_moe_reduce_fused(*sycl_ctx, cgraph, i);
+            if (moe_skip > 0) {
+                i += moe_skip;
+                continue;
+            }
         }
 #ifndef NDEBUG
         assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
