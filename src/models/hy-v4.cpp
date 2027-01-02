@@ -184,6 +184,7 @@ llama_memory_i * llama_model_hy_v4::create_memory(const llama_memory_params & pa
             params.no_alloc,
             params.type_k,
             params.type_v,
+            params.type_k_idx,
             !cparams.flash_attn,
             cparams.offload_kqv,
             cparams.kv_unified,

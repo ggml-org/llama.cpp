@@ -1229,6 +1229,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
                      bool   no_alloc,
                 ggml_type   type_k,
                 ggml_type   type_v,
+                ggml_type   type_k_idx,
                      bool   v_trans,
                      bool   offload,
                      bool   swa_full,
@@ -1391,7 +1392,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             __func__, dsv4_comp_size(kv_size, ratio_csa));
 
     kv_lid = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_lid, type_k, type_v,
+            model, no_alloc, hparams_lid, type_k_idx, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr);
 

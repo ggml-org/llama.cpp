@@ -178,6 +178,12 @@ static const llm_fused_op_probe llm_fused_op_out_prod_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static bool llama_model_has_indexer_cache(const llama_model & model) {
+    return model.hparams.indexer_head_size > 0 &&
+           model.arch != LLM_ARCH_DEEPSEEK41 &&
+           model.arch != LLM_ARCH_CLEF2;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -412,9 +418,13 @@ llama_context::llama_context(
         }
     }
 
+    if (params.type_k_idx == GGML_TYPE_COUNT || !llama_model_has_indexer_cache(model)) {
+        params.type_k_idx = params.type_k;
+    }
+
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
-    cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
+    cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v) || ggml_is_quantized(params.type_k_idx);
 
     // resolved for each reserve, see resolve_act_type()
     cparams.act_type_req = params.type_act;
@@ -610,12 +620,13 @@ llama_context::llama_context(
     // init the memory module
     if (!hparams.vocab_only) {
         params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
-            /*.swa_full  =*/ params.swa_full,
-            /*.ctx_type  =*/ cparams.ctx_type,
-            /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
-            /*.no_alloc  =*/ model.no_alloc(),
+            /*.type_k     =*/ params.type_k,
+            /*.type_v     =*/ params.type_v,
+            /*.type_k_idx =*/ params.type_k_idx,
+            /*.swa_full   =*/ params.swa_full,
+            /*.ctx_type   =*/ cparams.ctx_type,
+            /*.mem_other  =*/ llama_get_memory(cparams.ctx_other),
+            /*.no_alloc   =*/ model.no_alloc(),
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -5531,6 +5542,7 @@ llama_context_params llama_context_default_params() {
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.type_act                    =*/ GGML_TYPE_F32,
+        /*.type_k_idx                  =*/ GGML_TYPE_COUNT,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_cache_host_size         =*/ 0,
@@ -5591,6 +5603,28 @@ llama_context * llama_init_from_model(
     if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) && params.type_k != params.type_v) {
         LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
         return nullptr;
+    }
+
+    if (params.type_k_idx != GGML_TYPE_COUNT) {
+        if (!llama_model_has_indexer_cache(*model)) {
+            LLAMA_LOG_WARN("%s: the model has no separate indexer cache - ignoring the indexer K cache type\n", __func__);
+            params.type_k_idx = GGML_TYPE_COUNT;
+        } else {
+            if (params.type_k_idx == GGML_TYPE_F8_E4M3) {
+                LLAMA_LOG_ERROR("%s: FP8 cache is not supported for indexer keys\n", __func__);
+                return nullptr;
+            }
+            const int64_t block_size = uint32_t(params.type_k_idx) < GGML_TYPE_COUNT ? ggml_blck_size(params.type_k_idx) : 0;
+            if (block_size <= 0) {
+                LLAMA_LOG_ERROR("%s: invalid indexer K cache type %d\n", __func__, (int) params.type_k_idx);
+                return nullptr;
+            }
+            if (model->hparams.indexer_head_size % block_size != 0) {
+                LLAMA_LOG_ERROR("%s: indexer head size %u is not divisible by the %s block size\n",
+                        __func__, model->hparams.indexer_head_size, ggml_type_name(params.type_k_idx));
+                return nullptr;
+            }
+        }
     }
 
     const bool fp8_cache = params.type_k == GGML_TYPE_F8_E4M3 || params.type_v == GGML_TYPE_F8_E4M3;

@@ -628,6 +628,7 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
     ggml_type act_type     = GGML_TYPE_F32; // activation data type (BF16 only where supported)
+    ggml_type cache_type_k_idx = GGML_TYPE_COUNT; // inherit cache_type_k unless overridden
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     size_t moe_cache_host_size = 0;     // host cache size in bytes for routed MoE experts read from the model files

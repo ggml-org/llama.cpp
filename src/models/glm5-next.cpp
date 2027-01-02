@@ -211,6 +211,7 @@ llama_memory_i * llama_model_glm5_next::create_memory(const llama_memory_params 
         /* no_alloc          */ params.no_alloc,
         /* attn_type_k       */ params.type_k,
         /* attn_type_v       */ params.type_v,
+        /* idx_type_k        */ params.type_k_idx,
         /* attn_v_trans      */ !cparams.flash_attn,
         /* attn_kv_size      */ cparams.n_ctx_seq,
         /* attn_n_swa        */ hparams.n_swa,

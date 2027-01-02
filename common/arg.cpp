@@ -2575,6 +2575,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(
+        {"-ctki", "--cache-type-k-indexer"}, "TYPE",
+        "K cache data type for the sparse attention indexer (same types as --cache-type-k except f8_e4m3, default: inherit --cache-type-k)",
+        [](common_params & params, const std::string & value) {
+            params.cache_type_k_idx = kv_cache_type_from_str(value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_TYPE_K_INDEXER"));
+    add_opt(common_arg(
         {"--act-type"}, "TYPE",
         string_format(
             "activation data type, bf16 is used only where the model and the devices support it, else f32\n"

@@ -38,6 +38,7 @@ int main(int argc, char ** argv) {
         LOG_INF("%s: force changing v cache type to f32 due to a lack of f16 support for OUT_PROD\n", __func__);
         params.cache_type_v = GGML_TYPE_F32;
     }
+    params.cache_type_k_idx = GGML_TYPE_COUNT;
 
     llama_backend_init();
     llama_numa_init(params.numa);
