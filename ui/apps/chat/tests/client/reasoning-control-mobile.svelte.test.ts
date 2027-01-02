@@ -6,7 +6,7 @@ import { ServerRole } from '#lib/enums/index.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { page } from 'vitest/browser';
-import { render } from 'vitest-browser-svelte';
+import { cleanup, render } from 'vitest-browser-svelte';
 
 const PHONE = { height: 844, width: 390 };
 const DESKTOP = { height: 900, width: 1280 };
@@ -18,6 +18,7 @@ describe('reasoning control on a phone', () => {
 	});
 
 	afterEach(async () => {
+		cleanup();
 		await page.viewport(DESKTOP.width, DESKTOP.height);
 	});
 

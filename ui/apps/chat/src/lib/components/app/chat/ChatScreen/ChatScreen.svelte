@@ -338,8 +338,8 @@
 <svelte:window onkeydown={handleKeydown} onscroll={() => stick.handleScroll()} />
 
 <div
-	style:--chat-form-bottom-position={chatFormBottomPosition}
-	style:--chat-form-side-inset={chatFormSideInset}
+	style:--chat-form-bottom-position="var(--webview-form-bottom, {chatFormBottomPosition})"
+	style:--chat-form-side-inset="var(--webview-form-side, {chatFormSideInset})"
 	class={[
 		'chat-screen flex grow flex-col min-h-[calc(100dvh-1rem)] md:min-h-[calc(100dvh-var(--titlebar-area-height)-var(--chat-tabs-offset,0px))] px-4 md:py-0 pt-(--page-top) pb-48',
 		// a chat's form row reaches the window's bottom (it pads itself, see ChatForm). By where
@@ -357,7 +357,7 @@
 >
 	<!-- a phone pins the gauge to the top right, across from the menu toggle; like the toggle,
 		     it steps aside while the expanded chat form covers the screen and its collapse key -->
-	{#if deviceStore.isMobile && showContextGauge.current && !uiStore.isComposerExpanded}
+	{#if deviceStore.isMobile && !deviceStore.isMobileWebView && showContextGauge.current && !uiStore.isComposerExpanded}
 		<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
 			<ChatFormContextGauge
 				class="sidebar-reveal-pin-top fixed top-(--corner-control-top) right-4 z-20"
@@ -406,11 +406,7 @@
 			// on a phone the expanded form is a sheet: flush with the screen's sides and bottom
 			uiStore.isComposerExpanded
 				? 'bottom-0 right-0 left-0'
-				: deviceStore.isStandalone
-					? 'bottom-6 right-4 left-4'
-					: deviceStore.isIOSSafari
-						? 'bottom-2 left-2 right-2'
-						: 'bottom-3 right-2 left-2',
+				: 'inset-x-(--chat-form-side-inset) bottom-(--chat-form-bottom-position)',
 			// Lifted on a new chat until the resting card's top edge is on the screen's middle,
 			// by its sticky bottom offset and not a translate, which a quick reversal starts a
 			// frame ahead of the card's height
@@ -424,7 +420,9 @@
 		]}
 		data-chat-form-lifted={isFormLifted || undefined}
 	>
-		<ChatScreenGreeting faded={uiStore.isComposerExpanded} isEmpty={isFormLifted} />
+		{#if !deviceStore.isMobileWebView}
+			<ChatScreenGreeting faded={uiStore.isComposerExpanded} isEmpty={isFormLifted} />
+		{/if}
 
 		<ChatScreenServerError />
 

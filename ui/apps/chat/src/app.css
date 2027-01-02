@@ -120,6 +120,63 @@
 	}
 }
 
+/* A mobile wrapper opts in on the root when it draws the page edge to edge. */
+@media (width < 48rem) {
+	:root[data-mobile-webview] {
+		--corner-control-top: max(0.5rem, var(--safe-area-top));
+		--webview-form-bottom: 1.5rem;
+		--webview-form-side: 1rem;
+
+		.chat-screen .sidebar-reveal-pin-top {
+			height: 2.75rem;
+		}
+
+		button.sidebar-reveal-pin-top,
+		.sidebar-reveal-content :where(.matte-key) {
+			width: 2.75rem;
+			height: 2.75rem;
+		}
+
+		.sidebar-reveal-content {
+			--action-inset: 1.75rem;
+			--action-size: 3rem;
+			--actions-height: calc(var(--action-size) + var(--action-inset));
+			position: relative;
+		}
+
+		[data-sidebar-list-scroller] {
+			padding-bottom: calc(var(--actions-height) + 1rem);
+			scroll-padding-bottom: var(--actions-height);
+			mask-image: linear-gradient(black calc(100% - var(--actions-height)), transparent);
+		}
+
+		.sidebar-mobile-actions {
+			position: absolute;
+			inset: auto var(--action-inset) var(--action-inset);
+			padding: 0;
+			pointer-events: none;
+
+			& > button {
+				pointer-events: auto;
+				width: var(--action-size);
+				height: var(--action-size);
+				border-radius: 50%;
+				padding: 0;
+				backdrop-filter: blur(12px);
+			}
+
+			& > button svg {
+				width: 1.375rem;
+				height: 1.375rem;
+			}
+
+			& > button > span {
+				@apply sr-only;
+			}
+		}
+	}
+}
+
 @media (min-width: 640px) {
 	:root {
 		--chat-form-area-height: 24rem;

@@ -40,7 +40,8 @@
 		disabled?: boolean;
 		forceForegroundText?: boolean;
 		onModelChange?: (modelId: string, modelName: string) => Promise<boolean> | boolean | void;
-		/** The chat's reasoning effort beside the selector. */
+		showContext?: boolean;
+		showPermissionMode?: boolean;
 		showReasoning?: boolean;
 		/** The trigger's look: clear under the chat form, a secondary button beside a message. */
 		triggerVariant?: 'ghost' | 'secondary';
@@ -52,6 +53,8 @@
 		disabled = false,
 		forceForegroundText = false,
 		onModelChange,
+		showContext = false,
+		showPermissionMode = false,
 		showReasoning = false,
 		triggerVariant = 'ghost',
 		useGlobalSelection = false
@@ -59,17 +62,17 @@
 
 	// a phone opens the picker in a drawer, a desktop keeps the anchored dropdown
 	let isMobile = $derived(deviceStore.isMobile);
+	const reasoningInSheet = $derived(deviceStore.isMobileWebView && showReasoning);
 
-	// clear means no fill and no blur at rest, so it shows the colour behind it; in a phone's chat
-	// form the trigger is a key like the + beside it
 	const triggerClass = $derived(
 		buttonVariants({
 			class: [
 				CHAT_FORM_CONTROL_TEXT_CLASS,
 				MODEL_TRIGGER_PADDING_CLASS,
+				deviceStore.isMobileWebView && triggerVariant === 'ghost' && 'min-w-0 shrink',
 				triggerVariant !== 'ghost'
 					? undefined
-					: isMobile
+					: isMobile && !deviceStore.isMobileWebView
 						? CHAT_FORM_KEY_SURFACE_CLASS
 						: MODEL_TRIGGER_CLEAR_CLASS
 			],
@@ -298,8 +301,6 @@
 		{/if}
 	</span>
 
-	<!-- just the model's name: the chat form shows its loading spinner where the context gauge sits -->
-
 	{#if triggerLoading}
 		<ModelLoadHighlight percent={triggerLoadPercent} />
 	{/if}
@@ -335,55 +336,6 @@
 	{:else}
 		<span class="text-caption text-muted-foreground">No models yet.</span>
 	{/if}
-{:else if ms.isMultiModel}
-	{#if isMobile}
-		<button
-			class={[triggerClass, MODEL_TRIGGER_PHONE_CLASS]}
-			disabled={disabled || ms.updating}
-			onclick={() => ms.handleOpenChange(true)}
-			style="max-width: min(calc(100vw-4rem), 32rem)"
-			type="button"
-		>
-			{@render selectorTriggerInner()}
-		</button>
-
-		{@render reasoningTrigger()}
-
-		<ModelsSelectorSheet
-			bind:open={isOpen}
-			activeId={ms.activeId}
-			emptyMessage={ms.emptyMessage}
-			favoriteItems={ms.favoriteItems}
-			groups={ms.groupedFilteredOptions}
-			hideOrgName={!showOrgName}
-			{highlightedId}
-			isEmpty={ms.isEmpty && ms.isCurrentModelInCache}
-			loadedItems={ms.loadedItems}
-			onOpenChange={ms.handleOpenChange}
-			onSearchChange={(v) => ms.setSearchTerm(v)}
-			onSearchKeyDown={handleSearchKeyDown}
-			onSelect={ms.handleSelect}
-			{quickItems}
-			searchTerm={ms.searchTerm}
-			unavailableModel={ms.isCurrentModelInCache ? null : displayModel}
-		/>
-	{:else}
-		<ModelsSelectorDropdown
-			bind:open={isOpen}
-			currentModel={displayModel}
-			disabled={disabled || isOffline}
-			{highlightedId}
-			{ms}
-			onHighlight={(id) => (highlightedId = id)}
-			onModelKeyAction={(id, unload) => void handleModelKeyAction(id, unload)}
-			onSearchKeyDown={handleSearchKeyDown}
-			{showOrgName}
-			{showTriggerBadges}
-			{triggerVariant}
-		/>
-
-		{@render reasoningTrigger()}
-	{/if}
 {:else if isMobile}
 	<!-- a phone has no manager: the single model still gets the drawer, so its
 	     load control, actions and information stay reachable -->
@@ -397,11 +349,14 @@
 		{@render selectorTriggerInner()}
 	</button>
 
-	{@render reasoningTrigger()}
+	{#if !reasoningInSheet}
+		{@render reasoningTrigger()}
+	{/if}
 
 	<ModelsSelectorSheet
 		bind:open={isOpen}
 		activeId={ms.activeId}
+		{disabled}
 		emptyMessage={ms.emptyMessage}
 		favoriteItems={ms.favoriteItems}
 		groups={ms.groupedFilteredOptions}
@@ -415,8 +370,27 @@
 		onSelect={ms.handleSelect}
 		{quickItems}
 		searchTerm={ms.searchTerm}
+		{showContext}
+		{showPermissionMode}
+		showReasoning={reasoningInSheet}
 		unavailableModel={ms.isCurrentModelInCache ? null : displayModel}
 	/>
+{:else if ms.isMultiModel}
+	<ModelsSelectorDropdown
+		bind:open={isOpen}
+		currentModel={displayModel}
+		disabled={disabled || isOffline}
+		{highlightedId}
+		{ms}
+		onHighlight={(id) => (highlightedId = id)}
+		onModelKeyAction={(id, unload) => void handleModelKeyAction(id, unload)}
+		onSearchKeyDown={handleSearchKeyDown}
+		{showOrgName}
+		{showTriggerBadges}
+		{triggerVariant}
+	/>
+
+	{@render reasoningTrigger()}
 {:else}
 	<!-- a lone llama.cpp server has nothing to choose from: the trigger opens the
 	     manager instead, so the button is its own affordance. With the manager hidden

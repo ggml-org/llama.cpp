@@ -356,7 +356,7 @@
 	<div aria-hidden="true" class="titlebar-drag-region z-20"></div>
 {/if}
 
-<Tooltip.Provider delayDuration={TOOLTIP_DELAY_DURATION}>
+<Tooltip.Provider delayDuration={TOOLTIP_DELAY_DURATION} disabled={deviceStore.isMobile}>
 	<!-- clip, not hide: the page slid aside for the phone sidebar must not widen the document,
 		 or iOS pans it sideways and leaves it stuck there -->
 	<div class="flex flex-col overflow-x-clip md:flex-row">

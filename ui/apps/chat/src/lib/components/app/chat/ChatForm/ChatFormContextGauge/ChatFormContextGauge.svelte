@@ -68,7 +68,7 @@
 	/>
 {/snippet}
 
-<!-- a phone's tap opens the drawer the chat form renders; elsewhere a click opens the popover -->
+<!-- The WebView uses the sheet for context. Keep monitoring usage without a dial. -->
 {#if deviceStore.isMobile}
 	{#if corner}
 		<!-- a phone's corner key, the same glass key as the menu key across from it -->
@@ -81,7 +81,7 @@
 		>
 			{@render dial('key')}
 		</GlassKey>
-	{:else}
+	{:else if !deviceStore.isMobileWebView}
 		<button
 			aria-expanded={gaugePopup.open}
 			aria-haspopup="dialog"

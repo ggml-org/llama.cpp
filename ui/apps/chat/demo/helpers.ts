@@ -123,13 +123,13 @@ const DEMO_CHAT_NAMES = [
 ];
 
 /** Adds `count` empty conversations to the library, so a list has enough chats to fold. */
-async function seedChats(page: Page, count: number): Promise<void> {
+export async function seedChats(page: Page, count: number, pinnedCount = 0): Promise<void> {
 	await page.goto('/');
 	await page
 		.getByRole('textbox', { name: 'Type a message...' })
 		.waitFor({ timeout: APP_READY_TIMEOUT_MS });
 	await page.evaluate(
-		async ({ database, hourMs, names, store, total }) => {
+		async ({ database, hourMs, names, pinned, store, total }) => {
 			const request = indexedDB.open(database);
 			const db = await new Promise<IDBDatabase>((resolve, reject) => {
 				request.onsuccess = () => resolve(request.result);
@@ -142,7 +142,8 @@ async function seedChats(page: Page, count: number): Promise<void> {
 					currNode: null,
 					id: `demo-chat-${i}`,
 					lastModified: Date.now() - i * hourMs,
-					name: names[i % names.length]
+					name: names[i % names.length],
+					pinned: i < pinned
 				});
 			}
 
@@ -153,6 +154,7 @@ async function seedChats(page: Page, count: number): Promise<void> {
 			database: DEMO_DATABASE,
 			hourMs: HOUR_MS,
 			names: DEMO_CHAT_NAMES,
+			pinned: pinnedCount,
 			store: DEMO_CONVERSATIONS_STORE,
 			total: count
 		}
