@@ -37,6 +37,7 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
 
     // Make sure all previously submitted commands in other devices are finished.
     sync_with_other_backends(backend_ctx);
+    ggml_cl_flush_writes(backend_ctx);
 
 #ifdef GGML_OPENCL_SOA_Q
     if (tensor->type == GGML_TYPE_Q2_K) {
@@ -1803,6 +1804,14 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
     }
 
     ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
+
+    if (ggml_cl_use_staging(dev_ctx, buffer, size)) {
+        backend_ctx->staging_read.allocate(context, size);
+        CL_CHECK(clEnqueueCopyBuffer(queue, extra->data_device, backend_ctx->staging_read.buffer,
+            extra->offset + tensor->view_offs + offset, 0, size, 0, NULL, NULL));
+        CL_CHECK(clEnqueueReadBuffer(queue, backend_ctx->staging_read.buffer, CL_TRUE, 0, size, data, 0, NULL, NULL));
+        return;
+    }
 
     CL_CHECK(clEnqueueReadBuffer(
         queue, extra->data_device, CL_TRUE, extra->offset + tensor->view_offs + offset,

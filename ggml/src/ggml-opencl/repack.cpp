@@ -178,6 +178,41 @@ static cl_mem ggml_cl_create_temp_upload_buffer(
     return buf;
 }
 
+// On the Adreno 619 and 650 every host access flushes the CPU caches for the whole cl_mem.
+// Go through a small buffer when the access is a small part of a large one.
+// GGML_OPENCL_STAGING=0/1 forces either way.
+bool ggml_cl_use_staging(const ggml_backend_opencl_device_context * dev_ctx, ggml_backend_buffer_t buffer, size_t size) {
+    static const int env = [] {
+        const char * e = getenv("GGML_OPENCL_STAGING");
+        return (e && e[0]) ? (e[0] != '0' ? 1 : 0) : -1;
+    }();
+    const bool on = env >= 0 ? env == 1 :
+        dev_ctx->device_version.find("Adreno(TM) 619") != std::string::npos ||
+        dev_ctx->device_version.find("Adreno(TM) 650") != std::string::npos;
+    return on && size > 0 && size <= buffer->size / 4 &&
+           ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
+// The scheduler synchronizes before each graph input, so a copy per input costs a GPU round trip
+// each. Queue them on the host and send them with one write before the buffer is used.
+void ggml_cl_flush_writes(ggml_backend_opencl_context * backend_ctx) {
+    if (backend_ctx->queued_writes.empty()) {
+        return;
+    }
+
+    cl_command_queue queue = backend_ctx->queue;
+    const size_t size = backend_ctx->queued_data.size();
+
+    backend_ctx->staging_write.allocate(backend_ctx->context, size);
+    CL_CHECK(clEnqueueWriteBuffer(queue, backend_ctx->staging_write.buffer, CL_TRUE, 0, size, backend_ctx->queued_data.data(), 0, NULL, NULL));
+    for (const auto & w : backend_ctx->queued_writes) {
+        CL_CHECK(clEnqueueCopyBuffer(queue, backend_ctx->staging_write.buffer, w.dst, w.src_offset, w.dst_offset, w.size, 0, NULL, NULL));
+        CL_CHECK(clReleaseMemObject(w.dst));
+    }
+    backend_ctx->queued_writes.clear();
+    backend_ctx->queued_data.clear();
+}
+
 void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer->buft->device->context;
     ggml_backend_opencl_context * backend_ctx = dev_ctx->backend_ctx;
@@ -2753,6 +2788,20 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
 
     ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
     GGML_ASSERT(extra);
+
+    if (ggml_cl_use_staging(dev_ctx, buffer, size)) {
+        auto & queued = backend_ctx->queued_data;
+        const size_t pos = GGML_PAD(queued.size(), 64);
+        queued.resize(pos + size);
+        memcpy(queued.data() + pos, data, size);
+        CL_CHECK(clRetainMemObject(extra->data_device));
+        backend_ctx->queued_writes.push_back({ extra->data_device, extra->offset + tensor->view_offs + offset, pos, size });
+        if (queued.size() >= 1024*1024) {
+            ggml_cl_flush_writes(backend_ctx);
+        }
+        return;
+    }
+    ggml_cl_flush_writes(backend_ctx);
 
     // a view reuses its parent's extra, whose offset does not include view_offs
     CL_CHECK(clEnqueueWriteBuffer(
