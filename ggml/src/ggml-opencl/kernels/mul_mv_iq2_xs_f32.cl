@@ -264,15 +264,24 @@ kernel void kernel_mul_mv_id_iq2_xs_f32(
 
         // keep the trip count fixed and clamp instead of skipping: rows past
         // ne01 re-read the last row, and their sums are dropped at the store
+        // every row's words before any math: the 8 rows' loads go out together
+        ushort4 qa[MVID_NDST];
+        uchar   sa[MVID_NDST];
+        half    da[MVID_NDST];
         for (int row = 0; row < MVID_NDST; row++) {
             int rsafe = min(first_row + row, ne01 - 1);
             global block_iq2_xs * xb = (global block_iq2_xs *)(xrow + rsafe*nb01);
+            qa[row] = vload4(0, xb->qs + 4*it);
+            sa[row] = xb->scales[it];
+            da[row] = xb->d;
+        }
 
-            uchar scb = xb->scales[it];
-            float dlo = (float)xb->d * (0.5f + (float)(scb & 0xf)) * 0.25f;
-            float dhi = (float)xb->d * (0.5f + (float)(scb >>  4)) * 0.25f;
+        for (int row = 0; row < MVID_NDST; row++) {
+            uchar scb = sa[row];
+            float dlo = (float)da[row] * (0.5f + (float)(scb & 0xf)) * 0.25f;
+            float dhi = (float)da[row] * (0.5f + (float)(scb >>  4)) * 0.25f;
 
-            global ushort * q16 = xb->qs + 4*it;
+            const ushort q16[4] = { qa[row].s0, qa[row].s1, qa[row].s2, qa[row].s3 };
 
             float alo = 0.f, ahi = 0.f;
             for (int l = 0; l < 4; ++l) {

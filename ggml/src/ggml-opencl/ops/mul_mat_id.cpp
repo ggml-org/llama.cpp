@@ -1061,6 +1061,89 @@ static void ggml_cl_mul_mat_id_float(ggml_backend_t backend, const ggml_tensor *
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// The same prefill over cl_qcom_kernel_cooperative_matrix (850): the expert weights are dequantized
+// from their GGUF blocks into f16 tiles for the matrix unit (kernel_gemm_moe_iq_f32_coopmat). The f32
+// tiled GEMM above reached ~0.9 TFLOP/s on iq2_xxs; the 850's coopmat q4_K GEMM runs ~12.
+// GGML_OPENCL_MOE_IQ_COOPMAT=0 opts out.
+static bool ggml_cl_moe_gemm_iq_coopmat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1,
+                                        const ggml_tensor * src2, ggml_tensor * dst, cl_kernel kernel, cl_mem grid_img) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    static const bool on = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_IQ_COOPMAT");
+        return !(e && strcmp(e, "0") == 0);
+    }();
+    if (!on || kernel == nullptr || grid_img == nullptr || backend_ctx->gpu_family != ADRENO ||
+        backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16 == nullptr) {
+        return false;
+    }
+
+    const int ne00 = src0->ne[0];
+    const int ne01 = src0->ne[1];
+    const int ne02 = src0->ne[2];
+    const int ne11 = src1->ne[1];
+    const int ne12 = src1->ne[2];
+    const int ne20 = src2->ne[0];
+    const int ne21 = src2->ne[1];
+    const cl_ulong nb01 = src0->nb[1];
+    const cl_ulong nb02 = src0->nb[2];
+
+    if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) {
+        return false;
+    }
+    const unsigned short map_ratio = (unsigned short) (ne20 / ne11);
+    if (!((map_ratio == 1) || (map_ratio == ne20)) || ne00 % 256 != 0 || ne01 % 64 != 0) {
+        return false;
+    }
+
+    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *) src0->extra;
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *) src1->extra;
+    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) dst->extra;
+    const cl_ulong offset0 = extra0->offset + src0->view_offs;
+    const cl_ulong offset1 = extra1->offset + src1->view_offs;
+    const cl_ulong offsetd = extrad->offset + dst->view_offs;
+
+    const int n_tile_size = 32;
+    const int max_post_router_tile = (ne20 * ne21 / n_tile_size) + ne02;
+    cl_int status;
+
+    if (ggml_cl_moe_reorder_needed(backend_ctx, src0, src2)) {
+        moe_router_reoerder(backend, src2, ne20);
+        backend_ctx->toggle_reorder = false;
+    }
+
+    cl_buffer_region region;
+    region.origin = 0;
+    region.size = sizeof(int) * max_post_router_tile * n_tile_size;
+    cl_mem buf_src2 = clCreateSubBuffer(backend_ctx->prealloc_post_router.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+
+    region.origin = 0;
+    region.size = sizeof(short) * max_post_router_tile;
+    cl_mem buf_src2_emap = clCreateSubBuffer(backend_ctx->prealloc_emap.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+
+    region.origin = offset1;
+    region.size = (size_t) src1->ne[0] * ne11 * ne12 * sizeof(float);
+    cl_mem sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+
+    // the arguments past the shared coopmat ones: where the AoS expert blocks are
+    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &offset0));
+    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &nb01));
+    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb02));
+    ggml_cl_moe_gemm_coopmat(backend_ctx, kernel, { extra0->data_device, grid_img },
+            sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd,
+            (size_t) dst->ne[0] * dst->ne[1] * dst->ne[2], dst,
+            ne00, ne01, map_ratio, max_post_router_tile, n_tile_size);
+
+    clReleaseMemObject(sub_buf_src1_pre);
+    clReleaseMemObject(buf_src2);
+    clReleaseMemObject(buf_src2_emap);
+    return true;
+}
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
+
 void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) {
         ggml_cl_mul_mat_id_float(backend, src0, src1, dst);
@@ -4308,12 +4391,28 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     mv_grid = backend_ctx->iq3_s_grid_image;
                     break;
                 default:
-                    kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq1_m_f32;
-                    gemm   = backend_ctx->mul_mat_id.kernel_gemm_moe_iq1_m_f32_aos;
+                    kernel  = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq1_m_f32;
+                    gemm    = backend_ctx->mul_mat_id.kernel_gemm_moe_iq1_m_f32_aos;
+                    mv_grid = backend_ctx->iq1_s_grid_image;
                     break;
             }
             GGML_ASSERT(kernel != nullptr);
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+            {
+                int ct = -1;
+                cl_mem cgrid = nullptr;
+                switch (src0->type) {
+                    case GGML_TYPE_IQ2_XXS: ct = 0; cgrid = backend_ctx->iq2_xxs_grid_image; break;
+                    case GGML_TYPE_IQ2_XS:  ct = 1; cgrid = backend_ctx->iq2_xs_grid_image;  break;
+                    case GGML_TYPE_IQ2_S:   ct = 2; cgrid = backend_ctx->iq2_s_grid_image;   break;
+                    case GGML_TYPE_IQ1_M:   ct = 3; cgrid = backend_ctx->iq1_s_grid_image;   break;
+                    default: break;
+                }
+                if (ct >= 0 && ggml_cl_moe_gemm_iq_coopmat(backend, src0, src1, src2, dst,
+                                                           backend_ctx->mul_mat_id.kernel_gemm_moe_iq_coopmat[ct], cgrid)) {
+                    return;
+                }
+            }
             if (ggml_cl_moe_gemm_iq_aos(backend, src0, src1, src2, dst, gemm, grid_img)) {
                 return;
             }
@@ -4331,7 +4430,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             } else {
                 GGML_ASSERT(false && "TODO: Unknown GPU");
             }
-            if (src0->type != GGML_TYPE_IQ1_M) {
+            {
                 // MVID_NDST (8) rows per row group; on short rows the kernel puts its spare
                 // super-block lanes on more row groups, same arithmetic as the kernel
                 const int bstride = sgs / 8;
@@ -4362,7 +4461,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne1));
             if (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
                 src0->type == GGML_TYPE_IQ2_S   || src0->type == GGML_TYPE_IQ3_XXS ||
-                src0->type == GGML_TYPE_IQ3_S) {
+                src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ1_M) {
                 if (mv_grid == nullptr) {
                     mv_grid = grid_img;
                 }
