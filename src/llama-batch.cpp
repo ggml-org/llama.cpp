@@ -1378,6 +1378,7 @@ void llama_batch_ext::clear() {
     span_types.clear();
     n_embd = 0;
     embd_tensor = nullptr;
+    generation = false;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1722,6 +1723,10 @@ bool llama_batch_ext_set_pool_span_type(llama_batch_ext * batch, int32_t span, l
 
 bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_t scope) {
     return batch->set_attn_scope(idx, scope);
+}
+
+void llama_batch_ext_set_generation(llama_batch_ext * batch, bool value) {
+    batch->generation = value;
 }
 
 // llama_batch_compat

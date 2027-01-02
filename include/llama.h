@@ -412,6 +412,13 @@ extern "C" {
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
         size_t moe_cache_host_size; // host RAM tier in bytes between the device cache and the model files, 0 = disabled [EXPERIMENTAL]
 
+        // CPU affinity of the threadpool that computes the CPU share of the MoE cache misses (see --moe-cache-cpu-share).
+        // Without it that pool inherits the process affinity and spreads over every core, including the E-cores of a
+        // hybrid CPU. Set this to the same mask as the generation threads (-C / --cpu-mask) to keep the CPU share on them.
+        // All-zero (the default) leaves the affinity untouched. [EXPERIMENTAL]
+        bool   moe_cpu_mask[GGML_MAX_N_THREADS]; // mask of the CPUs the CPU-share pool may run on, all-zero = default affinity
+        bool   moe_cpu_strict;                   // true = one CPU per thread from moe_cpu_mask, false = every thread may use any of them
+
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
         // Linux and macOS only [EXPERIMENTAL]
         const char * kv_offload_dir;
@@ -1122,6 +1129,12 @@ extern "C" {
                                        const llama_pos * pos);
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
+
+    // Set whether the batch contains only generated tokens (e.g. speculative decoding verification).
+    // Multi-token ubatches normally use the batch threadpool; when set, they use the generation threadpool.
+    LLAMA_API void llama_batch_ext_set_generation(
+                                struct llama_batch_ext * batch,
+                                                   bool  value);
 
     // Return values are the same as llama_decode()
     LLAMA_API int32_t llama_process(

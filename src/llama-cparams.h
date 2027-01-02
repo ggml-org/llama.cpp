@@ -86,6 +86,10 @@ struct llama_cparams {
     float  moe_cache_cpu_share;
     size_t moe_cache_host_size;
 
+    // CPU affinity of the threadpool that computes the CPU share of the MoE cache misses, see llama_context_params::moe_cpu_mask
+    bool   moe_cpu_mask[GGML_MAX_N_THREADS] = {};
+    bool   moe_cpu_strict                   = false;
+
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer

@@ -1122,6 +1122,7 @@ struct common_threadpools {
     common_threadpools & operator=(const common_threadpools &) = delete;
 
     void init(llama_context * ctx, const common_params & params);
+    void init(llama_context * ctx, const common_cpu_params & cpuparams, const common_cpu_params & cpuparams_batch);
 
 private:
     ggml_threadpool * threadpool       = nullptr;
@@ -1190,6 +1191,7 @@ struct common_batch {
     llama_batch_ext_ptr batch;
 
     int32_t n_pos = 1; // positions per embedding entry, GGML_MROPE_SECTIONS for MROPE/IMROPE
+    bool generation = false; // true if all entries are generated tokens, see llama_batch_ext_set_generation()
 
     common_batch() = default;
     common_batch(struct llama_context * ctx);

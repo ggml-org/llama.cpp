@@ -902,6 +902,8 @@ struct llm_graph_params {
 
     llm_graph_type gtype;
 
+    bool generation = false; // the ubatch contains only generated tokens, see llama_batch_ext_set_generation()
+
     ggml_backend_sched_t sched;
     ggml_backend_t backend_cpu;
 
@@ -1194,6 +1196,7 @@ struct llm_graph_context {
     const int64_t n_outputs;
     const int32_t n_ctx_orig; // yarn
     const bool    is_reserve;
+    const bool    generation; // the ubatch contains only generated tokens
 
     const enum llama_pooling_type pooling_type;
     const enum llama_rope_type    rope_type;

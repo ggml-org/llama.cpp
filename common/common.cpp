@@ -2424,6 +2424,11 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_threads         = params.cpuparams.n_threads;
     cparams.n_threads_batch   = params.cpuparams_batch.n_threads == -1 ?
                                 params.cpuparams.n_threads : params.cpuparams_batch.n_threads;
+    if (params.cpuparams.mask_valid) {
+        // the CPU share of the MoE cache misses runs on its own threadpool, give it the same affinity as the generation threads
+        std::memcpy(cparams.moe_cpu_mask, params.cpuparams.cpumask, sizeof(cparams.moe_cpu_mask));
+        cparams.moe_cpu_strict = params.cpuparams.strict_cpu;
+    }
     cparams.embeddings        = params.embedding;
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.rope_freq_base    = params.rope_freq_base;
@@ -2486,10 +2491,14 @@ common_threadpools::~common_threadpools() {
 }
 
 void common_threadpools::init(llama_context * ctx, const common_params & params) {
+    init(ctx, params.cpuparams, params.cpuparams_batch);
+}
+
+void common_threadpools::init(llama_context * ctx, const common_cpu_params & cpuparams, const common_cpu_params & cpuparams_batch) {
     GGML_ASSERT(!threadpool);
     GGML_ASSERT(!threadpool_batch);
 
-    COM_INF("llama threadpool init, n_threads = %d\n", (int) params.cpuparams.n_threads);
+    COM_INF("llama threadpool init, n_threads = %d\n", (int) cpuparams.n_threads);
 
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
@@ -2501,9 +2510,9 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     free_fn = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
 
     struct ggml_threadpool_params tpp_batch =
-            ggml_threadpool_params_from_cpu_params(params.cpuparams_batch);
+            ggml_threadpool_params_from_cpu_params(cpuparams_batch);
     struct ggml_threadpool_params tpp =
-            ggml_threadpool_params_from_cpu_params(params.cpuparams);
+            ggml_threadpool_params_from_cpu_params(cpuparams);
 
     // each pool needs to match the respective n_threads exactly
     // see: https://github.com/ggml-org/llama.cpp/pull/27138#issuecomment-5332307332
@@ -2889,6 +2898,7 @@ common_batch::common_batch(llama_context * ctx) : batch(llama_batch_ext_init(ctx
 
 void common_batch::clear() {
     tokens.clear();
+    generation = false;
 }
 
 int32_t common_batch::add(llama_token id, llama_pos pos, llama_seq_id seq_id, bool output) {
@@ -2978,6 +2988,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
 
     llama_batch_ext * res = batch.get();
     llama_batch_ext_clear(res);
+    llama_batch_ext_set_generation(res, generation);
 
     int32_t transferred = off;
     for (int32_t i = off; i < off + n; ++i) {

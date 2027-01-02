@@ -60,6 +60,10 @@ public:
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size);
     ~llama_moe_cache();
 
+    // CPU affinity of the threadpool that computes the CPU share of the misses, see llama_context_params::moe_cpu_mask
+    // all-zero cpumask = default affinity; call before the first decode, when the threadpool has not been created yet
+    void set_cpu_mask(const bool cpumask[GGML_MAX_N_THREADS], bool strict);
+
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);
 

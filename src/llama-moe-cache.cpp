@@ -1268,6 +1268,9 @@ struct llama_moe_cache::impl {
         int32_t           n_threads    = 0; // of the CPU backend
         int32_t           n_threads_tp = 0; // of the threadpool
         std::atomic<int32_t> n_threads_next{1}; // of the context, for the next graph
+        bool              cpumask[GGML_MAX_N_THREADS] = {}; // affinity of the threadpool, all-zero = default
+        bool              cpumask_valid               = false;
+        bool              cpu_strict                  = false;
         decltype(ggml_threadpool_new)             * threadpool_new  = nullptr;
         decltype(ggml_threadpool_free)            * threadpool_free = nullptr;
         decltype(ggml_backend_cpu_set_threadpool) * set_threadpool  = nullptr;
@@ -2071,14 +2074,14 @@ struct llama_moe_cache::impl {
     }
 
     // the threads of the context for a graph of n_tokens tokens, as llama_context::graph_compute picks them
-    static int32_t host_threads(const llama_cparams & cparams, int64_t n_tokens) {
-        return std::max(1, n_tokens > 1 ? cparams.n_threads_batch : cparams.n_threads);
+    static int32_t host_threads(const llama_cparams & cparams, int64_t n_tokens, bool generation) {
+        return std::max(1, n_tokens > 1 && !generation ? cparams.n_threads_batch : cparams.n_threads);
     }
 
     // true if these threads leave CPUs to the device backend, which spins on one of its threads while it waits for serve():
     // with all the CPUs in use by the threads of the context, that thread would slow them down a lot
-    static bool host_threads_spare(const llama_cparams & cparams, int64_t n_tokens) {
-        return host_threads(cparams, n_tokens) + 2 <= (int32_t) std::thread::hardware_concurrency();
+    static bool host_threads_spare(const llama_cparams & cparams, int64_t n_tokens, bool generation) {
+        return host_threads(cparams, n_tokens, generation) + 2 <= (int32_t) std::thread::hardware_concurrency();
     }
 
     // the CPU part of layer il for the tokens of selected: the chain that build gives for the experts of the host, copied once
@@ -2196,6 +2199,15 @@ struct llama_moe_cache::impl {
         p->cache->serve(*p);
     }
 
+    void set_cpu_mask(const bool cpumask[GGML_MAX_N_THREADS], bool strict) {
+        hp.cpumask_valid = false;
+        for (int32_t i = 0; i < GGML_MAX_N_THREADS; ++i) {
+            hp.cpumask[i] = cpumask[i];
+            hp.cpumask_valid = hp.cpumask_valid || cpumask[i];
+        }
+        hp.cpu_strict = strict;
+    }
+
     void serve(const host_part::part & p) {
         int32_t count;
         memcpy(&count, hp.base, sizeof(count));
@@ -2216,6 +2228,10 @@ struct llama_moe_cache::impl {
             if (n_threads > hp.n_threads_tp) {
                 ggml_threadpool_t old = hp.threadpool;
                 ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
+                if (hp.cpumask_valid) {
+                    memcpy(tpp.cpumask, hp.cpumask, sizeof(tpp.cpumask));
+                    tpp.strict_cpu = hp.cpu_strict;
+                }
                 hp.threadpool   = hp.threadpool_new(&tpp);
                 hp.n_threads_tp = n_threads;
                 hp.set_threadpool(hp.backend.get(), hp.threadpool);
@@ -2485,8 +2501,8 @@ struct llama_moe_cache::impl {
         bool can_reuse(const llm_graph_params & params) override {
             // the side of a group with a host part depends on the threads of the context (see lookup_in_graph)
             if (cache->groups[ig].dev.carry != nullptr) {
-                cache->hp.n_threads_next.store(host_threads(params.cparams, params.ubatch.n_tokens));
-                return host_threads_spare(params.cparams, params.ubatch.n_tokens) == spare;
+                cache->hp.n_threads_next.store(host_threads(params.cparams, params.ubatch.n_tokens, params.generation));
+                return host_threads_spare(params.cparams, params.ubatch.n_tokens, params.generation) == spare;
             }
             return true;
         }
@@ -2506,7 +2522,7 @@ struct llama_moe_cache::impl {
         const int64_t n_tokens = g.ubatch.n_tokens;
         return grp.dev.ok && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= max_in_graph &&
             std::min<int64_t>(n_tokens*n_expert_used, grp.lru.n_expert) <= grp.n_slots && (!is_borrowed(ig) || build_has_banks(grp.id)) &&
-            (grp.dev.carry == nullptr || host_threads_spare(g.cparams, n_tokens));
+            (grp.dev.carry == nullptr || host_threads_spare(g.cparams, n_tokens, g.generation));
     }
 
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
@@ -3402,6 +3418,10 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int32_t il) co
     return pimpl->get_experts(w, il);
 }
 
+void llama_moe_cache::set_cpu_mask(const bool cpumask[GGML_MAX_N_THREADS], bool strict) {
+    pimpl->set_cpu_mask(cpumask, strict);
+}
+
 std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor * w) const {
     std::vector<ggml_tensor *> res;
     const auto it = pimpl->bindings.find(w);
@@ -3446,7 +3466,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const bool in_graph = ig >= 0 && pimpl->lookup_in_graph(g, ig);
     if (ig >= 0 && pimpl->groups[ig].dev.ok) {
         auto input = std::make_unique<impl::input>(pimpl.get(), ig, in_graph);
-        input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
+        input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens, g.generation);
         g.res->add_input(std::move(input));
     }
 
@@ -3489,7 +3509,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // the layers that can have a CPU part leave the CPU share of their misses to the host, as with a slot map
         const bool share = cpu_map != nullptr && pimpl->groups[ig].dev.carry != nullptr;
         if (share) {
-            pimpl->hp.n_threads_next.store(impl::host_threads(g.cparams, g.ubatch.n_tokens));
+            pimpl->hp.n_threads_next.store(impl::host_threads(g.cparams, g.ubatch.n_tokens, g.generation));
         }
 
         // looped layers share the cache entries of the layer that owns their experts
