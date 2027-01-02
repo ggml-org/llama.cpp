@@ -111,14 +111,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 
     tok_embd        = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,       "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
 
-    // reduced draft vocab (optional): d2t maps draft rows to target token ids
-    int64_t n_vocab_draft = n_vocab;
-    const struct ggml_tensor * d2t_meta = ml->get_tensor_meta("d2t");
-    if (d2t_meta) {
-        n_vocab_draft = d2t_meta->ne[0];
-        d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_draft }, 0);
-        LLAMA_LOG_INFO("%s: DFlash using d2t mapping (draft_vocab_size = %lld)\n", __func__, (long long) n_vocab_draft);
-    }
+    const int64_t n_vocab_draft = d2t ? d2t->ne[0] : n_vocab;
 
     switch (variant) {
         case VARIANT_DSPARK:   load_tensors_dspark(n_vocab_draft); break;
@@ -661,20 +654,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         }
     }
 
-    // reduced-draft-vocab exports: scatter the draft logits to the target vocabulary via d2t
-    if (model.d2t) {
-        const int64_t n_draft_vocab = cur->ne[0];
-        const int64_t n_outputs     = cur->ne[1];
-        const int64_t n_vocab       = (int64_t) model.vocab.n_tokens();
-
-        GGML_ASSERT(model.d2t->type == GGML_TYPE_I64);
-        GGML_ASSERT(model.d2t->ne[0] == n_draft_vocab);
-
-        ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_outputs), -INFINITY);
-        cur = ggml_set_rows(ctx0, logits,
-                ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
-                ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
-        cur = ggml_reshape_2d(ctx0, cur, n_vocab, n_outputs);
+    // reduced-draft-vocab exports: scatter before DSpark's Markov head reads the target-sized logits
+    if (model.d2t && cur->ne[0] == model.d2t->ne[0] && cur->ne[0] < (int64_t) model.vocab.n_tokens()) {
+        cur = build_d2t_scatter(cur, -INFINITY);
     }
     cb(cur, "result_output", -1);
     res->t_logits = cur;

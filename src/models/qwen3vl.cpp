@@ -171,7 +171,7 @@ llama_model_qwen3vl::graph::graph(const llm_graph_params & params) : llm_graph_c
 
     int64_t n_vocab_in  = model.tok_embd->ne[1];
     int64_t n_vocab_out = model.output->ne[1];
-    if (n_vocab_in > n_vocab_out) {
+    if (!model.d2t && n_vocab_in > n_vocab_out) {
         // case: output head smaller than vocab, see load_arch_tensors
         GGML_ASSERT(model.output_norm);
         int64_t pad = n_vocab_in - n_vocab_out;

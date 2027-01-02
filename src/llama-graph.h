@@ -1657,6 +1657,8 @@ struct llm_graph_context {
     // logits
     //
 
+    ggml_tensor * build_d2t_scatter(ggml_tensor * cur, float fill_val = -INFINITY) const;
+
     void build_logits() const;
 
     //
