@@ -3528,8 +3528,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    // Device embeddings can replace the worst-case graph reservation used for text prefill.
-    if (batch_inp.has_device_embd()) {
+    // Embedding batches can replace the worst-case graph reservation used for text prefill.
+    if (batch_inp.embd_tensor) {
         sched_need_reserve = true;
     }
 
