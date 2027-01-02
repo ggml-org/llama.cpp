@@ -1403,6 +1403,22 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {32, 2, 32, 1}, true,  true,  GGML_TYPE_F32, {1, 1}, 0.1f, 8.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {32, 2, 32, 1}, true,  true,  GGML_TYPE_F16, {1, 1}, 0.1f, 8.0f));
 
+    // Partial workgroups, odd column counts and multi-dimensional dispatch.
+    for (int64_t nr : {1, 3, 4, 5, 511, 512, 513, 262145}) {
+        test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {9, nr, 1, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
+    }
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {77, 3, 3, 1}, true, true, GGML_TYPE_F16, {1, 1}, 0.1f, 8.0f, true));
+    for (int64_t cols : {513, 1025, 2048, 2049, 8192, 16384, 16385}) {
+        test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {cols, 3, 1, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
+    }
+
+    // Wider rows, with and without masks, sinks and in-place writes.
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4096,  16, 1, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {8193,   4, 2, 1}, true,  true,  GGML_TYPE_F16, {1, 1}, 0.1f, 8.0f));
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {12888,  4, 1, 1}, true,  false, GGML_TYPE_F32, {1, 1}, 0.1f, 0.0f));
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {1024,   4, 2, 1}, true,  true,  GGML_TYPE_F16, {1, 1}, 0.1f, 0.0f, true));
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {12888,  2, 2, 1}, true,  true,  GGML_TYPE_F16, {1, 1}, 0.1f, 8.0f, true));
+
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200001, 2, 3, 1}, true,   true,  GGML_TYPE_F32, {1, 1}, 0.1f, 8.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200001, 2, 3, 1}, true,   true,  GGML_TYPE_F16, {1, 1}, 0.1f, 8.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200000, 1, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
