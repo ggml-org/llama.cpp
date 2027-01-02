@@ -38,6 +38,9 @@
 
 #define COMMON_RECURSIVE_LIMIT 128
 
+// max nodes a JSON schema may expand to; a "type" array can grow it as 2^depth
+#define COMMON_SCHEMA_MAX_NODES 100000
+
 #define COM_DBG(fmt, ...) LOG_DBG("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define COM_TRC(fmt, ...) LOG_TRC("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define COM_INF(fmt, ...) LOG_INF("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
