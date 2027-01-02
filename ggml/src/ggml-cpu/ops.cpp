@@ -6577,10 +6577,12 @@ static void ggml_compute_forward_rope_flt(
         GGML_ASSERT(n_offs == 0);
     }
 
+    const int64_t n_cache_dims = is_vision ? ne0 : n_dims;
+
     const float * freq_factors = NULL;
     if (src2 != NULL) {
         GGML_ASSERT(src2->type == GGML_TYPE_F32);
-        GGML_ASSERT(src2->ne[0] >= n_dims / 2);
+        GGML_ASSERT(src2->ne[0] >= n_cache_dims / 2);
         freq_factors = (const float *) src2->data;
     }
 
@@ -6603,7 +6605,7 @@ static void ggml_compute_forward_rope_flt(
                 if (last_i2 != i2) {
                     if (!mrope_used) {
                         const int64_t p = pos[i2];
-                        ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                        ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, n_cache_dims, ext_factor, attn_factor, cache, sin_sign, theta_scale);
                     }
                     else {
                         const int64_t p_t = pos[i2];
@@ -6612,7 +6614,7 @@ static void ggml_compute_forward_rope_flt(
                         const int64_t p_e = pos[i2 + ne2 * 3];
                         ggml_mrope_cache_init(
                             p_t, p_h, p_w, p_e, sections, is_imrope, is_vision,
-                            freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                            freq_scale, freq_factors, corr_dims, n_cache_dims, ext_factor, attn_factor, cache, sin_sign, theta_scale);
                     }
 
                     last_i2 = i2;
