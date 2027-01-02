@@ -1,4 +1,5 @@
 #include "build-info.h"
+#include "common.h"
 #include "server-service.h"
 
 #include "llama.h"
@@ -138,6 +139,7 @@ static bool matches(std::string arg, const command & cmd) {
 }
 
 int main(int argc, char ** argv) {
+    argv = common_process_title_init(argc, argv);
     progname = argv[0];
 
     const std::string arg = argc >= 2 ? argv[1] : "help";

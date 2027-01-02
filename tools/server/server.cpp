@@ -991,6 +991,10 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
         return 1;
     }
 
+    if (opts.install_signal_handlers) {
+        common_set_process_title(params);
+    }
+
     switch (role_type) {
         case SERVER_ROLE_DOWNLOAD: return server_run_download(params, role);
         case SERVER_ROLE_MEASURE:  return server_run_measure(params, role, models_handler);
