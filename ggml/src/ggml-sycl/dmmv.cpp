@@ -2033,8 +2033,7 @@ static void ggml_sycl_op_dequantize_mul_mat_vec_impl(
         src0->type == GGML_TYPE_Q1_0 ||
         src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1 ||
         src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_Q5_1 ||
-        (src0->type == GGML_TYPE_Q8_0 && !q8_0_esimd) || src0->type == GGML_TYPE_F16 ||
-        src0->type == GGML_TYPE_BF16;
+        (src0->type == GGML_TYPE_Q8_0 && !q8_0_esimd) || src0->type == GGML_TYPE_F16;
 
     if (src1_convert_f16) {
         scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
@@ -2174,7 +2173,8 @@ static void ggml_sycl_op_dequantize_mul_mat_vec_impl(
             break;
 #ifdef GGML_SYCL_DMMV_HAS_BF16
         case GGML_TYPE_BF16:
-            convert_mul_mat_vec_bf16_sycl<use_fp16>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            // half has less range than bf16, so bf16 keeps f32 activations and accumulation
+            convert_mul_mat_vec_bf16_sycl<false>(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
             break;
 #endif
         default:
