@@ -859,6 +859,7 @@ def test_router_download_model():
 def test_router_delete_model():
     """Case 2: delete the downloaded model, verify it disappears from GET /models."""
     global server
+    server.llama_cache = _own_cache("cache_delete_model")
     server.start()
 
     # Ensure the model exists (download it if needed)
