@@ -673,6 +673,9 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         if (!effort.empty()) {
             oai_body["reasoning_effort"] = effort;
         }
+        if (output_config.contains("format") && !output_config.at("format").is_null()) {
+            oai_body["response_format"] = output_config.at("format");
+        }
     }
 
     // Handle Anthropic-specific metadata param
