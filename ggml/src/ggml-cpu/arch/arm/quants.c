@@ -221,6 +221,90 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+// first trit of each byte as -1/0/1, equal to floor(3*v/256) - 1
+static inline int8x16_t ggml_ptq1_0_trit(uint8x16_t v) {
+    const int8x16_t lo = vreinterpretq_s8_u8(vcltq_u8(v, vdupq_n_u8(86)));
+    const int8x16_t hi = vreinterpretq_s8_u8(vcgeq_u8(v, vdupq_n_u8(171)));
+    return vsubq_s8(lo, hi);
+}
+#endif
+
+void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK_PTQ1_0;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_ptq1_0 * GGML_RESTRICT x = vx;
+    const block_q8_0   * GGML_RESTRICT y = vy;
+
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    static const uint8_t k_mul_01[16] = {1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3};
+    static const uint8_t k_mul_23[16] = {9, 9, 9, 9, 9, 9, 9, 9, 27, 27, 27, 27, 27, 27, 27, 27};
+    static const uint8_t k_mul_4h[16] = {81, 81, 81, 81, 81, 81, 81, 81, 1, 1, 3, 3, 9, 9, 27, 27};
+
+    const uint8x16_t mul_01 = vld1q_u8(k_mul_01);
+    const uint8x16_t mul_23 = vld1q_u8(k_mul_23);
+    const uint8x16_t mul_4h = vld1q_u8(k_mul_4h);
+
+    float32x4_t sumv = vdupq_n_f32(0.0f);
+
+    for (int i = 0; i < nb; ++i) {
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+
+        // qs[0..15] hold 5 trits per byte for elements 0..79, 16 per trit
+        const uint8x16_t qa = vld1q_u8(x[i].qs);
+        // qs[16..23] hold 5 trits per byte for elements 80..119, 8 per trit
+        const uint8x8_t  qb = vld1_u8(x[i].qs + 16);
+        // qh holds 4 trits per byte for elements 120..127, 2 per trit
+        uint16_t qh;
+        memcpy(&qh, x[i].qh, sizeof(qh));
+        const uint8x8_t  qc = vreinterpret_u8_u16(vdup_n_u16(qh));
+
+        const uint8x16_t qbb = vcombine_u8(qb, qb);
+
+        const int8x16_t t0 = ggml_ptq1_0_trit(qa);
+        const int8x16_t t1 = ggml_ptq1_0_trit(vmulq_u8(qa, vdupq_n_u8(3)));
+        const int8x16_t t2 = ggml_ptq1_0_trit(vmulq_u8(qa, vdupq_n_u8(9)));
+        const int8x16_t t3 = ggml_ptq1_0_trit(vmulq_u8(qa, vdupq_n_u8(27)));
+        const int8x16_t t4 = ggml_ptq1_0_trit(vmulq_u8(qa, vdupq_n_u8(81)));
+        const int8x16_t t5 = ggml_ptq1_0_trit(vmulq_u8(qbb, mul_01));
+        const int8x16_t t6 = ggml_ptq1_0_trit(vmulq_u8(qbb, mul_23));
+        const int8x16_t t7 = ggml_ptq1_0_trit(vmulq_u8(vcombine_u8(qb, qc), mul_4h));
+
+        // four q8_0 blocks of 32 cover the 128 elements, each with its own scale
+        const block_q8_0 * GGML_RESTRICT yb = y + i*4;
+
+        int32x4_t p0 = ggml_vdotq_s32(vdupq_n_s32(0), t0, vld1q_s8(yb[0].qs));
+        p0           = ggml_vdotq_s32(p0,             t1, vld1q_s8(yb[0].qs + 16));
+        int32x4_t p1 = ggml_vdotq_s32(vdupq_n_s32(0), t2, vld1q_s8(yb[1].qs));
+        p1           = ggml_vdotq_s32(p1,             t3, vld1q_s8(yb[1].qs + 16));
+        int32x4_t p2 = ggml_vdotq_s32(vdupq_n_s32(0), t4, vld1q_s8(yb[2].qs));
+        p2           = ggml_vdotq_s32(p2,             t5, vld1q_s8(yb[2].qs + 16));
+        int32x4_t p3 = ggml_vdotq_s32(vdupq_n_s32(0), t6, vld1q_s8(yb[3].qs));
+        p3           = ggml_vdotq_s32(p3,             t7, vld1q_s8(yb[3].qs + 16));
+
+        sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p0), d0 * GGML_CPU_FP16_TO_FP32(yb[0].d));
+        sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p1), d0 * GGML_CPU_FP16_TO_FP32(yb[1].d));
+        sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p2), d0 * GGML_CPU_FP16_TO_FP32(yb[2].d));
+        sumv = vmlaq_n_f32(sumv, vcvtq_f32_s32(p3), d0 * GGML_CPU_FP16_TO_FP32(yb[3].d));
+    }
+
+    *s = vaddvq_f32(sumv);
+#else
+    UNUSED(nb);
+    UNUSED(x);
+    UNUSED(y);
+    ggml_vec_dot_ptq1_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK2_0;
     const int nb = n / qk;
