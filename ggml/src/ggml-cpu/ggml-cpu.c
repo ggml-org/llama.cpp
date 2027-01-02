@@ -43,11 +43,15 @@
 #include <omp.h>
 #endif
 
+#if defined(GGML_USE_LLAMAFILE) && defined(__ARM_FEATURE_SVE) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+#define GGML_USE_LLAMAFILE_SVE_F16_F32
+#endif
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
 
-#ifdef GGML_USE_LLAMAFILE
+#if defined(GGML_USE_LLAMAFILE) || defined(GGML_USE_LLAMAFILE_SVE_F16_F32)
 #include "llamafile/sgemm.h"
 #endif
 
@@ -1358,6 +1362,28 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+#ifdef GGML_USE_LLAMAFILE_SVE_F16_F32
+// Keep the sgemm stack arguments out of the fallback dot product loop.
+static NOINLINE bool ggml_compute_forward_mul_mat_sve_llamafile(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const int64_t m = src0->ne[1];
+    const int64_t n = src1->ne[1];
+    const int64_t k = src0->ne[0];
+
+    if (m < 4 || n < 8 || k < 4 || (params->nth > 1 && k < 384) ||
+            !ggml_is_matrix(src0) || !ggml_is_matrix(src1) ||
+            !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    return llamafile_sgemm(params, m, n, k, src0->data, k, src1->data, k, dst->data, m,
+                           src0->type, src1->type, dst->type);
+}
+#endif
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1408,6 +1434,15 @@ void ggml_compute_forward_mul_mat(
 
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
+
+#ifdef GGML_USE_LLAMAFILE_SVE_F16_F32
+    if (!params->use_ref && dst->op == GGML_OP_MUL_MAT && dst->type == GGML_TYPE_F32 &&
+            src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 &&
+            ggml_compute_forward_mul_mat_sve_llamafile(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+#endif
 
     // TODO: extract to "extra_op"
 #if GGML_USE_LLAMAFILE
