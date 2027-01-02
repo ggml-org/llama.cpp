@@ -1,0 +1,57 @@
+#pragma once
+
+#include <cinttypes>
+#include <string>
+
+#include "common.h"
+#include "llama.h"
+
+// result of parsing --tensor-type option
+struct tensor_type_option {
+    std::string name;
+    ggml_type type = GGML_TYPE_COUNT;
+};
+
+struct quant_model_attributes {
+    std::string arch_name; // general.architecture
+    uint32_t    n_layer       = 0; // without the NextN layers
+    uint32_t    n_layer_nextn = 0;
+    uint32_t    n_head        = 0; // of layer 0
+    uint32_t    n_head_kv     = 0; // of layer 0
+    uint32_t    n_expert      = 0;
+};
+
+quant_model_attributes quant_attributes_from_model(const llama_model * model, const llama_model_kv_override * kv_overrides);
+
+ggml_type ftype_get_default_type(llama_ftype ftype);
+
+llama_model_quantize_params model_quantize_default_params();
+
+uint32_t model_quantize(
+        const char * fname_inp,
+        const char * fname_out,
+        const llama_model_quantize_params * params);
+
+struct quantize_state_impl;
+
+quantize_state_impl * quant_init(
+        const quant_model_attributes * attr,
+        const llama_model_quantize_params * params);
+
+void quant_free(const quantize_state_impl * qs);
+
+// returns true if the tensor can be quantized without breaking the model's graph
+bool quant_tensor_is_quantizable(const std::string & arch, const std::string & name);
+
+bool quant_tensor_allows_quantization(
+        const quantize_state_impl * qs,
+        const ggml_tensor * tensor);
+
+ggml_type quant_get_fallback_type(const ggml_tensor * tensor, ggml_type type);
+
+void quant_compute_types(
+        quantize_state_impl * qs,
+        llama_ftype ftype,
+        ggml_tensor ** tensors,
+        ggml_type * result_types,
+        size_t n_tensors);

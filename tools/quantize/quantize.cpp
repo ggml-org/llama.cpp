@@ -1,6 +1,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "imatrix-loader.h"
+#include "llama-quant.h"
 
 #include <algorithm>
 #include <atomic>
@@ -20,12 +21,6 @@
 #endif
 #include <windows.h>
 #endif
-
-// changes to this struct must also be reflected in src/llama-quant.cpp
-struct tensor_type_option {
-    std::string name;
-    ggml_type type = GGML_TYPE_COUNT;
-};
 
 struct quant_option {
     std::string name;
@@ -645,7 +640,7 @@ int llama_quantize(int argc, char ** argv) {
         usage(argv[0]);
     }
 
-    llama_model_quantize_params params = llama_model_quantize_default_params();
+    llama_model_quantize_params params = model_quantize_default_params();
 
     int arg_idx = 1;
     std::string imatrix_file;
@@ -1029,7 +1024,7 @@ int llama_quantize(int argc, char ** argv) {
     {
         const int64_t t_start_us = llama_time_us();
 
-        if (llama_model_quantize(fname_inp.c_str(), fname_out.c_str(), &params)) {
+        if (model_quantize(fname_inp.c_str(), fname_out.c_str(), &params)) {
             fprintf(stderr, "%s: failed to quantize model from '%s'\n", __func__, fname_inp.c_str());
             const int signo = interrupt_signal.load();
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))

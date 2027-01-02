@@ -1816,7 +1816,6 @@ static bool probe_decode(llama_context * ctx, const std::vector<llama_token> & t
 }
 
 // the degrade-one dKL of each tensor the target-bpw allocator scores (the tensor quantized to q2_K or its block-32 fallback)
-// with the collected imatrix, dequantized into the model, scored against the unmodified model, then restored from the file
 static bool probe_tensors(llama_context * ctx, const common_params & params, int32_t n_ctx, probe_result & result) {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -1945,7 +1944,9 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
         }
     }
 
-    const llama_model_quantize_params qparams = llama_model_quantize_default_params();
+    // every other field that the quantizability check reads defaults to 0
+    llama_model_quantize_params qparams = {};
+    qparams.quantize_output_tensor = true;
     std::unique_ptr<quantize_state_impl, decltype(&llama_quant_free)> qs(llama_quant_init(model, &qparams), llama_quant_free);
 
     const auto & mstats = g_collector.get_mstats();

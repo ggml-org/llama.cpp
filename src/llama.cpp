@@ -316,6 +316,10 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
     try {
+        if (params.vocab_only && params.hparams_only) {
+            throw std::runtime_error("vocab_only and hparams_only cannot both be set");
+        }
+
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
 
@@ -324,8 +328,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         ml.print_info();
         std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, params));
 
-        bool ok = llama_prepare_model_devices(params, model_ptr.get());
-        if (!ok) {
+        // no devices needed if no weights
+        if (!params.hparams_only && !llama_prepare_model_devices(params, model_ptr.get())) {
             return {-1, nullptr};
         }
 
@@ -347,6 +351,11 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             model->load_hparams(ml);
         } catch(const std::exception & e) {
             throw std::runtime_error("error loading model hyperparameters: " + std::string(e.what()));
+        }
+        if (params.hparams_only) {
+            model->load_stats(ml);
+            LLAMA_LOG_INFO("%s: hparams only - skipping vocabulary and tensors\n", __func__);
+            return {0, model_ptr.release()};
         }
         if (model->arch == LLM_ARCH_CLIP) {
             throw std::runtime_error("CLIP cannot be used as main model, use it with --mmproj instead");
@@ -403,7 +412,7 @@ static struct llama_model * llama_model_load_from_file_impl(
     // TODO: remove
     ggml_time_init();
 
-    if (!params.vocab_only && ggml_backend_reg_count() == 0) {
+    if (!params.vocab_only && !params.hparams_only && ggml_backend_reg_count() == 0) {
         LLAMA_LOG_ERROR("%s: no backends are loaded. hint: use ggml_backend_load() or ggml_backend_load_all() to load a backend before calling this function\n", __func__);
         return nullptr;
     }
@@ -611,4 +620,3 @@ const char * llama_print_system_info(void) {
 
     return s.c_str();
 }
-
