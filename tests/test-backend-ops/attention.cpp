@@ -24,8 +24,12 @@ struct test_soft_max : public test_case {
     const float scale;
     const float max_bias;
     const bool inplace;
+    const bool mask_neg_inf;
 
     std::string vars() override {
+        if (mask_neg_inf) {
+            return VARS_TO_STR10(type, ne, mask, sinks, m_prec, nr23, scale, max_bias, inplace, mask_neg_inf);
+        }
         return VARS_TO_STR9(type, ne, mask, sinks, m_prec, nr23, scale, max_bias, inplace);
     }
 
@@ -43,8 +47,35 @@ struct test_soft_max : public test_case {
             std::array<int64_t, 2> nr23 = {1, 1},
             float scale = 1.0f,
             float max_bias = 0.0f,
-            bool inplace = false)
-        : type(type), ne(ne), mask(mask), sinks(sinks), m_prec(m_prec), nr23(nr23), scale(scale), max_bias(max_bias), inplace(inplace) {}
+            bool inplace = false,
+            bool mask_neg_inf = false)
+        : type(type), ne(ne), mask(mask), sinks(sinks), m_prec(m_prec), nr23(nr23), scale(scale), max_bias(max_bias), inplace(inplace), mask_neg_inf(mask_neg_inf) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (mask_neg_inf && strcmp(t->name, "mask") == 0) {
+                std::vector<float> data(ggml_nelements(t), 0.0f);
+                const int64_t ne0 = t->ne[0];
+                const int64_t nrows = ggml_nrows(t);
+                for (int64_t r = 0; r < nrows; ++r) {
+                    // keep at least one finite element per row (CPU asserts sum > 0 before adding sinks)
+                    const int64_t cutoff = r == 0 ? 1 : (r % 2 == 0 ? ne0 / 2 : ne0 - 1);
+                    for (int64_t i = cutoff; i < ne0; ++i) {
+                        data[r*ne0 + i] = -INFINITY;
+                    }
+                }
+                if (t->type == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> data_f16(data.size());
+                    ggml_fp32_to_fp16_row(data.data(), data_f16.data(), data.size());
+                    ggml_backend_tensor_set(t, data_f16.data(), 0, ggml_nbytes(t));
+                } else {
+                    ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2]*nr23[0], ne[3]*nr23[1]);
@@ -1405,6 +1436,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200001, 2, 3, 1}, true,   true,  GGML_TYPE_F32, {1, 1}, 0.1f, 8.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200001, 2, 3, 1}, true,   true,  GGML_TYPE_F16, {1, 1}, 0.1f, 8.0f));
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4096,   2, 3, 1}, true,   true,  GGML_TYPE_F32, {1, 1}, 0.1f, 8.0f, true));
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4096,   2, 3, 1}, true,   true,  GGML_TYPE_F16, {1, 1}, 0.1f, 8.0f, true));
+    for (bool sinks : {false, true}) {
+        test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4096,   2, 3, 1}, true,   sinks, GGML_TYPE_F16, {1, 1}, 0.1f, 0.0f, false, true));
+        test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {2049,   2, 3, 1}, true,   sinks, GGML_TYPE_F32, {1, 1}, 0.1f, 8.0f, true,  true));
+    }
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {2048,   2, 3, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f, true));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200000, 1, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {200000, 4, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4,      1, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
