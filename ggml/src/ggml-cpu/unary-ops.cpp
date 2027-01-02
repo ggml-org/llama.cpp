@@ -1,4 +1,5 @@
 #include "unary-ops.h"
+#include "vec.h"
 
 static inline float op_abs(float x) {
     return fabsf(x);
@@ -132,6 +133,31 @@ static void apply_unary_op(const ggml_compute_params * params, ggml_tensor * dst
     }
 }
 
+template <void (*vec_op)(const int64_t, float *, const float *)>
+static void apply_vec_unary_op_f32(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+
+    GGML_ASSERT(ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst) && ggml_are_same_shape(src0, dst));
+
+    GGML_TENSOR_UNARY_OP_LOCALS
+
+    GGML_ASSERT( nb0 == sizeof(float));
+    GGML_ASSERT(nb00 == sizeof(float));
+
+    const auto [ir0, ir1] = get_thread_range(params, src0);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir/(ne02*ne01);
+        const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+        const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
+
+        float       * dst_ptr  = (float       *) ((char       *) dst->data  + i03*nb3  + i02*nb2  + i01*nb1 );
+        const float * src0_ptr = (const float *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
+
+        vec_op(ne0, dst_ptr, src0_ptr);
+    }
+}
+
 // TODO: Use the 'traits' lookup table (for type conversion fns), instead of a mass of 'if' conditions with long templates
 template <float (*op)(float)>
 static void unary_op(const ggml_compute_params * params, ggml_tensor * dst) {
@@ -251,7 +277,12 @@ void ggml_compute_forward_step(const ggml_compute_params * params, ggml_tensor *
 }
 
 void ggml_compute_forward_tanh(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_tanh>(params, dst);
+    const ggml_tensor * src0 = dst->src[0];
+    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        apply_vec_unary_op_f32<ggml_vec_tanh_f32>(params, dst);
+    } else {
+        unary_op<op_tanh>(params, dst);
+    }
 }
 
 void ggml_compute_forward_elu(const ggml_compute_params * params, ggml_tensor * dst) {
@@ -263,7 +294,12 @@ void ggml_compute_forward_relu(const ggml_compute_params * params, ggml_tensor *
 }
 
 void ggml_compute_forward_sigmoid(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_sigmoid>(params, dst);
+    const ggml_tensor * src0 = dst->src[0];
+    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        apply_vec_unary_op_f32<ggml_vec_sigmoid_f32>(params, dst);
+    } else {
+        unary_op<op_sigmoid>(params, dst);
+    }
 }
 
 void ggml_compute_forward_hardsigmoid(const ggml_compute_params * params, ggml_tensor * dst) {
@@ -271,7 +307,12 @@ void ggml_compute_forward_hardsigmoid(const ggml_compute_params * params, ggml_t
 }
 
 void ggml_compute_forward_exp(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_exp>(params, dst);
+    const ggml_tensor * src0 = dst->src[0];
+    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        apply_vec_unary_op_f32<ggml_vec_exp_f32>(params, dst);
+    } else {
+        unary_op<op_exp>(params, dst);
+    }
 }
 
 void ggml_compute_forward_hardswish(const ggml_compute_params * params, ggml_tensor * dst) {
