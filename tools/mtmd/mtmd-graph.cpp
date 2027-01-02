@@ -341,11 +341,33 @@ ggml_tensor * mtmd_graph::build_vit(
     return inpL;
 }
 
+// ggml_conv_2d casts im2col to F16 unless weights are BF16; for F32 patch
+// embeddings that truncation is the dominant parity error, so keep F32 here.
+static ggml_tensor * conv_2d_f32_im2col(ggml_context * ctx,
+                                        ggml_tensor *  a,
+                                        ggml_tensor *  b,
+                                        int            s0,
+                                        int            s1,
+                                        int            p0,
+                                        int            p1,
+                                        int            d0,
+                                        int            d1) {
+    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
+        return ggml_conv_2d(ctx, a, b, s0, s1, p0, p1, d0, d1);
+    }
+    ggml_tensor * im2col = ggml_im2col(ctx, a, b, s0, s1, p0, p1, d0, d1, true, GGML_TYPE_F32);
+    ggml_tensor * result =
+        ggml_mul_mat(ctx, ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
+                     ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1] * a->ne[2], a->ne[3]));
+    result = ggml_reshape_4d(ctx, result, im2col->ne[1], im2col->ne[2], im2col->ne[3], a->ne[3]);
+    return ggml_cont(ctx, ggml_permute(ctx, result, 0, 1, 3, 2));
+}
+
 // build the input after conv2d (inp_raw --> patches)
 // returns tensor with shape [n_embd, n_patches]
 ggml_tensor * mtmd_graph::build_inp() {
     ggml_tensor * inp_raw = build_inp_raw();
-    ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
+    ggml_tensor * inp = conv_2d_f32_im2col(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
     inp = ggml_reshape_3d(ctx0, inp, n_patches, n_embd, n_batch);
     inp = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
     if (model.patch_bias) {
@@ -375,8 +397,8 @@ ggml_tensor * mtmd_graph::build_inp_temporal_merge() {
     if (n_batch == 1) {
         // still image input
         return ggml_add(ctx0,
-            ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1),
-            ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1));
+            conv_2d_f32_im2col(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1),
+            conv_2d_f32_im2col(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1));
     } else if (n_batch == 2) {
         // 2 frames input (video input)
         ggml_tensor * inp_0 = ggml_view_3d(ctx0, inp_raw,
@@ -385,8 +407,8 @@ ggml_tensor * mtmd_graph::build_inp_temporal_merge() {
                                     img.nx(), img.ny(), 3, nb1, nb2,
                                     nb2 * 3); // move to the second frame
         return ggml_add(ctx0,
-            ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_0, patch_size, patch_size, 0, 0, 1, 1),
-            ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_1, patch_size, patch_size, 0, 0, 1, 1));
+            conv_2d_f32_im2col(ctx0, model.patch_embeddings_0, inp_0, patch_size, patch_size, 0, 0, 1, 1),
+            conv_2d_f32_im2col(ctx0, model.patch_embeddings_1, inp_1, patch_size, patch_size, 0, 0, 1, 1));
     } else {
         GGML_ASSERT(false && "n_batch > 2 is not supported");
     }
