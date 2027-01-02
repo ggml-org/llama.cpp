@@ -2163,6 +2163,154 @@ static void test_convert_responses_to_chatcmpl() {
         assert_equals(false, result.contains("tools"));
     }
 
+    // Test namespaced tools with overlapping internal names, including tool call history
+    {
+        const json input = json::parse(R"({
+            "input": [
+                {"type": "function_call", "namespace": "mcp__suffix_fixture__", "name": "get_marker", "arguments": "{}", "call_id": "call_mcp"},
+                {"type": "function_call_output", "call_id": "call_mcp", "output": "marker"},
+                {"type": "function_call", "namespace": null, "name": "ns_browser___click", "arguments": "{}", "call_id": "call_plain"},
+                {"type": "function_call_output", "call_id": "call_plain", "output": "clicked"}
+            ],
+            "tools": [
+                {"type": "namespace", "name": "browser", "tools": [
+                    {"type": "function", "name": "click"},
+                    {"type": "function"},
+                    {"type": "web_search"}
+                ]},
+                {"type": "namespace", "name": "invalid", "tools": null},
+                {"type": "namespace", "tools": [{"type": "function", "name": "unnamed_namespace"}]},
+                {"type": "function", "name": "ns_browser___click"},
+                {"type": "namespace", "name": "mcp__suffix_fixture__", "tools": [{"type": "function", "name": "get_marker"}]},
+                {"type": "namespace", "name": "mcp__suffix_fixture", "tools": [{"type": "function", "name": "__get_marker"}]}
+            ]
+        })");
+
+        server_responses_tool_names tool_names;
+        const json result = server_chat_convert_responses_to_chatcmpl(input, &tool_names);
+        const auto & tools = result.at("tools");
+        assert_equals((size_t) 4, tools.size());
+
+        const std::string browser_alias = tools.at(0).at("function").at("name");
+        const std::string plain_name = tools.at(1).at("function").at("name");
+        const std::string mcp_alias = tools.at(2).at("function").at("name");
+        const std::string other_alias = tools.at(3).at("function").at("name");
+        assert_equals(std::string("ns_browser___click"), plain_name);
+        assert_equals(false, browser_alias == plain_name);
+        assert_equals(false, mcp_alias == other_alias);
+
+        const auto & messages = result.at("messages");
+        const auto & mcp_history = messages.at(0).at("tool_calls").at(0);
+        assert_equals(mcp_alias, mcp_history.at("function").at("name").get<std::string>());
+        assert_equals(std::string("call_mcp"), mcp_history.at("id").get<std::string>());
+        assert_equals(std::string("call_mcp"), messages.at(1).at("tool_call_id").get<std::string>());
+        const auto & plain_history = messages.at(2).at("tool_calls").at(0);
+        assert_equals(plain_name, plain_history.at("function").at("name").get<std::string>());
+        assert_equals(std::string("call_plain"), plain_history.at("id").get<std::string>());
+        assert_equals(std::string("call_plain"), messages.at(3).at("tool_call_id").get<std::string>());
+
+        const json mcp_item = {
+            {"type", "function_call"}, {"name", mcp_alias}, {"call_id", "call_mcp"}, {"arguments", "{}"},
+        };
+        const json plain_item = {
+            {"type", "function_call"}, {"name", plain_name}, {"call_id", "call_plain"},
+        };
+        const json other_item = {
+            {"type", "function_call"}, {"name", other_alias}, {"call_id", "call_other"},
+        };
+        const json unknown_item = {
+            {"type", "function_call"}, {"name", "ns_unknown___tool"}, {"call_id", "call_unknown"},
+        };
+        const json output = json::array({mcp_item, plain_item, other_item, unknown_item});
+
+        json restored_mcp = mcp_item;
+        restored_mcp["name"] = "get_marker";
+        restored_mcp["namespace"] = "mcp__suffix_fixture__";
+        json restored_other = other_item;
+        restored_other["name"] = "__get_marker";
+        restored_other["namespace"] = "mcp__suffix_fixture";
+        const json restored_output = json::array({restored_mcp, plain_item, restored_other, unknown_item});
+
+        json response = {{"output", output}};
+        server_chat_restore_responses_tool_names(response, tool_names);
+        assert_equals(restored_output == response.at("output"), true);
+
+        json events = json::array({
+            {{"event", "response.output_item.added"}, {"data", {{"type", "response.output_item.added"}, {"item", mcp_item}}}},
+            {{"event", "response.output_item.done"}, {"data", {{"type", "response.output_item.done"}, {"item", mcp_item}}}},
+            {{"event", "response.function_call_arguments.delta"}, {"data", {{"type", "response.function_call_arguments.delta"}, {"item_id", "fc_mcp"}, {"delta", "{}"}}}},
+            {{"event", "response.completed"}, {"data", {{"type", "response.completed"}, {"response", {{"output", output}}}}}},
+        });
+        const json arguments_delta = events.at(2);
+        server_chat_restore_responses_tool_names(events, tool_names);
+        assert_equals(restored_mcp == events.at(0).at("data").at("item"), true);
+        assert_equals(restored_mcp == events.at(1).at("data").at("item"), true);
+        assert_equals(arguments_delta == events.at(2), true);
+        assert_equals(restored_output == events.at(3).at("data").at("response").at("output"), true);
+    }
+
+    // A qualified choice must select the same alias as the definition, even when both names collide.
+    {
+        json input = json::parse(R"({
+            "input": "Hello",
+            "tools": [
+                {"type": "namespace", "name": "browser", "tools": [{"type": "function", "name": "click"}]},
+                {"type": "function", "name": "click"},
+                {"type": "function", "name": "ns_browser___click"}
+            ],
+            "tool_choice": {"type": "function", "namespace": "browser", "name": "click"}
+        })");
+        const auto result = server_chat_convert_responses_to_chatcmpl(input);
+        const auto tools = common_chat_tools_parse_oaicompat(result.at("tools"));
+        const auto choice = common_chat_tool_choice_parse_oaicompat(result.at("tool_choice"), tools);
+        assert_equals(true, choice.is_required());
+        assert_equals(true, choice.allows(tools.at(0).name));
+        assert_equals(false, choice.allows("click"));
+        assert_equals(false, choice.allows("ns_browser___click"));
+
+        const json qualified = input.at("tool_choice");
+        input["tool_choice"] = {
+            {"type", "allowed_tools"}, {"mode", "auto"},
+            {"tools", json::array({qualified, {{"type", "function"}, {"name", "click"}}})},
+        };
+        const auto allowed = server_chat_convert_responses_to_chatcmpl(input);
+        const auto subset = common_chat_tool_choice_parse_oaicompat(allowed.at("tool_choice"), tools);
+        assert_equals(true, subset.is_auto());
+        assert_equals(true, subset.allows(tools.at(0).name));
+        assert_equals(true, subset.allows("click"));
+        assert_equals(false, subset.allows("ns_browser___click"));
+
+        auto expect_invalid_choice = [&](const json & invalid) {
+            input["tool_choice"] = invalid;
+            try {
+                server_chat_convert_responses_to_chatcmpl(input);
+                throw std::runtime_error("Expected invalid tool_choice to fail");
+            } catch (const std::invalid_argument & e) {
+                assert_contains(e.what(), "tool_choice");
+            }
+        };
+        expect_invalid_choice({{"type", "function"}, {"function", {{"namespace", "missing"}, {"name", "click"}}}});
+        expect_invalid_choice({{"type", "function"}, {"name", tools.at(0).name}});
+        expect_invalid_choice({{"type", "function"}, {"namespace", 42}, {"name", "click"}});
+        expect_invalid_choice({{"type", "allowed_tools"}, {"mode", "required"}, {"allowed_tools", allowed.at("tool_choice").at("allowed_tools")}});
+    }
+
+    // Test flat tool names supplied through extra_params overrides
+    {
+        const json input = json::parse(R"({
+            "input": "Hello",
+            "tools": [{"type": "namespace", "name": "browser", "tools": [{"type": "function", "name": "click"}]}],
+            "extra_params": {"tools": [{"type": "function", "function": {"name": "ns_browser___click"}}]}
+        })");
+        server_responses_tool_names tool_names;
+        const json result = server_chat_convert_responses_to_chatcmpl(input, &tool_names);
+        assert_equals(std::string("ns_browser___click"), result.at("tools").at(0).at("function").at("name").get<std::string>());
+        const json output = {{"output", json::array({{{"type", "function_call"}, {"name", "ns_browser___click"}}})}};
+        json restored = output;
+        server_chat_restore_responses_tool_names(restored, tool_names);
+        assert_equals(output == restored, true);
+    }
+
     // Test JSON schema conversion
     {
         json input = json::parse(R"({

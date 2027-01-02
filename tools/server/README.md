@@ -1782,6 +1782,25 @@ curl http://127.0.0.1:8080/v1/audio/speech \
 
 See [OpenAI Responses API documentation](https://platform.openai.com/docs/api-reference/responses).
 
+`tools` accepts top-level functions and groups of functions with `type: "namespace"`. This example selects `browser.click` even though a top-level function also has the name `click`.
+
+```json
+{
+    "input": "Click the button.",
+    "tools": [
+        {"type": "function", "name": "click"},
+        {"type": "namespace", "name": "browser", "tools": [
+            {"type": "function", "name": "click"}
+        ]}
+    ],
+    "tool_choice": {"type": "function", "namespace": "browser", "name": "click"}
+}
+```
+
+The server assigns each namespaced function a unique alias for the current request. It uses the same alias for the model prompt, prior `function_call` items and tool selection. JSON responses and streaming events return the original `name` and `namespace` on each namespaced `function_call`. Send both fields back when replaying the call in `input`.
+
+The `namespace` field on a function in `tool_choice` or its `allowed_tools` list is a llama.cpp extension. Omit it to select a top-level function.
+
 `extra_params`: llama.cpp parameters that the Responses API has no field for, such as `seed`, `min_p` or `repeat_penalty`, as an object (e.g. `{"seed": 42, "min_p": 0.05}`). Its keys are merged into the converted request and behave as on `/v1/chat/completions`.
 
 When generation hits a limit, the response has `status: "incomplete"` with `incomplete_details.reason` set to one of:

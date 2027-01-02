@@ -3,33 +3,168 @@
 
 #include <sstream>
 
-json server_chat_convert_responses_tools(const json & tools) {
+void server_responses_tool_names::reserve(const std::string & name) {
+    used.insert(name);
+}
+
+std::string server_responses_tool_names::add(const std::string & ns, const std::string & name) {
+    if (ns.empty()) {
+        return name;
+    }
+    const qualified_name qualified = {ns, name};
+    const auto existing = forward.find(qualified);
+    if (existing != forward.end()) {
+        return existing->second;
+    }
+
+    const std::string base = "ns_" + ns + "___" + name;
+    std::string alias = base;
+    for (size_t suffix = 1; !used.insert(alias).second; ++suffix) {
+        alias = base + "_" + std::to_string(suffix);
+    }
+    forward.emplace(qualified, alias);
+    reverse.emplace(alias, qualified);
+    return alias;
+}
+
+std::string server_responses_tool_names::resolve(const std::string & ns, const std::string & name) const {
+    if (ns.empty()) {
+        if (find(name) != nullptr) {
+            throw std::invalid_argument("Use the original name and namespace in 'tool_choice'");
+        }
+        return name;
+    }
+    const auto it = forward.find({ns, name});
+    if (it == forward.end()) {
+        throw std::invalid_argument("Unknown function in 'tool_choice': " + ns + "." + name);
+    }
+    return it->second;
+}
+
+const server_responses_tool_names::qualified_name * server_responses_tool_names::find(const std::string & alias) const {
+    const auto it = reverse.find(alias);
+    return it != reverse.end() ? &it->second : nullptr;
+}
+
+static json convert_responses_tools(const json & tools, server_responses_tool_names * tool_names) {
     if (!tools.is_array()) {
         throw std::invalid_argument("'tools' must be an array of objects");
     }
     json chatcmpl_tools = json::array();
-    for (json resp_tool : tools) {
-        json chatcmpl_tool;
-
-        const std::string type = json_value(resp_tool, "type", std::string());
-        if (type != "function") {
-            // Non-function Responses tools have no Chat Completions equivalent.
+    auto add_function = [&](json tool) {
+        tool.erase("type");
+        if (!tool.contains("strict")) {
+            tool["strict"] = true;
+        }
+        chatcmpl_tools.push_back({{"type", "function"}, {"function", std::move(tool)}});
+    };
+    for (const json & tool : tools) {
+        const std::string type = json_value(tool, "type", std::string());
+        if (type == "function") {
+            add_function(tool);
+        } else if (type == "namespace" && tool_names != nullptr) {
+            const std::string ns = json_value(tool, "name", std::string());
+            if (ns.empty() || !tool.contains("tools") || !tool.at("tools").is_array()) {
+                SRV_WRN("invalid Responses namespace '%s' skipped\n", ns.c_str());
+                continue;
+            }
+            for (json nested : tool.at("tools")) {
+                const std::string name = json_value(nested, "name", std::string());
+                if (json_value(nested, "type", std::string()) != "function" || name.empty()) {
+                    SRV_WRN("unsupported Responses tool in namespace '%s' skipped\n", ns.c_str());
+                    continue;
+                }
+                nested["name"] = tool_names->add(ns, name);
+                add_function(std::move(nested));
+            }
+        } else {
             SRV_WRN("unsupported Responses tool type '%s' skipped\n", type.c_str());
-            continue;
         }
-        resp_tool.erase("type");
-        chatcmpl_tool["type"] = "function";
-
-        if (!resp_tool.contains("strict")) {
-            resp_tool["strict"] = true;
-        }
-        chatcmpl_tool["function"] = resp_tool;
-        chatcmpl_tools.push_back(chatcmpl_tool);
     }
     return chatcmpl_tools;
 }
 
-json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
+json server_chat_convert_responses_tools(const json & tools) {
+    return convert_responses_tools(tools, nullptr);
+}
+
+static json convert_responses_tool_choice(const json & choice, const server_responses_tool_names & names) {
+    auto convert_function = [&names](const json & tool) {
+        // Accept both Responses and Chat Completions function references.
+        const bool nested = tool.contains("function");
+        const auto & fn = nested ? tool.at("function") : tool;
+        const auto name = json_value(fn, "name", std::string());
+        if (json_value(tool, "type", std::string()) != "function" || name.empty()) {
+            throw std::invalid_argument("Expected a named function in 'tool_choice'");
+        }
+        if (nested && (tool.contains("name") || (tool.contains("namespace") && fn.contains("namespace")))) {
+            throw std::invalid_argument("Ambiguous function in 'tool_choice'");
+        }
+        const auto & qualifier = tool.contains("namespace") ? tool : fn;
+        const auto ns = json_value(qualifier, "namespace", std::string());
+        if (ns.empty() && qualifier.contains("namespace") && !qualifier.at("namespace").is_null()) {
+            throw std::invalid_argument("Expected a non-empty namespace in 'tool_choice'");
+        }
+        return json{{"type", "function"}, {"function", {{"name", names.resolve(ns, name)}}}};
+    };
+
+    if (json_value(choice, "type", std::string()) == "allowed_tools") {
+        const bool nested = choice.contains("allowed_tools");
+        const auto & allowed = nested ? choice.at("allowed_tools") : choice;
+        if ((nested && (choice.contains("mode") || choice.contains("tools"))) ||
+            choice.contains("namespace") || allowed.contains("namespace")) {
+            throw std::invalid_argument("Ambiguous 'tool_choice.allowed_tools' list");
+        }
+        if (!allowed.contains("mode") || !allowed.contains("tools") || !allowed.at("tools").is_array()) {
+            throw std::invalid_argument("'tool_choice.allowed_tools' requires a mode and a tools array");
+        }
+        json tools = json::array();
+        for (const auto & tool : allowed.at("tools")) {
+            tools.push_back(convert_function(tool));
+        }
+        return {{"type", "allowed_tools"}, {"allowed_tools", {{"mode", allowed.at("mode")}, {"tools", std::move(tools)}}}};
+    }
+    return convert_function(choice);
+}
+
+void server_chat_restore_responses_tool_names(json & result, const server_responses_tool_names & tool_names) {
+    auto restore_item = [&](json & item) {
+        if (json_value(item, "type", std::string()) != "function_call") {
+            return;
+        }
+        const auto * qualified = tool_names.find(json_value(item, "name", std::string()));
+        if (qualified != nullptr) {
+            item["namespace"] = qualified->first;
+            item["name"] = qualified->second;
+        }
+    };
+    auto restore_output = [&](json & response) {
+        if (response.contains("output") && response.at("output").is_array()) {
+            for (auto & item : response.at("output")) {
+                restore_item(item);
+            }
+        }
+    };
+
+    if (result.is_array()) {
+        for (auto & event : result) {
+            if (!event.contains("data")) {
+                continue;
+            }
+            auto & data = event.at("data");
+            if (data.contains("item")) {
+                restore_item(data.at("item"));
+            }
+            if (data.contains("response")) {
+                restore_output(data.at("response"));
+            }
+        }
+    } else {
+        restore_output(result);
+    }
+}
+
+json server_chat_convert_responses_to_chatcmpl(const json & response_body, server_responses_tool_names * tool_names) {
     if (!response_body.contains("input")) {
         throw std::invalid_argument("'input' is required");
     }
@@ -38,6 +173,49 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     }
 
     const json input_value = response_body.at("input");
+    server_responses_tool_names local_names;
+    auto & names = tool_names == nullptr ? local_names : *tool_names;
+
+    // Reserve ordinary names before assigning any aliases for definitions or history.
+    if (response_body.contains("tools") && response_body.at("tools").is_array()) {
+        for (const auto & tool : response_body.at("tools")) {
+            if (json_value(tool, "type", std::string()) == "function") {
+                names.reserve(json_value(tool, "name", std::string()));
+            }
+        }
+    }
+    if (input_value.is_array()) {
+        for (const auto & item : input_value) {
+            if (json_value(item, "type", std::string()) == "function_call" &&
+                json_value(item, "namespace", std::string()).empty()) {
+                names.reserve(json_value(item, "name", std::string()));
+            }
+        }
+    }
+
+    if (response_body.contains("extra_params") && response_body.at("extra_params").is_object()) {
+        const auto & extra = response_body.at("extra_params");
+        auto reserve_function = [&](const json & tool) {
+            if (tool.contains("function")) {
+                names.reserve(json_value(tool.at("function"), "name", std::string()));
+            }
+        };
+        if (extra.contains("tools") && extra.at("tools").is_array()) {
+            for (const auto & tool : extra.at("tools")) {
+                reserve_function(tool);
+            }
+        }
+        if (extra.contains("messages") && extra.at("messages").is_array()) {
+            for (const auto & msg : extra.at("messages")) {
+                if (msg.contains("tool_calls") && msg.at("tool_calls").is_array()) {
+                    for (const auto & call : msg.at("tool_calls")) {
+                        reserve_function(call);
+                    }
+                }
+            }
+        }
+    }
+
     json chatcmpl_body = response_body;
     chatcmpl_body.erase("input");
     std::vector<json> chatcmpl_messages;
@@ -196,7 +374,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                 json tool_call = {
                     {"function", json {
                         {"arguments", item.at("arguments")},
-                        {"name",      item.at("name")},
+                        {"name",      names.add(json_value(item, "namespace", std::string()), item.at("name").get<std::string>())},
                     }},
                     {"id",   item.at("call_id")},
                     {"type", "function"},
@@ -290,7 +468,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     chatcmpl_body["messages"] = chatcmpl_messages;
 
     if (response_body.contains("tools")) {
-        const json chatcmpl_tools = server_chat_convert_responses_tools(response_body.at("tools"));
+        const json chatcmpl_tools = convert_responses_tools(response_body.at("tools"), &names);
         chatcmpl_body.erase("tools");
         if (!chatcmpl_tools.empty()) {
             chatcmpl_body["tools"] = chatcmpl_tools;
@@ -347,6 +525,10 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                 chatcmpl_body[key] = value;
             }
         }
+    }
+
+    if (chatcmpl_body.contains("tool_choice") && chatcmpl_body.at("tool_choice").is_object()) {
+        chatcmpl_body["tool_choice"] = convert_responses_tool_choice(chatcmpl_body.at("tool_choice"), names);
     }
 
     return chatcmpl_body;
