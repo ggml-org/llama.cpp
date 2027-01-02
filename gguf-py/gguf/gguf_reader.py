@@ -208,9 +208,13 @@ class GGUFReader:
     def _get(
         self, offset: int, dtype: npt.DTypeLike, count: int = 1, override_order: None | Literal['I', 'S', '<'] = None,
     ) -> npt.NDArray[Any]:
+        offset = int(offset)
         count = int(count)
-        itemsize = int(np.empty([], dtype = dtype).itemsize)
-        end_offs = offset + itemsize * count
+        itemsize = int(np.dtype(dtype).itemsize)
+        nbytes = itemsize * count
+        end_offs = offset + nbytes
+        if offset < 0 or count < 0 or end_offs > self.data.nbytes:
+            raise ValueError(f'Read of {nbytes} bytes at offset {offset} exceeds file size {self.data.nbytes}')
         arr = self.data[offset:end_offs].view(dtype=dtype)[:count]
         return arr.view(arr.dtype.newbyteorder(self.byte_order if override_order is None else override_order))
 
@@ -256,6 +260,7 @@ class GGUFReader:
             offs += int(raw_itype.nbytes)
             alen = self._get(offs, np.uint64)
             itype = raw_itype[0]
+            elem_type = GGUFValueType(itype)
             n_elems = int(alen[0])
             if n_elems > GGUF_MAX_ARRAY_ELEMENTS:
                 raise ValueError(f'Array length {n_elems} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
@@ -263,8 +268,18 @@ class GGUFReader:
             aparts: list[npt.NDArray[Any]] = [raw_itype, alen]
             data_idxs: list[int] = []
             if n_elems == 0:
-                types.append(GGUFValueType(itype))
+                types.append(elem_type)
             else:
+                elem_nptype = self.gguf_scalar_to_np.get(elem_type)
+                if elem_nptype is not None:
+                    min_elem_size = int(np.dtype(elem_nptype).itemsize)
+                elif elem_type == GGUFValueType.STRING:
+                    min_elem_size = 8
+                else:
+                    min_elem_size = 12
+                remaining = self.data.nbytes - offs
+                if n_elems * min_elem_size > remaining:
+                    raise ValueError(f'Array of {n_elems} {elem_type.name} elements exceeds remaining file size {remaining}')
                 # FIXME: Handle multi-dimensional arrays properly instead of flattening
                 for idx in range(n_elems):
                     curr_size, curr_parts, curr_idxs, curr_types = self._get_field_parts(offs, itype)
