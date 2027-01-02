@@ -15,7 +15,7 @@
 static  void conv_transpose_1d_kernel(
         const int s0, const int output_size,
         const int src0_ne0, const int src0_ne1, const int src0_ne2,
-        const int src1_ne0, const int dst_ne0,
+        const int src1_ne0, const sycl::uint3 s0_fd, const sycl::uint3 dst_ne0_fd,
         const float * src0, const float * src1,  float * dst,
         const sycl::nd_item<3> &item_ct1) {
     int global_index = item_ct1.get_local_id(2) +
@@ -24,15 +24,16 @@ static  void conv_transpose_1d_kernel(
         return;
     }
 
-    int out_index = global_index / dst_ne0;
+    const sycl::uint2 out = fast_div_modulo((uint32_t) global_index, dst_ne0_fd);
+    const int out_index = out.x();
 
     float accumulator = 0;
 
-    const int idx = global_index % dst_ne0;
+    const int idx = out.y();
 
     // only inputs with i*s0 <= idx < i*s0 + src0_ne0 contribute
-    const int i_begin = idx >= src0_ne0 ? (idx - src0_ne0) / s0 + 1 : 0;
-    const int i_end   = sycl::min(src1_ne0, idx / s0 + 1);
+    const int i_begin = idx >= src0_ne0 ? fastdiv((uint32_t) (idx - src0_ne0), s0_fd) + 1 : 0;
+    const int i_end   = sycl::min(src1_ne0, (int) fastdiv((uint32_t) idx, s0_fd) + 1);
 
     for (int c = 0; c < src0_ne2; c++) {
         int kernel_offset = (src0_ne0 * src0_ne1 * c) + (out_index * src0_ne0);
@@ -60,6 +61,8 @@ static void conv_transpose_1d_f32_f32_sycl(
     const int num_blocks = (output_size + SYCL_CONV_TRANPOSE_1D_BLOCK_SIZE - 1) / SYCL_CONV_TRANPOSE_1D_BLOCK_SIZE;
     const sycl::range<3> block_dims(1, 1, SYCL_CONV_TRANPOSE_1D_BLOCK_SIZE);
     const sycl::range<3> block_nums(1, 1, num_blocks);
+    const sycl::uint3 s0_fd      = init_fastdiv_values(s0);
+    const sycl::uint3 dst_ne0_fd = init_fastdiv_values(dst_ne0);
     stream->parallel_for(
         sycl::nd_range<3>(
             block_nums * block_dims, block_dims),
@@ -67,7 +70,7 @@ static void conv_transpose_1d_f32_f32_sycl(
             conv_transpose_1d_kernel(
                 s0, output_size,
                 src0_ne0, src0_ne1, src0_ne2,
-                src1_ne0, dst_ne0,
+                src1_ne0, s0_fd, dst_ne0_fd,
                 src0, src1, dst, item_ct1);
         });
 }

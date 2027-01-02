@@ -6,8 +6,9 @@ static void conv2d_transpose_kernel(const float * input, const kernel_t * kernel
                                     const int in_w, const int in_h,
                                     const int out_w, const int out_h,
                                     const int kernel_w, const int kernel_h,
-                                    const int stride,
                                     const int c_in, const int c_out, const int batches,
+                                    const sycl::uint3 out_w_fd, const sycl::uint3 out_h_fd,
+                                    const sycl::uint3 c_out_fd, const sycl::uint3 stride_fd,
                                     const sycl::nd_item<3> & item_ct1) {
     const int global_idx     = item_ct1.get_local_id(2) +
                                item_ct1.get_group(2) * item_ct1.get_local_range(2);
@@ -17,31 +18,34 @@ static void conv2d_transpose_kernel(const float * input, const kernel_t * kernel
         return;
     }
 
-    const int out_x = global_idx % out_w;
-    const int out_y = (global_idx / out_w) % out_h;
-    const int c_idx = (global_idx / (out_w * out_h)) % c_out;
-    const int n_idx = global_idx / (out_w * out_h * c_out);
+    const sycl::uint2 dx = fast_div_modulo((uint32_t) global_idx, out_w_fd);
+    const sycl::uint2 dy = fast_div_modulo(dx.x(), out_h_fd);
+    const sycl::uint2 dc = fast_div_modulo(dy.x(), c_out_fd);
+    const int out_x = dx.y();
+    const int out_y = dy.y();
+    const int c_idx = dc.y();
+    const int n_idx = dc.x();
 
     float acc = 0.0f;
 
     for (int c_in_idx = 0; c_in_idx < c_in; ++c_in_idx) {
         for (int kh = 0; kh < kernel_h; ++kh) {
-            int in_y = out_y - kh;
-            if (in_y < 0 || in_y % stride) {
+            if (out_y < kh) {
                 continue;
             }
-            in_y /= stride;
-            if (in_y >= in_h) {
+            const sycl::uint2 sy   = fast_div_modulo((uint32_t) (out_y - kh), stride_fd);
+            const int         in_y = sy.x();
+            if (sy.y() != 0 || in_y >= in_h) {
                 continue;
             }
 
             for (int kw = 0; kw < kernel_w; ++kw) {
-                int in_x = out_x - kw;
-                if (in_x < 0 || in_x % stride) {
+                if (out_x < kw) {
                     continue;
                 }
-                in_x /= stride;
-                if (in_x >= in_w) {
+                const sycl::uint2 sx   = fast_div_modulo((uint32_t) (out_x - kw), stride_fd);
+                const int         in_x = sx.x();
+                if (sx.y() != 0 || in_x >= in_w) {
                     continue;
                 }
 
@@ -69,11 +73,15 @@ static void conv2d_transpose_sycl(const float * input_d, const kernel_t * kernel
     const int num_blocks = (total + SYCL_CONV2D_TRANSPOSE_BLOCK_SIZE - 1) / SYCL_CONV2D_TRANSPOSE_BLOCK_SIZE;
     const sycl::range<3> block_dims(1, 1, SYCL_CONV2D_TRANSPOSE_BLOCK_SIZE);
     const sycl::range<3> block_nums(1, 1, num_blocks);
+    const sycl::uint3 out_w_fd  = init_fastdiv_values(out_w);
+    const sycl::uint3 out_h_fd  = init_fastdiv_values(out_h);
+    const sycl::uint3 c_out_fd  = init_fastdiv_values(c_out);
+    const sycl::uint3 stride_fd = init_fastdiv_values(stride);
     stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
         [=](sycl::nd_item<3> item_ct1) {
             conv2d_transpose_kernel<kernel_t>(input_d, kernel_d, output_d,
                                              in_w, in_h, out_w, out_h, kernel_w, kernel_h,
-                                             stride, c_in, c_out, batches, item_ct1);
+                                             c_in, c_out, batches, out_w_fd, out_h_fd, c_out_fd, stride_fd, item_ct1);
         });
 }
 

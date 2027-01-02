@@ -19,21 +19,23 @@ static  void im2col_kernel(
         const float * x, T * dst,
         int64_t IC, int64_t IW, int64_t IH, int64_t OH, int64_t OW, int64_t KW, int64_t KH,
         int64_t IC_IH_IW, int64_t IH_IW, int64_t N_OH, int64_t KH_KW, int64_t IC_KH_KW,
-        int s0, int s1, int p0, int p1, int d0, int d1) {
+        int s0, int s1, int p0, int p1, int d0, int d1,
+        const sycl::uint3 KW_fd, const sycl::uint3 KH_fd, const sycl::uint3 OH_fd) {
     auto          item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t i        = item_ct1.get_local_id(2) + item_ct1.get_group(2) * item_ct1.get_local_range(2);
     if (i >= IC_KH_KW) {
         return;
     }
 
-    const int64_t iic = i / (KH_KW);
-    const int64_t rem = i - iic * KH_KW;
-    const int64_t ikh = rem / KW;
-    const int64_t ikw = rem - ikh * KW;
+    const sycl::uint2 kw = fast_div_modulo((uint32_t) i, KW_fd);
+    const sycl::uint2 kh = fast_div_modulo(kw.x(), KH_fd);
+    const int64_t iic = kh.x();
+    const int64_t ikh = kh.y();
+    const int64_t ikw = kw.y();
 
     const int64_t iow = item_ct1.get_group(1);
     for (int64_t iz = item_ct1.get_group(0); iz < N_OH; iz += MAX_GRIDDIM_Z) {
-        const int64_t  in = iz / OH;
+        const int64_t  in = fastdiv((uint32_t) iz, OH_fd);
         const int64_t  ioh = iz - in * OH;
 
         const int64_t iiw = iow * s0 + ikw * d0 - p0;
@@ -79,6 +81,7 @@ static void im2col_sycl(const float *   x,
     const int64_t num_blocks = (IC_KH_KW + SYCL_IM2COL_BLOCK_SIZE - 1) / SYCL_IM2COL_BLOCK_SIZE;
     const int64_t N_OH = N * OH;
     const int64_t KH_KW = KW*KH;
+    const sycl::uint3 KW_fd = init_fastdiv_values(KW), KH_fd = init_fastdiv_values(KH), OH_fd = init_fastdiv_values(OH);
     dpct::dim3    block_nums(num_blocks, OW, MIN(N_OH, MAX_GRIDDIM_Z));
     /*
     DPCT1049:73: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed.
@@ -87,7 +90,7 @@ static void im2col_sycl(const float *   x,
                                            sycl::range<3>(1, 1, MIN(IC_KH_KW, SYCL_IM2COL_BLOCK_SIZE))),
                          [=](sycl::nd_item<3>) {
                              im2col_kernel(x, dst, IC, IW, IH, OH, OW, KW, KH, IC_IH_IW, IH_IW, N_OH, KH_KW, IC_KH_KW,
-                                           s0, s1, p0, p1, d0, d1);
+                                           s0, s1, p0, p1, d0, d1, KW_fd, KH_fd, OH_fd);
                          });
 }
 
@@ -184,27 +187,34 @@ static  void im2col_3d_kernel(
         int64_t KD, int64_t KH, int64_t KW, int64_t OD, int64_t OH, int64_t OW,
         int64_t OH_OW, int64_t KD_KH_KW, int64_t ID_IH_IW, int64_t KH_KW, int64_t IH_IW, int64_t IC_ID_IH_IW,
         int64_t IC_KD_KH_KW, int64_t OW_KD_KH_KW, int64_t OD_OH_OW_IC_KD_KH_KW, int64_t OH_OW_IC_KD_KH_KW,
-        int64_t OW_IC_KD_KH_KW, int64_t N_OD_OH, int64_t OD_OH,
+        int64_t OW_IC_KD_KH_KW, int64_t N_OD_OH,
         int64_t stride_q, int64_t stride_z, int64_t stride_y, int64_t stride_x,
-        int s0, int s1, int s2, int p0, int p1, int p2, int d0, int d1, int d2) {
+        int s0, int s1, int s2, int p0, int p1, int p2, int d0, int d1, int d2,
+        const sycl::uint3 KW_fd, const sycl::uint3 KH_fd, const sycl::uint3 KD_fd,
+        const sycl::uint3 OH_fd, const sycl::uint3 OD_fd) {
     auto          item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t i        = item_ct1.get_local_id(2) + item_ct1.get_group(2) * item_ct1.get_local_range(2);
     if (i >= IC_KD_KH_KW) {
         return;
     }
-    GGML_UNUSED(N); GGML_UNUSED(OC); GGML_UNUSED(OH_OW); GGML_UNUSED(OD); GGML_UNUSED(OW); GGML_UNUSED(KD); GGML_UNUSED(KH);
+    GGML_UNUSED(N); GGML_UNUSED(OC); GGML_UNUSED(OH_OW); GGML_UNUSED(OD); GGML_UNUSED(OH); GGML_UNUSED(OW); GGML_UNUSED(KD); GGML_UNUSED(KH);
     GGML_UNUSED(ID_IH_IW); GGML_UNUSED(IH_IW); GGML_UNUSED(IC_ID_IH_IW); GGML_UNUSED(OW_KD_KH_KW);
 
-    const int64_t iic = i / KD_KH_KW;
-    const int64_t ikd = (i - iic * KD_KH_KW) / KH_KW;
-    const int64_t ikh = (i - iic * KD_KH_KW - ikd * KH_KW) / KW;
-    const int64_t ikw = i % KW;
+    const sycl::uint2 kw = fast_div_modulo((uint32_t) i, KW_fd);
+    const sycl::uint2 kh = fast_div_modulo(kw.x(), KH_fd);
+    const sycl::uint2 kd = fast_div_modulo(kh.x(), KD_fd);
+    const int64_t iic = kd.x();
+    const int64_t ikd = kd.y();
+    const int64_t ikh = kh.y();
+    const int64_t ikw = kw.y();
 
     const int64_t iow = item_ct1.get_group(1);
     for (int64_t iz = item_ct1.get_group(0); iz < N_OD_OH; iz += MAX_GRIDDIM_Z) {
-        const int64_t in  = iz / OD_OH;
-        const int64_t iod = (iz - in*OD_OH) / OH;
-        const int64_t ioh = iz % OH;
+        const sycl::uint2 oh = fast_div_modulo((uint32_t) iz, OH_fd);
+        const sycl::uint2 od = fast_div_modulo(oh.x(), OD_fd);
+        const int64_t in  = od.x();
+        const int64_t iod = od.y();
+        const int64_t ioh = oh.y();
 
         const int64_t iiw = iow * s0 + ikw * d0 - p0;
         const int64_t iih = ioh * s1 + ikh * d1 - p1;
@@ -259,13 +269,14 @@ static void im2col_3d_sycl(const float *   src,
     const int64_t IC_KD_KH_KW = IC*KD*KH*KW;
     const int64_t OW_KD_KH_KW = OW*KD*KH*KW;
     const int64_t N_OD_OH = N*OD*OH;
-    const int64_t OD_OH = OD*OH;
     const int64_t IC_ID_IH_IW = IC*ID*IH*IW;
     const int64_t OD_OH_OW_IC_KD_KH_KW = OD*OH*OW*IC*KD*KH*KW;
     const int64_t OH_OW_IC_KD_KH_KW = OH*OW*IC*KD*KH*KW;
     const int64_t OW_IC_KD_KH_KW = OW*IC*KD*KH*KW;
     const int64_t num_blocks = (IC_KD_KH_KW + SYCL_IM2COL_BLOCK_SIZE - 1) / SYCL_IM2COL_BLOCK_SIZE;
     dpct::dim3    block_nums(num_blocks, OW, MIN(N_OD_OH, MAX_GRIDDIM_Z));
+    const sycl::uint3 KW_fd = init_fastdiv_values(KW), KH_fd = init_fastdiv_values(KH), KD_fd = init_fastdiv_values(KD);
+    const sycl::uint3 OH_fd = init_fastdiv_values(OH), OD_fd = init_fastdiv_values(OD);
     /*
     DPCT1049:74: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed.
     */
@@ -274,9 +285,9 @@ static void im2col_3d_sycl(const float *   src,
                          [=](sycl::nd_item<3>) {
                              im2col_3d_kernel(src, dst, N, IC, ID, IH, IW, OC, KD, KH, KW, OD, OH, OW, OH_OW, KD_KH_KW,
                                               ID_IH_IW, KH_KW, IH_IW, IC_ID_IH_IW, IC_KD_KH_KW, OW_KD_KH_KW,
-                                              OD_OH_OW_IC_KD_KH_KW, OH_OW_IC_KD_KH_KW, OW_IC_KD_KH_KW, N_OD_OH, OD_OH,
+                                              OD_OH_OW_IC_KD_KH_KW, OH_OW_IC_KD_KH_KW, OW_IC_KD_KH_KW, N_OD_OH,
                                               stride_q, stride_z, stride_y, stride_x, s0, s1, s2, p0, p1, p2, d0, d1,
-                                              d2);
+                                              d2, KW_fd, KH_fd, KD_fd, OH_fd, OD_fd);
                          });
 }
 

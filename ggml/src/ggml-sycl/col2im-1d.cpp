@@ -16,6 +16,8 @@ static void col2im_1d_sycl(
     const uint32_t block_size = SYCL_COL2IM_1D_BLOCK_SIZE;
     const uint32_t num_blocks = (uint32_t) ((total + block_size - 1) / block_size);
 
+    const sycl::uint3 s0_fd = init_fastdiv_values(s0);
+
     stream->parallel_for(
         sycl::nd_range<3>(
             sycl::range<3>(1, 1, num_blocks * block_size),
@@ -31,11 +33,8 @@ static void col2im_1d_sycl(
             const int t_out = (int) qr.y();
             const int t_abs = t_out + p0;
 
-            int t_in_min = (t_abs - K + s0) / s0;
-            if (t_in_min < 0) {
-                t_in_min = 0;
-            }
-            int t_in_max = t_abs / s0;
+            const int t_in_min = fastdiv((uint32_t) sycl::max(0, t_abs - K + s0), s0_fd);
+            int       t_in_max = fastdiv((uint32_t) t_abs, s0_fd);
             if (t_in_max >= T_in) {
                 t_in_max = T_in - 1;
             }

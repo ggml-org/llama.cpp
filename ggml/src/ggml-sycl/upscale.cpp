@@ -1,24 +1,37 @@
 #include "upscale.hpp"
 
+struct upscale_dims {
+    sycl::uint3 ne0_fd, ne1_fd, ne2_fd;
+
+    upscale_dims(int ne0, int ne1, int ne2) :
+        ne0_fd(init_fastdiv_values(ne0)), ne1_fd(init_fastdiv_values(ne1)), ne2_fd(init_fastdiv_values(ne2)) {}
+
+    // the position (i0, i1, i2, i3) of a flat dst index
+    sycl::int4 unravel(uint32_t index) const {
+        const sycl::uint2 d0 = fast_div_modulo(index, ne0_fd);
+        const sycl::uint2 d1 = fast_div_modulo(d0.x(), ne1_fd);
+        const sycl::uint2 d2 = fast_div_modulo(d1.x(), ne2_fd);
+        return { (int) d0.y(), (int) d1.y(), (int) d2.y(), (int) d2.x() };
+    }
+};
+
 static void upscale_f32(const float * x, float * dst,
         const int nb00, const int nb01, const int nb02, const int nb03,
         const int ne10, const int ne11, const int ne12, const int ne13,
-        const float sf0, const float sf1, const float sf2, const float sf3) {
+        const float sf0, const float sf1, const float sf2, const float sf3,
+        const upscale_dims & dims) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     int  index    = item_ct1.get_local_id(2) + item_ct1.get_group(2) * item_ct1.get_local_range(2);
     if (index >= ne10 * ne11 * ne12 * ne13) {
         return;
     }
 
-    int i10 = index % ne10;
-    int i11 = (index / ne10) % ne11;
-    int i12 = (index / (ne10 * ne11)) % ne12;
-    int i13 = (index / (ne10 * ne11 * ne12)) % ne13;
+    const sycl::int4 i1 = dims.unravel(index);
 
-    int i00 = i10 / sf0;
-    int i01 = i11 / sf1;
-    int i02 = i12 / sf2;
-    int i03 = i13 / sf3;
+    int i00 = i1.x() / sf0;
+    int i01 = i1.y() / sf1;
+    int i02 = i1.z() / sf2;
+    int i03 = i1.w() / sf3;
 
     dst[index] = *((const float*)((const char*)x + i03 * nb03 + i02 * nb02 +
                                   i01 * nb01 + i00 * nb00));
@@ -29,7 +42,7 @@ static void upscale_f32_bilinear(const float * x, float * dst,
         const int ne00_src, const int ne01_src,
         const int ne10_dst, const int ne11_dst, const int ne12_dst, const int ne13_dst,
         const float sf0, const float sf1, const float sf2, const float sf3,
-        const float pixel_offset) {
+        const float pixel_offset, const upscale_dims & dims) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t index = item_ct1.get_local_id(2) +
         item_ct1.get_group(2) * item_ct1.get_local_range(2);
@@ -39,10 +52,11 @@ static void upscale_f32_bilinear(const float * x, float * dst,
     return;
   }
 
-    const int i10_dst = index % ne10_dst;
-    const int i11_dst = (index / ne10_dst) % ne11_dst;
-    const int i12_dst = (index / (ne10_dst * ne11_dst)) % ne12_dst;
-    const int i13_dst = index / (ne10_dst * ne11_dst * ne12_dst);
+    const sycl::int4 i_dst   = dims.unravel(index);
+    const int        i10_dst = i_dst.x();
+    const int        i11_dst = i_dst.y();
+    const int        i12_dst = i_dst.z();
+    const int        i13_dst = i_dst.w();
 
     const int i02_src = (int)(i12_dst / sf2);
     const int i03_src = (int)(i13_dst / sf3);
@@ -115,7 +129,8 @@ static void upscale_f32_bilinear_antialias(const float * src0,
                                            const float   sf1,
                                            const float   sf2,
                                            const float   sf3,
-                                           const float   pixel_offset) {
+                                           const float   pixel_offset,
+                                           const upscale_dims & dims) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int64_t index = item_ct1.get_local_id(2) +
         item_ct1.get_group(2) * item_ct1.get_local_range(2);
@@ -125,10 +140,11 @@ static void upscale_f32_bilinear_antialias(const float * src0,
         return;
     }
 
-    const int i10_dst = index % ne10_dst;
-    const int i11_dst = (index / ne10_dst) % ne11_dst;
-    const int i12_dst = (index / (ne10_dst * ne11_dst)) % ne12_dst;
-    const int i13_dst = index / (ne10_dst * ne11_dst * ne12_dst);
+    const sycl::int4 i_dst   = dims.unravel(index);
+    const int        i10_dst = i_dst.x();
+    const int        i11_dst = i_dst.y();
+    const int        i12_dst = i_dst.z();
+    const int        i13_dst = i_dst.w();
 
     const int i02_src = (int)(i12_dst / sf2);
     const int i03_src = (int)(i13_dst / sf3);
@@ -201,7 +217,7 @@ static void upscale_f32_bicubic(const float * x, float * dst,
         const int ne00_src, const int ne01_src,
         const int ne10_dst, const int ne11_dst, const int ne12_dst, const int ne13_dst,
         const float sf0, const float sf1, const float sf2, const float sf3,
-        const float pixel_offset) {
+        const float pixel_offset, const upscale_dims & dims) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const float a = -0.75f;
     using bicubic_interpolation::bicubic;
@@ -215,10 +231,11 @@ static void upscale_f32_bicubic(const float * x, float * dst,
         return;
     }
 
-    const int i10_dst = index % ne10_dst;
-    const int i11_dst = (index / ne10_dst) % ne11_dst;
-    const int i12_dst = (index / (ne10_dst * ne11_dst)) % ne12_dst;
-    const int i13_dst = index / (ne10_dst * ne11_dst * ne12_dst);
+    const sycl::int4 i_dst   = dims.unravel(index);
+    const int        i10_dst = i_dst.x();
+    const int        i11_dst = i_dst.y();
+    const int        i12_dst = i_dst.z();
+    const int        i13_dst = i_dst.w();
 
     const int i02_src = (int)(i12_dst / sf2);
     const int i03_src = (int)(i13_dst / sf3);
@@ -266,6 +283,7 @@ static void upscale_f32_sycl(const float *   x,
                              const float     sf3,
                              dpct::queue_ptr stream) {
     const int64_t dst_size   = ne10 * ne11 * ne12 * ne13;
+    const upscale_dims dims(ne10, ne11, ne12);
     const int64_t num_blocks = (dst_size + SYCL_UPSCALE_BLOCK_SIZE - 1) / SYCL_UPSCALE_BLOCK_SIZE;
 
     stream->parallel_for(
@@ -273,7 +291,7 @@ static void upscale_f32_sycl(const float *   x,
             sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE),
              sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE)),
         [=](sycl::nd_item<3> /*item_ct1*/) {
-            upscale_f32(x, dst, nb00, nb01, nb02, nb03, ne10, ne11, ne12, ne13, sf0, sf1, sf2, sf3);
+            upscale_f32(x, dst, nb00, nb01, nb02, nb03, ne10, ne11, ne12, ne13, sf0, sf1, sf2, sf3, dims);
         });
 }
 
@@ -297,6 +315,7 @@ static void upscale_f32_bilinear_sycl(const float *   x,
                                       bool            antialias,
                                       dpct::queue_ptr stream) {
     const int64_t dst_size   = ne10_dst * ne11_dst * ne12_dst * ne13_dst;
+    const upscale_dims dims(ne10_dst, ne11_dst, ne12_dst);
     const int64_t num_blocks = (dst_size + SYCL_UPSCALE_BLOCK_SIZE - 1) / SYCL_UPSCALE_BLOCK_SIZE;
 
     if (antialias) {
@@ -307,7 +326,7 @@ static void upscale_f32_bilinear_sycl(const float *   x,
             [=](sycl::nd_item<3> /*item_ct1*/) {
                 upscale_f32_bilinear_antialias(
                     x, dst, nb00, nb01, nb02, nb03, ne00_src, ne01_src, ne10_dst, ne11_dst,
-                    ne12_dst, ne13_dst, sf0, sf1, sf2, sf3, pixel_offset);
+                    ne12_dst, ne13_dst, sf0, sf1, sf2, sf3, pixel_offset, dims);
             });
     } else {
         stream->parallel_for(
@@ -317,7 +336,7 @@ static void upscale_f32_bilinear_sycl(const float *   x,
             [=](sycl::nd_item<3> /*item_ct1*/) {
                 upscale_f32_bilinear(
                     x, dst, nb00, nb01, nb02, nb03, ne00_src, ne01_src, ne10_dst, ne11_dst, ne12_dst,
-                    ne13_dst, sf0, sf1, sf2, sf3, pixel_offset);
+                    ne13_dst, sf0, sf1, sf2, sf3, pixel_offset, dims);
             });
     }
 }
@@ -341,6 +360,7 @@ static void upscale_f32_bicubic_sycl(const float *   x,
                                      const float     pixel_offset,
                                      dpct::queue_ptr stream) {
     const int64_t dst_size   = ne10_dst * ne11_dst * ne12_dst * ne13_dst;
+    const upscale_dims dims(ne10_dst, ne11_dst, ne12_dst);
     const int64_t num_blocks = (dst_size + SYCL_UPSCALE_BLOCK_SIZE - 1) / SYCL_UPSCALE_BLOCK_SIZE;
 
     {
@@ -352,7 +372,7 @@ static void upscale_f32_bicubic_sycl(const float *   x,
                 [=](sycl::nd_item<3> /*item_ct1*/) {
                     upscale_f32_bicubic(
                         x, dst, nb00, nb01, nb02, nb03, ne00_src, ne01_src, ne10_dst, ne11_dst,
-                        ne12_dst, ne13_dst, sf0, sf1, sf2, sf3, pixel_offset);
+                        ne12_dst, ne13_dst, sf0, sf1, sf2, sf3, pixel_offset, dims);
                 });
         });
     }
