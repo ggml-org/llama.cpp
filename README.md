@@ -30,7 +30,8 @@ A few options to get `llama.cpp` installed on your machine:
 ```bash
 # curl
 curl -LsSf https://llama.app/install.sh | sh
-
+```
+```bash
 # powershell
 irm https://llama.app/install.ps1 | iex
 ```
