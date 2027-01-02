@@ -212,14 +212,14 @@ static constexpr __host__ __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_co
 
 // ---------------------------------------------------------------------------------------------
 
-    CASE(GGML_TYPE_MXFP4,    32, 1, 1, 1, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
-    CASE(GGML_TYPE_MXFP4,    32, 1, 1, 2, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
-    CASE(GGML_TYPE_MXFP4,    32, 1, 1, 3, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
-    CASE(GGML_TYPE_MXFP4,    32, 1, 1, 4, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
-    CASE(GGML_TYPE_MXFP4,    32, 1, 1, 5, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
-    CASE(GGML_TYPE_MXFP4,    32, 1, 1, 6, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
-    CASE(GGML_TYPE_MXFP4,    32, 1, 1, 7, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
-    CASE(GGML_TYPE_MXFP4,    32, 1, 1, 8, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
+    CASE(GGML_TYPE_MXFP4,    64, 1, 2, 1, 2, 0, GGML_CUDA_MMVQ_K_DEFAULT);
+    CASE(GGML_TYPE_MXFP4,    32, 1, 4, 2, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
+    CASE(GGML_TYPE_MXFP4,    32, 1, 4, 3, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
+    CASE(GGML_TYPE_MXFP4,    32, 1, 4, 4, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
+    CASE(GGML_TYPE_MXFP4,    32, 1, 4, 5, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
+    CASE(GGML_TYPE_MXFP4,    32, 1, 4, 6, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
+    CASE(GGML_TYPE_MXFP4,    32, 1, 4, 7, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
+    CASE(GGML_TYPE_MXFP4,    32, 1, 4, 8, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
 
     CASE(GGML_TYPE_NVFP4,    32, 1, 1, 1, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
     CASE(GGML_TYPE_NVFP4,    32, 1, 1, 2, 4, 0, GGML_CUDA_MMVQ_K_DEFAULT);
@@ -261,7 +261,6 @@ static constexpr __host__ __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_co
 
 // ---------------------------------------------------------------------------------------------
 
-    if (type == GGML_TYPE_MXFP4   && J > 5) { return ggml_cuda_mmvq_config(); }
     if (type == GGML_TYPE_NVFP4   && J > 5) { return ggml_cuda_mmvq_config(); }
 
     return ggml_cuda_mmvq_get_config_rdna4(type, J, k_mode);

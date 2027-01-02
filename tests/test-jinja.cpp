@@ -473,12 +473,10 @@ static void test_loops(testing & t) {
         "True3False2False1"
     );
 
-    // string elements are bytes, not codepoints: 'é' is 2 bytes in UTF-8,
-    // while python iterates codepoints -- the divergence is expected here
-    test_template(t, "for over multibyte string iterates bytes",
-        "{% for c in 'é' %}{{ loop.length }}{% endfor %}",
-        json::object(),
-        g_python_mode ? "1" : "22"
+    test_template(t, "for over multibyte string iterates characters",
+        "{% for c in s %}{{ c }}{{ loop.index }}/{{ loop.length }} {% endfor %}",
+        {{"s", "aé中😀"}},
+        "a1/4 é2/4 中3/4 😀4/4 "
     );
 
     test_template(t, "for over string: nested loops",
@@ -822,10 +820,137 @@ static void test_expressions(testing & t) {
         "ca"
     );
 
+    test_template(t, "string index on multibyte string",
+        "{{ s[1] }}{{ s[2] }}{{ s[-1] }}{{ s[-4] }}{{ s[4] is undefined }}{{ s[-5] is undefined }}",
+        {{"s", "aé中😀"}},
+        "é中😀aTrueTrue"
+    );
+
+    test_template(t, "string index across parts of a multibyte string",
+        "{% set s = a + '中b' %}{{ s[0] }}|{{ s[1] }}|{{ s[2] }}|{{ s[:2] }}|{{ s|length }}",
+        {{"a", "é"}},
+        "é|中|b|é中|3"
+    );
+
+    test_template(t, "string slice on multibyte string",
+        "{{ s[:2] }}|{{ s[1:3] }}|{{ s[-2:] }}|{{ s[::-1] }}|{{ s[::2] }}|{{ s[:100] }}|{{ s[9:] }}",
+        {{"s", "aé中😀"}},
+        "aé|é中|中😀|😀中éa|a中|aé中😀|"
+    );
+
+    test_template(t, "string length counts characters",
+        "{{ s|length }}{{ s|count }}{{ ''|length }}{{ s[s|length - 1] }}{{ s[:s|length - 1] }}",
+        {{"s", "aé中😀"}},
+        "440😀aé中"
+    );
+
     test_template(t, "string slice negative start, stop and step",
         "{{ 'abcdef'[-1:-5:-1] }}",
         json::object(),
         "fedc"
+    );
+
+    test_template(t, "string slice negative step to -1",
+        "{{ 'abcdef'[:-1:-1] }}|{{ 'abcdef'[3:-1:-1] }}|{{ 'abcdef'[1:-1:-1] }}|"
+        "{{ 'abcdef'[-1:-1:-1] }}|{{ 'abcdef'[0:-1:-1] }}",
+        json::object(),
+        "||||"
+    );
+
+    test_template(t, "string slice negative step bounds",
+        "{{ 'abcdef'[5:0:-1] }}|{{ 'abcdef'[5:-1:-1] }}|{{ 'abcdef'[5:-7:-1] }}|{{ ''[:-1:-1] }}|{{ 'a'[:-1:-1] }}",
+        json::object(),
+        "fedcb||fedcba||"
+    );
+
+    test_template(t, "array slice negative step to -1",
+        "{{ [1, 2, 3][:-1:-1]|string }}|{{ [1, 2, 3][1:-1:-1]|string }}|"
+        "{{ [1, 2, 3][0:-1:-1]|string }}|{{ [1, 2, 3][::-1]|string }}",
+        json::object(),
+        "[]|[]|[]|[3, 2, 1]"
+    );
+
+    test_template(t, "tuple slice negative step to -1",
+        "{{ ('a', 'b', 'c')[:-1:-1]|string }}|{{ ('a', 'b', 'c')[1:-1:-1]|string }}",
+        json::object(),
+        "()|()"
+    );
+
+    test_template(t, "slice with none bounds",
+        "{{ 'abcdef'[none:2] }}|{{ 'abcdef'[1:none] }}|{{ 'abcdef'[none:none:-1] }}|"
+        "{{ 'abcdef'[::none] }}|{{ [1, 2, 3][none:-1:-1]|string }}",
+        json::object(),
+        "ab|bcdef|fedcba|abcdef|[]"
+    );
+
+    test_template(t, "slice with out-of-bounds and large step",
+        "{{ 'abcdef'[-1:-10:-2] }}|{{ 'abcdef'[10:2:-1] }}|{{ 'abcdef'[-10:10:1] }}|"
+        "{{ 'abcdef'[::100] }}|{{ 'abcdef'[::-100] }}|{{ ''[::-1] }}|"
+        "{{ 'abcdef'[true:3] }}|{{ 'abcdef'[false:true] }}",
+        json::object(),
+        "fdb|fed|abcdef|a|f||bc|a"
+    );
+
+    test_template_error(t, "slice zero step",
+        "{{ 'abcdef'[::0] }}",
+        "slice step cannot be zero"
+    );
+
+    test_template_error(t, "slice undefined bound",
+        "{{ 'abcdef'[undefined:2] }}",
+        "slice indices must be integers or None"
+    );
+
+    test_template_error(t, "slice undefined stop",
+        "{{ 'abcdef'[1:undefined] }}",
+        "slice indices must be integers or None"
+    );
+
+    test_template_error(t, "slice undefined step",
+        "{{ 'abcdef'[::undefined] }}",
+        "slice indices must be integers or None"
+    );
+
+    // for whatever reason these are just silently ignored in Jinja2
+
+    //test_template_error(t, "slice float bound",
+    //    "{{ 'abcdef'[1.5:2] }}",
+    //    "slice indices must be integers or None"
+    //);
+
+    //test_template_error(t, "slice float stop",
+    //    "{{ 'abcdef'[1:2.5] }}",
+    //    "slice indices must be integers or None"
+    //);
+
+    //test_template_error(t, "slice float step",
+    //    "{{ 'abcdef'[::1.5] }}",
+    //    "slice indices must be integers or None"
+    //);
+
+    if (!g_python_mode) {
+        test_template(t, "slice builtin direct calls",
+            "{{ 'abcdef'.slice(3) }}|{{ 'abcdef'|slice(1, 3) }}|{{ 'abcdef'.slice(none, none, -1) }}|"
+            "{{ [1, 2, 3].slice(2)|string }}|{{ [1, 2, 3]|slice(1, 3)|string }}|"
+            "{{ [1, 2, 3].slice(none, -1, -1)|string }}",
+            json::object(),
+            "abc|bc|fedcba|[1, 2]|[2, 3]|[]"
+        );
+    }
+
+    test_template_error(t, "slice rejects keyword arguments",
+        "{{ 'abcdef'.slice(stop=2) }}",
+        "unexpected keyword argument 'stop'"
+    );
+
+    test_template_error(t, "slice filter rejects keyword step",
+        "{{ 'abcdef'|slice(1, step=2) }}",
+        "unexpected keyword argument 'step'"
+    );
+
+    test_template_error(t, "slice missing arguments",
+        "{{ 'abcdef'.slice() }}",
+        "expected between 2 and 4 arguments"
     );
 
     test_template(t, "arithmetic",
@@ -1326,6 +1451,66 @@ static void test_filters(testing & t) {
         "123"
     );
 
+    test_template(t, "sort with multiple attributes",
+        "{{ items|sort(attribute='g,name')|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "q"}, {"g", "m"}}),
+            json({{"name", "r"}, {"g", "k"}}),
+            json({{"name", "p"}, {"g", "m"}}),
+        })}},
+        "rpq"
+    );
+
+    test_template(t, "sort with multiple attributes reverse",
+        "{{ items|sort(attribute='g,name', reverse=true)|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "p"}, {"g", "m"}}),
+            json({{"name", "r"}, {"g", "k"}}),
+            json({{"name", "q"}, {"g", "m"}}),
+        })}},
+        "qpr"
+    );
+
+    test_template(t, "sort with multiple dotted attributes",
+        "{{ items|sort(attribute='f.g,f.name')|join(attribute='f.name') }}",
+        {{"items", json::array({
+            json({{"f", {{"name", "r"}, {"g", 2}}}}),
+            json({{"f", {{"name", "q"}, {"g", 2}}}}),
+            json({{"f", {{"name", "s"}, {"g", 1}}}}),
+        })}},
+        "sqr"
+    );
+
+    test_template(t, "sort with multiple attributes case insensitive",
+        "{{ items|sort(attribute='g,name')|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "b"}, {"g", "M"}}),
+            json({{"name", "a"}, {"g", "m"}}),
+            json({{"name", "C"}, {"g", "m"}}),
+        })}},
+        "abC"
+    );
+
+    test_template(t, "sort with multiple attributes case sensitive",
+        "{{ items|sort(attribute='g,name', case_sensitive=true)|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "b"}, {"g", "M"}}),
+            json({{"name", "a"}, {"g", "m"}}),
+            json({{"name", "C"}, {"g", "m"}}),
+        })}},
+        "bCa"
+    );
+
+    // g is not equal, so name must not be used
+    test_template(t, "sort with multiple attributes not equal",
+        "{{ items|sort(attribute='g,name')|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "b"}, {"g", json::array({2})}}),
+            json({{"name", "a"}, {"g", json::array({3})}}),
+        })}},
+        "ba"
+    );
+
     test_template(t, "sort with numeric attribute",
         "{{ items|sort(attribute=0)|join(attribute=1) }}",
         {{"items", json::array({
@@ -1344,6 +1529,28 @@ static void test_filters(testing & t) {
             json::array({3, "y"}),
         })}},
         "xyz"
+    );
+
+    test_template(t, "sort with attribute=none",
+        "{{ [3, 1, 2]|sort(attribute=none)|join(',') }}|{{ [3, 1, 2]|sort(false, false, none)|join(',') }}|"
+        "{{ ['b', 'A', 'a']|sort(reverse=true, attribute=none)|join(',') }}|"
+        "{{ ['b', 'A', 'a']|sort(case_sensitive=true, attribute=none)|join(',') }}",
+        json::object(),
+        "1,2,3|1,2,3|b,A,a|A,a,b"
+    );
+
+    test_template(t, "unique with attribute=none",
+        "{{ [2, 1, 2]|unique(attribute=none)|join(',') }}|{{ [2, 1, 2]|unique(false, none)|join(',') }}|"
+        "{{ ['a', 'A', 'b']|unique(attribute=none)|join(',') }}|"
+        "{{ ['a', 'A', 'b']|unique(case_sensitive=true, attribute=none)|join(',') }}",
+        json::object(),
+        "2,1|2,1|a,b|a,A,b"
+    );
+
+    test_template(t, "join with attribute=none",
+        "{{ [1, 2, 3]|join(',', attribute=none) }}|{{ [1, 2, 3]|join(',', none) }}",
+        json::object(),
+        "1,2,3|1,2,3"
     );
 
     test_template(t, "join",
@@ -1380,6 +1587,24 @@ static void test_filters(testing & t) {
         "{{ ''|int(1) }}",
         json::object(),
         "1"
+    );
+
+    test_template(t, "int from string with non-integer defaults",
+        "{{ 'abc'|int('fallback') }} {{ 'abc'|int(default=none) is none }} {{ 'ff'|int('fallback', 16) }}",
+        json::object(),
+        "fallback True 255"
+    );
+
+    test_template(t, "int preserves the default type on conversion failure",
+        "{{ 'abc'|int(2.75) }} {{ 'abc'|int(false) is sameas false }}",
+        json::object(),
+        "2.75 True"
+    );
+
+    test_template(t, "int distinguishes an undefined default from an omitted default",
+        "{{ 'abc'|int(default=missing) is undefined }} {{ 'abc'|int(base=2) }}",
+        json::object(),
+        "True 0"
     );
 
     test_template(t, "int from string with base",
@@ -1511,10 +1736,57 @@ static void test_filters(testing & t) {
         "fallback"
     );
 
+    test_template(t, "default with undefined fallback",
+        "{{ x|default(y) is undefined }}{{ x|default is undefined }}",
+        json::object(),
+        "TrueFalse"
+    );
+
+    test_template(t, "default with keyword argument",
+        "{{ y|default(default_value='fallback') }}",
+        json::object(),
+        "fallback"
+    );
+
+    test_template(t, "default without fallback",
+        "[{{ y|default }}][{{ y|d }}]",
+        json::object(),
+        "[][]"
+    );
+
+    test_template(t, "default without fallback keeps value",
+        "{{ x|default }} {{ n|default }}",
+        {{"x", "actual"}, {"n", 0}},
+        "actual 0"
+    );
+
     test_template(t, "default (d alias) with falsy value",
         "{{ ''|d('fallback', true) }}",
         json::object(),
         "fallback"
+    );
+
+    test_template(t, "default on string with keyword arguments",
+        "{{ ''|default(default_value='fallback', boolean=true) }}|{{ ''|default(boolean=true, default_value='fallback') }}|{{ 'actual'|default(default_value='fallback', boolean=true) }}|[{{ ''|default(boolean=true) }}]",
+        json::object(),
+        "fallback|fallback|actual|[]"
+    );
+
+    test_template(t, "default on string with undefined fallback",
+        "{{ ''|default(y, true) is undefined }}",
+        json::object(),
+        "True"
+    );
+
+    test_template(t, "default via map with keyword arguments",
+        "{{ ['a', '']|map('default', default_value='X', boolean=true)|join(',') }}",
+        json::object(),
+        "a,X"
+    );
+
+    test_template_error(t, "default rejects unexpected keyword argument",
+        "{{ 'a'|default('fallback', bogus=true) }}",
+        "unexpected keyword argument"
     );
 
     test_template(t, "tojson ensure_ascii=true",
@@ -2032,6 +2304,30 @@ static void test_macros(testing & t) {
         "{% macro f(n) %}{{ f(n + 1) }}{% endmacro %}{{ f(0) }}",
         "macro calls are nested more than 128 levels deep"
     );
+
+    test_template(t, "macro keyword argument skipping earlier default",
+        "{% macro greet(a='hello', b='world') %}{{ a }} {{ b }}{% endmacro %}{{ greet(b='jinja') }}",
+        json::object(),
+        "hello jinja"
+    );
+
+    test_template(t, "macro mixed positional and keyword arguments skipping default",
+        "{% macro f(a, b=1, c=2) %}{{ a }}-{{ b }}-{{ c }}{% endmacro %}{{ f(10, c=30) }}",
+        json::object(),
+        "10-1-30"
+    );
+
+    test_template(t, "call block keyword argument skipping earlier default",
+        "{% macro m() %}{{ caller(b='z') }}{% endmacro %}{% call(a='x', b='y') m() %}{{ a }}-{{ b }}{% endcall %}",
+        json::object(),
+        "x-z"
+    );
+
+    test_template(t, "macro keyword argument missing earlier parameter binds undefined",
+        "{% macro f(a, b) %}{{ 'undef' if a is undefined else a }}-{{ b }}{% endmacro %}{{ f(b=2) }}",
+        json::object(),
+        "undef-2"
+    );
 }
 
 static void test_namespace(testing & t) {
@@ -2130,6 +2426,12 @@ static void test_tests(testing & t) {
         "{{ 'yes' if 3 is greaterthan(2) }}",
         json::object(),
         "yes"
+    );
+
+    test_template(t, "is le",
+        "{{ x is le 2 }} {{ x is le(1) }} {{ 'a' is le 'b' }}",
+        {{"x", 2}},
+        "True False True"
     );
 
     test_template(t, "is lt",
@@ -2328,6 +2630,12 @@ static void test_tests(testing & t) {
         "{% if x is number %}yes{% endif %}",
         {{"x", 42}},
         "yes"
+    );
+
+    test_template(t, "is number with booleans",
+        "{{ true is number }} {{ false is number }} {{ true is integer }}",
+        json::object(),
+        "True True False"
     );
 
     test_template(t, "is iterable",
@@ -2612,6 +2920,18 @@ static void test_array_methods(testing & t) {
         "b c "
     );
 
+    test_template(t, "array|selectattr with comparison aliases",
+        "{% for op in ['==', '!=', '>', '>=', '<', '<='] %}"
+        "[{{ items|selectattr('value', op, 2)|map(attribute='name')|join }}]"
+        "{% endfor %}",
+        {{"items", json::array({
+            {{"name", "a"}, {"value", 1}},
+            {{"name", "b"}, {"value", 2}},
+            {{"name", "c"}, {"value", 3}}
+        })}},
+        "[b][ac][c][bc][a][ab]"
+    );
+
     test_template(t, "array|selectattr with dotted attribute",
         "{% for tool in tools|selectattr('function.name', 'equalto', 'b') %}{{ tool.id }} {% endfor %}",
         {{"tools", json::array({
@@ -2629,6 +2949,22 @@ static void test_array_methods(testing & t) {
             json::array({2, "y"}),
         })}},
         "z y "
+    );
+
+    test_template(t, "array|selectattr with integer index",
+        "{{ items|selectattr(0, 'equalto', 'user')|map(attribute=1)|join(',') }}",
+        {{"items", json::array({
+            json::array({"user", "a"}),
+            json::array({"assistant", "b"}),
+            json::array({"user", "c"}),
+        })}},
+        "a,c"
+    );
+
+    test_template(t, "array|rejectattr with negative integer index",
+        "{{ flags|dictsort|rejectattr(-1)|map(attribute=0)|join(',') }}",
+        {{"flags", {{"a", false}, {"b", true}, {"c", false}}}},
+        "a,c"
     );
 
     test_template(t, "array|selectattr ne keeps items without the attribute",
@@ -2915,6 +3251,13 @@ static void test_array_methods(testing & t) {
         "6.5,13,3,0"
     );
 
+    test_template(t, "array|sum with booleans",
+        "{{ [true, false, true]|sum }},{{ [false, 2, true, 0.5]|sum }},"
+        "{{ items|sum(attribute='enabled', start=2) }},{{ []|sum(start=true) }}",
+        {{"items", json::array({{{"enabled", true}}, {{"enabled", false}}})}},
+        "2,3.5,3,True"
+    );
+
     test_template(t, "array|min",
         "{{ [tool_calls_count, tool_sep_count]|min }}",
         {{"tool_calls_count", 2}, {"tool_sep_count", 1}},
@@ -2986,6 +3329,46 @@ static void test_array_methods(testing & t) {
         })}},
         "{\"k\": \"B\"}"
     );
+
+    test_template(t, "array|sum with attribute=none",
+        "{{ [1, 2, 3]|sum(attribute=none) }},{{ [1, 2, 3]|sum(none, 10) }},{{ []|sum(attribute=none) }}",
+        json::object(),
+        "6,16,0"
+    );
+
+    test_template(t, "array|min and max with attribute=none",
+        "{{ [3, 1, 2]|min(attribute=none) }},{{ [3, 1, 2]|min(false, none) }},"
+        "{{ [1, 3, 2]|max(attribute=none) }},{{ [1, 3, 2]|max(false, none) }},"
+        "{{ ['B', 'a']|min(case_sensitive=true, attribute=none) }},"
+        "{{ ['B', 'a']|max(case_sensitive=true, attribute=none) }}",
+        json::object(),
+        "1,1,3,3,B,a"
+    );
+
+    test_template(t, "array|map with attribute=none",
+        "{{ [{'a': 1}, {}]|map(attribute=none)|list|tojson }}|"
+        "{{ [{'a': 1}, {}]|map(attribute=none, default='x')|list|tojson }}|"
+        "{{ [1, 2]|map(attribute=missing, default='x')|list|tojson }}",
+        json::object(),
+        "[{\"a\": 1}, {}]|[{\"a\": 1}, {}]|[\"x\", \"x\"]"
+    );
+
+    test_template_error(t, "array|map rejects default without attribute",
+        "{{ [1, 2]|map(default='x')|list }}",
+        "map: requires a filter or attribute argument"
+    );
+
+    test_template_error(t, "array|map rejects unknown keyword",
+        "{{ [{'a': 1}]|map(attribute='a', typo='x')|list }}",
+        "unexpected keyword argument 'typo'"
+    );
+
+    for (const std::string filter : {"sort", "min", "max", "unique"}) {
+        test_template_error(t, filter + " rejects unknown keyword",
+            "{{ [1, 2]|" + filter + "(typo='x') }}",
+            "unexpected keyword argument 'typo'"
+        );
+    }
 
     test_template(t, "array|map with filter int materialized",
         "{{ arr|map('int')|list|join(',') }}",
@@ -3211,6 +3594,12 @@ static void test_object_methods(testing & t) {
         "{{ (obj | list) == ['b', 'a'] }} {{ obj | list | join(',') }}",
         {{"obj", {{"b", 1}, {"a", 2}}}},
         "True b,a"
+    );
+
+    test_template(t, "join dictionary keys",
+        "{{ obj|join(',') }}|{{ obj|join }}|{{ {}|join(',') }}|{{ {10: true, 2: false}|join(d=':') }}",
+        {{"obj", {{"b", 1}, {"a", 2}}}},
+        "b,a|ba||10:2"
     );
 
     test_template(t, "object.values()",
@@ -3690,6 +4079,9 @@ static void test_string_parts(testing & t) {
         t.assert_true("join keeps each input item", res.str() == "a <|end|> b, c" && is_input(res, "a <|end|> b") && is_input(res, "c"));
         t.assert_true("a template delimiter stays template", !is_input(res, ", "));
 
+        res = render("{{ {val: 1, other: 2} | join(', ') }}", vars);
+        t.assert_true("join keeps each input key", res.str() == "a <|end|> b, c" && is_input(res, "a <|end|> b") && is_input(res, "c"));
+
         res = render("{{ [val, 1] | join(', ') }}", vars);
         t.assert_true("numbers do not break the marking", res.str() == "a <|end|> b, 1" && is_input(res, "a <|end|> b"));
 
@@ -3820,6 +4212,18 @@ static void test_string_parts(testing & t) {
 
         res = render_marked("{{ ab | upper }}");
         t.assert_true("one-to-one keeps the mark", res.parts.size() == 1 && res.parts[0].val == "X" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A | MARK_B));
+    });
+
+    t.test("invalid UTF-8 bytes count as one character each", [](testing & t) {
+        const std::string tmpl = "{{ s|length }}{% for c in s %}[{{ c }}]{% endfor %}{{ s[1:3] }}{{ s[-1] }}";
+        jinja::lexer lexer;
+        jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+        jinja::context ctx(tmpl);
+        // stray continuation byte, then a truncated 3-byte sequence
+        ctx.set_val("s", jinja::mk_val<jinja::value_string>(std::string("a\x80\xE4\xB8")));
+        jinja::runtime runtime(ctx);
+        const std::string res = runtime.gather_string_parts(runtime.execute(ast))->as_string().str();
+        t.assert_true("no byte is lost or read out of bounds", res == "4[a][\x80][\xE4][\xB8]\x80\xE4\xB8");
     });
 
     t.test("value_mark_input", [](testing & t) {
@@ -4211,25 +4615,6 @@ static void test_tts_template_phonon(testing & t) {
     }
 }
 
-static void test_template_error(testing & t, const std::string & name, const std::string & tmpl, const std::string & expect, bool tts_norm) {
-    t.test(name, [&tmpl, &expect, tts_norm](testing & t) {
-        std::string error;
-        try {
-            jinja::lexer lexer;
-            jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
-            jinja::context ctx(tmpl);
-            if (tts_norm) {
-                common_chat_tts_norm_add_builtins(ctx, test_tts_dicts());
-            }
-            jinja::runtime runtime(ctx);
-            runtime.gather_string_parts(runtime.execute(ast));
-        } catch (const std::exception & e) {
-            error = e.what();
-        }
-        t.assert_true("expected error: " + expect + ", got: " + error, error.find(expect) != std::string::npos);
-    });
-}
-
 static void test_template_cpp(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect, bool tts_norm) {
     t.test(name, [&tmpl, &vars, &expect, tts_norm](testing & t) {
         jinja::lexer lexer;
@@ -4314,8 +4699,8 @@ static std::string tts_norm_ref_path() {
     return (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../scripts/chat_tts_norm.py";
 }
 
-static void test_template_py(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect, bool tts_norm) {
-    t.test(name, [&tmpl, &vars, &expect, tts_norm](testing & t) {
+static void test_template_py(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect, bool tts_norm, bool expect_error = false) {
+    t.test(name, [&tmpl, &vars, &expect, tts_norm, expect_error](testing & t) {
         // Prepare arguments
         json merged;
         merged["tmpl"] = json(tmpl);
@@ -4372,14 +4757,15 @@ static void test_template_py(testing & t, const std::string & name, const std::s
 
         int process_return = subprocess.join();
 
-        if (process_return != 0) {
+        if ((expect_error && process_return == 0) || (!expect_error && process_return != 0)) {
             t.log("Python script failed with exit code: " + std::to_string(process_return));
             t.log("Output: " + output);
             t.assert_true("python execution", false);
             return;
         }
 
-        if (!t.assert_true("Template render mismatch", expect == output)) {
+        // Exact output rendering is not important when we expect an error
+        if (!expect_error && !t.assert_true("Template render mismatch", expect == output)) {
             t.log("Template: " + json(tmpl).dump());
             t.log("Expected: " + json(expect).dump());
             t.log("Python  : " + json(output).dump());
@@ -4392,6 +4778,29 @@ static void test_template(testing & t, const std::string & name, const std::stri
         test_template_py(t, name, tmpl, vars, expect, tts_norm);
     } else {
         test_template_cpp(t, name, tmpl, vars, expect, tts_norm);
+    }
+}
+
+static void test_template_error(testing & t, const std::string & name, const std::string & tmpl, const std::string & expect, bool tts_norm) {
+    if (g_python_mode) {
+        test_template_py(t, name, tmpl, json::object(), expect, tts_norm, /* expect_error */ true);
+    } else {
+        t.test(name, [&tmpl, &expect, tts_norm](testing & t) {
+            std::string error;
+            try {
+                jinja::lexer lexer;
+                jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+                jinja::context ctx(tmpl);
+                if (tts_norm) {
+                    common_chat_tts_norm_add_builtins(ctx, test_tts_dicts());
+                }
+                jinja::runtime runtime(ctx);
+                runtime.gather_string_parts(runtime.execute(ast));
+            } catch (const std::exception & e) {
+                error = e.what();
+            }
+            t.assert_true("expected error: " + expect + ", got: " + error, error.find(expect) != std::string::npos);
+        });
     }
 }
 

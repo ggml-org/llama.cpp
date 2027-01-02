@@ -105,7 +105,7 @@ ggml_cgraph * mtmd_graph_yasa2::build() {
             const auto & blk = stage.blocks[bi];
             ggml_tensor * res = cur;
 
-            ggml_tensor * x = ggml_conv_2d_dw(ctx0, blk.dw_w, cur, 1, 1, 3, 3, 1, 1);
+            ggml_tensor * x = ggml_conv_2d_dw_direct(ctx0, blk.dw_w, cur, 1, 1, 3, 3, 1, 1);
             x = add_channel_bias(ctx0, x, blk.dw_b);
             x = layer_norm_channels(x, blk.ln_w, blk.ln_b, eps);
 

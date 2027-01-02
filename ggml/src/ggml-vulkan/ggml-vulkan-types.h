@@ -365,6 +365,7 @@ struct vk_matmul_pipeline_pair {
     vk_pipeline aligned_k_tail;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t subgroup_count = 0;
 };
 
 struct vk_tile_config {
@@ -484,6 +485,8 @@ enum vk_device_architecture {
     NVIDIA_TURING,
     QUALCOMM_ADRENO,
 };
+
+static_assert(AMD_RDNA4 == 5 && INTEL_XE2 == 10, "update VK_ARCH_* in mul_mmq_cm1.comp");
 
 enum vk_conv_shapes {
     CONV_SHAPE_128x128,
@@ -685,14 +688,6 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_qsa_edges {
     { 6, 0, 5 }, // top_k->src[0]   == add
 };
 
-static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL };
-
-static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
-
-static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-
-static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-
 static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
@@ -782,30 +777,8 @@ enum topk_moe_mode {
     TOPK_MOE_COUNT,
 };
 
-enum rms_norm_mode {
-    RMS_NORM_MUL,
-    RMS_NORM_MUL_ADD,
-    RMS_NORM_MUL_ADD_MUL,
-    RMS_NORM_MUL_ROPE,
-    RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
-    RMS_NORM_VIEW_SET_ROWS,
-    RMS_NORM_COUNT,
-};
-
 static constexpr std::initializer_list<std::array<int, 3>> rope_view_set_rows_edges {
     { 1, 0, 0 }, // view->src[0]     == rope
-    { 2, 0, 1 }, // set_rows->src[0] == view
-};
-
-static constexpr std::initializer_list<std::array<int, 3>> rms_norm_mul_rope_view_set_rows_edges {
-    { 1, 0, 0 }, // mul->src[0]      == rms
-    { 2, 0, 1 }, // rope->src[0]     == mul
-    { 3, 0, 2 }, // view->src[0]     == rope
-    { 4, 0, 3 }, // set_rows->src[0] == view
-};
-
-static constexpr std::initializer_list<std::array<int, 3>> rms_norm_view_set_rows_edges {
-    { 1, 0, 0 }, // view->src[0]     == rms_norm
     { 2, 0, 1 }, // set_rows->src[0] == view
 };
 
@@ -1072,20 +1045,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i64[3][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
-    // [src/dst 0=fp32,1=bf16][mul]
-    std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
-    // [src/dst 0=fp32,1=bf16][residual 0=fp32,1=bf16][post mul]
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
-    vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
-    vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
-    vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
-    vk_pipeline pipeline_rms_norm_set_rows_f32_f16;
+    // [src/dst 0=fp32,1=bf16]
+    std::array<vk_pipeline, 3> pipeline_rms_norm[2];
     vk_pipeline pipeline_rms_norm_partials_f32;
-    vk_pipeline pipeline_rms_norm_mul_partials_f32;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_bf16;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_f16;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
 
@@ -1218,6 +1180,12 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
     vk_pipeline pipeline_count_experts_bf16;
+
+    // the internal ops of the MoE expert cache
+    vk_pipeline pipeline_cache_assign;
+    vk_pipeline pipeline_cache_book;
+    vk_pipeline pipeline_cache_fill_v4;
+    vk_pipeline pipeline_cache_fill_u32;
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
@@ -1582,6 +1550,8 @@ struct ggml_backend_vk_context {
     std::vector<const ggml_tensor *> unsynced_nodes_read;
     // The unsynced_nodes_written from expensive dispatches, which generated epilogues avoid reading.
     std::vector<const ggml_tensor *> unsynced_nodes_written_expensive;
+    // the copies of ggml_internal_cache_fill since the last sync: a node that takes the result of one of them follows it
+    std::vector<const ggml_tensor *> unsynced_cache_fills;
     // Track which prealloc buffers have pending reads that need to be synchronized.
     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
     // and set to true after the buffer contents are consumed.
@@ -1633,7 +1603,6 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
-    rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     vk_moe_fusion fused_moe {VK_MOE_NONE};
 
     // for GGML_VK_PERF_LOGGER

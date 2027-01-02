@@ -17,6 +17,8 @@
 #include <vector>
 #include <optional>
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 
 #define FILENAME "jinja-value"
 
@@ -44,6 +46,21 @@ value func_args::get_kwarg_or_pos(const std::string & key, size_t pos) const {
     }
 
     return val;
+}
+
+value func_args::get_kwarg_or_pos(const std::string & key, size_t pos, value default_val) const {
+    for (const auto & arg : args) {
+        if (is_val<value_kwarg>(arg)) {
+            auto * kwarg = cast_val<value_kwarg>(arg);
+            if (kwarg->key == key) {
+                return kwarg->val;
+            }
+        }
+    }
+    if (pos < count() && !is_val<value_kwarg>(args[pos])) {
+        return args[pos];
+    }
+    return default_val;
 }
 
 value func_args::get_pos(size_t pos) const {
@@ -83,54 +100,97 @@ void func_args::ensure_kwargs(std::initializer_list<const char *> names) const {
     }
 }
 
+static int64_t adjust_slice_bound(
+        std::optional<int64_t> bound,
+        int64_t default_val,
+        int64_t len,
+        int64_t min_val,
+        int64_t max_val) {
+    if (!bound.has_value()) {
+        return default_val;
+    }
+    int64_t val = *bound;
+    if (val < 0) {
+        val += len;
+    }
+    return std::clamp(val, min_val, max_val);
+}
+
+static std::optional<int64_t> slice_arg_to_int(const value & val) {
+    if (val->is_none()) {
+        return std::nullopt;
+    }
+    if (!is_val<value_int>(val) && !is_val<value_bool>(val)) {
+        throw raised_exception("slice indices must be integers or None, got " + val->type());
+    }
+    return val->as_int();
+}
+
 /**
  * Function that mimics Python's array slicing.
  */
 template<typename T>
-static T slice(const T & array, int64_t start, int64_t stop, int64_t step = 1) {
-    int64_t len = static_cast<int64_t>(array.size());
-    int64_t direction = (step > 0) ? 1 : ((step < 0) ? -1 : 0);
+static T slice(
+        const T & array,
+        std::optional<int64_t> start,
+        std::optional<int64_t> stop,
+        std::optional<int64_t> step = std::nullopt) {
+    const int64_t step_val = step.value_or(1);
+    if (step_val == 0) {
+        throw raised_exception("slice step cannot be zero");
+    }
+    const int64_t len = static_cast<int64_t>(array.size());
     int64_t start_val = 0;
-    int64_t stop_val = 0;
-    if (direction >= 0) {
-        start_val = start;
-        if (start_val < 0) {
-            start_val = std::max(len + start_val, (int64_t)0);
-        } else {
-            start_val = std::min(start_val, len);
-        }
-
-        stop_val = stop;
-        if (stop_val < 0) {
-            stop_val = std::max(len + stop_val, (int64_t)0);
-        } else {
-            stop_val = std::min(stop_val, len);
-        }
+    int64_t stop_val  = 0;
+    if (step_val > 0) {
+        start_val = adjust_slice_bound(start, 0, len, 0, len);
+        stop_val  = adjust_slice_bound(stop, len, len, 0, len);
     } else {
-        start_val = start;
-        if (start_val < 0) {
-            start_val = std::max(len + start_val, (int64_t)0);
-        } else {
-            start_val = std::min(start_val, len - 1);
-        }
+        start_val = adjust_slice_bound(start, len - 1, len, -1, len - 1);
+        stop_val  = adjust_slice_bound(stop, -1, len, -1, len - 1);
+    }
 
-        stop_val = stop;
-        if (stop_val < -1) {
-            stop_val = std::max(len + stop_val, (int64_t)-1);
-        } else {
-            stop_val = std::min(stop_val, len - 1);
-        }
-    }
     T result;
-    if (direction == 0) {
-        return result;
-    }
-    for (int64_t i = start_val; direction * i < direction * stop_val; i += step) {
-        if (i >= 0 && i < len) {
-            result.push_back(array[static_cast<size_t>(i)]);
+    // Compute step magnitude and element count in uint64_t so negative steps down to INT64_MIN cannot overflow
+    if (step_val > 0 && start_val < stop_val) {
+        const uint64_t ustep = static_cast<uint64_t>(step_val);
+        const uint64_t count = static_cast<uint64_t>(stop_val - start_val - 1) / ustep + 1;
+        result.reserve(static_cast<size_t>(count));
+        for (uint64_t k = 0; k < count; k++) {
+            result.push_back(array[static_cast<size_t>(static_cast<uint64_t>(start_val) + k * ustep)]);
+        }
+    } else if (step_val < 0 && start_val > stop_val) {
+        const uint64_t ustep = step_val == std::numeric_limits<int64_t>::min()
+            ? static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1
+            : static_cast<uint64_t>(-step_val);
+        const uint64_t count = static_cast<uint64_t>(start_val - stop_val - 1) / ustep + 1;
+        result.reserve(static_cast<size_t>(count));
+        for (uint64_t k = 0; k < count; k++) {
+            result.push_back(array[static_cast<size_t>(static_cast<uint64_t>(start_val) - k * ustep)]);
         }
     }
     return result;
+}
+
+template<typename T>
+static T slice(const T & array, const func_args & args) {
+    args.ensure_kwargs();
+    args.ensure_count(2, 4);
+
+    std::optional<int64_t> start;
+    std::optional<int64_t> stop;
+    std::optional<int64_t> step;
+
+    if (args.count() == 2) {
+        stop = slice_arg_to_int(args.get_pos(1));
+    } else {
+        start = slice_arg_to_int(args.get_pos(1));
+        stop  = slice_arg_to_int(args.get_pos(2));
+        if (args.count() == 4) {
+            step = slice_arg_to_int(args.get_pos(3));
+        }
+    }
+    return slice(array, start, stop, step);
 }
 
 template<typename T>
@@ -382,6 +442,24 @@ static value get_attribute(value val, const value & attr, value & default_val) {
     return val;
 }
 
+// like in jinja2, a string attribute can be a comma-separated list
+// example: items | sort(attribute="age,name")
+static std::vector<value> split_attributes(const value & attr) {
+    if (!is_val<value_string>(attr)) {
+        return { attr };
+    }
+    std::vector<value> result;
+    const std::string list = attr->as_string().str();
+    size_t start = 0;
+    size_t end;
+    do {
+        end = list.find(',', start);
+        result.push_back(mk_val<value_string>(list.substr(start, end - start)));
+        start = end + 1;
+    } while (end != std::string::npos);
+    return result;
+}
+
 template<bool is_reject, bool lookup_attr>
 static value select_or_reject(const func_args & args) {
     // example: array | select("odd") -> test_is_odd(item)
@@ -392,7 +470,9 @@ static value select_or_reject(const func_args & args) {
     value attr;
     if constexpr (lookup_attr) {
         attr = args.get_pos(1);
-        args.ensure_val<value_string>(attr);
+        if (!is_val<value_string>(attr) && !is_val<value_int>(attr)) {
+            throw raised_exception(args.func_name + ": attribute must be a string or integer");
+        }
     }
 
     auto & builtins = global_builtins();
@@ -433,13 +513,16 @@ static value select_or_reject(const func_args & args) {
 }
 
 static value default_value(const func_args & args) {
-    args.ensure_count(2, 3);
-    value val_check = args.get_kwarg_or_pos("boolean", 2);
+    args.ensure_kwargs({"default_value", "boolean"});
+    args.ensure_count(1, 3);
+    value val         = args.get_pos(0);
+    value val_default = args.get_kwarg_or_pos("default_value", 1, mk_val<value_string>(""));
+    value val_check   = args.get_kwarg_or_pos("boolean",       2);
     bool check_bool = val_check->as_bool(); // undefined == false
     bool no_value = check_bool
-        ? (!args.get_pos(0)->as_bool())
-        : (args.get_pos(0)->is_undefined() || args.get_pos(0)->is_none());
-    return no_value ? args.get_pos(1) : args.get_pos(0);
+        ? (!val->as_bool())
+        : (val->is_undefined() || val->is_none());
+    return no_value ? val_default : val;
 }
 
 static value toobject(const func_args & args) {
@@ -581,7 +664,7 @@ const func_builtins & global_builtins() {
         {"test_is_string", test_type_fn<value_string>},
         {"test_is_integer", test_type_fn<value_int>},
         {"test_is_float", test_type_fn<value_float>},
-        {"test_is_number", test_type_fn<value_int, value_float>},
+        {"test_is_number", test_type_fn<value_int, value_float, value_bool>},
         {"test_is_iterable", test_type_fn<value_object, value_array, value_string, value_undefined>},
         {"test_is_sequence", test_type_fn<value_object, value_array, value_string, value_undefined>},
         {"test_is_mapping", test_type_fn<value_object>},
@@ -603,12 +686,19 @@ const func_builtins & global_builtins() {
         {"test_is_undefined", test_type_fn<value_undefined>},
         {"test_is_eq", test_compare_fn<value_compare_op::eq>},
         {"test_is_equalto", test_compare_fn<value_compare_op::eq>},
+        {"test_is_==", test_compare_fn<value_compare_op::eq>},
         {"test_is_ge", test_compare_fn<value_compare_op::ge>},
+        {"test_is_>=", test_compare_fn<value_compare_op::ge>},
         {"test_is_gt", test_compare_fn<value_compare_op::gt>},
         {"test_is_greaterthan", test_compare_fn<value_compare_op::gt>},
+        {"test_is_>", test_compare_fn<value_compare_op::gt>},
+        {"test_is_le", test_compare_fn<value_compare_op::le>},
+        {"test_is_<=", test_compare_fn<value_compare_op::le>},
         {"test_is_lt", test_compare_fn<value_compare_op::lt>},
         {"test_is_lessthan", test_compare_fn<value_compare_op::lt>},
+        {"test_is_<", test_compare_fn<value_compare_op::lt>},
         {"test_is_ne", test_compare_fn<value_compare_op::ne>},
+        {"test_is_!=", test_compare_fn<value_compare_op::ne>},
         {"test_is_in", [](const func_args & args) -> value {
             args.ensure_count(2);
             auto needle   = args.get_pos(0);
@@ -730,6 +820,9 @@ value apply_filter_by_name(context & ctx, std::string filter_id, value input, co
     )) {
         JJ_DEBUG("Coercing %s to String for '%s' filter", input->type().c_str(), filter_id.c_str());
         input = mk_val<value_string>(input->as_string());
+    } else if (filter_id == "join" && is_val<value_object>(input)) {
+        // Iterating a dictionary yields its keys in insertion order.
+        input = try_builtin_func(ctx, "list", input)->invoke(func_args(ctx));
     }
 
     return try_builtin_func(ctx, filter_id, input)->invoke(args);
@@ -875,7 +968,7 @@ const func_builtins & value_string_t::get_builtins() const {
         {"length", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             jinja::string str = args.get_pos(0)->as_string();
-            return mk_val<value_int>(str.length());
+            return mk_val<value_int>(utf8_length(str.str()));
         }},
         {"startswith", [](const func_args & args) -> value {
             args.ensure_vals<value_string, value_string>();
@@ -1024,9 +1117,8 @@ const func_builtins & value_string_t::get_builtins() const {
             return mk_val<value_string>(result);
         }},
         {"int", [](const func_args & args) -> value {
-            value val_input   = args.get_pos(0);
-            value val_default = args.get_kwarg_or_pos("default", 1);
-            value val_base    = args.get_kwarg_or_pos("base",    2);
+            value val_input = args.get_pos(0);
+            value val_base  = args.get_kwarg_or_pos("base", 2);
             const int base = val_base->is_undefined() ? 10 : val_base->as_int();
             if (base != 0 && (base < 2 || base > 36)) {
                 // an out-of-range base makes std::stoi fail fast on the MSVC CRT instead of throwing
@@ -1084,7 +1176,7 @@ const func_builtins & value_string_t::get_builtins() const {
                     // fall through to the default
                 }
             }
-            return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
+            return args.get_kwarg_or_pos("default", 1, mk_val<value_int>(0));
         }},
         {"float", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
@@ -1111,50 +1203,20 @@ const func_builtins & value_string_t::get_builtins() const {
             args.ensure_vals<value_string>();
             return mk_val<value_string>(args.get_pos(0)->as_string());
         }},
-        {"default", [](const func_args & args) -> value {
-            value input = args.get_pos(0);
-            if (!is_val<value_string>(input)) {
-                throw raised_exception("default() first argument must be a string");
-            }
-            value default_val = mk_val<value_string>("");
-            if (args.count() > 1 && !args.get_pos(1)->is_undefined()) {
-                default_val = args.get_pos(1);
-            }
-            value boolean_val = args.get_kwarg_or_pos("boolean", 2); // undefined == false
-            if (input->is_undefined() || (boolean_val->as_bool() && !input->as_bool())) {
-                return default_val;
-            } else {
-                return input;
-            }
-        }},
+        {"default", default_value},
         {"slice", [](const func_args & args) -> value {
-            args.ensure_count(1, 4);
-            args.ensure_vals<value_string, value_int, value_int, value_int>(true, true, false, false);
-
-            auto arg0 = args.get_pos(1);
-            auto arg1 = args.get_pos(2, mk_val<value_undefined>());
-            auto arg2 = args.get_pos(3, mk_val<value_undefined>());
-
-            int64_t start, stop, step;
-            if (args.count() == 1) {
-                start = 0;
-                stop = arg0->as_int();
-                step = 1;
-            } else if (args.count() == 2) {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = 1;
-            } else {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = arg2->as_int();
-            }
-            if (step == 0) {
-                throw raised_exception("slice step cannot be zero");
-            }
             auto input = args.get_pos(0);
-            // FIXME: byte-based slicing splits UTF-8 codepoints in multibyte strings
-            auto sliced = slice(input->as_string().str(), start, stop, step);
+            args.ensure_val<value_string>(input);
+
+            const std::string str = input->as_string().str();
+            std::string sliced;
+            if (is_ascii(str)) {
+                sliced = slice(str, args);
+            } else {
+                for (const auto & c : slice(utf8_chars(str), args)) {
+                    sliced += c;
+                }
+            }
             auto res = mk_val<value_string>(sliced);
             res->val_str.mark_input_based_on(input->as_string());
             return res;
@@ -1242,6 +1304,11 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
+// attribute=none is Jinja2's default for "no attribute lookup"
+static bool has_attribute(const value & attr) {
+    return !attr->is_undefined() && !attr->is_none();
+}
+
 static value array_sum(const func_args & args) {
     args.ensure_kwargs({"attribute", "start"});
     args.ensure_count(1, 3);
@@ -1249,15 +1316,20 @@ static value array_sum(const func_args & args) {
     value undef     = mk_val<value_undefined>();
     value attribute = args.get_kwarg_or_pos("attribute", 1);
     value start     = args.get_kwarg_or_pos("start",     2);
-    // same as the + operator: compute in double, int result if all operands are int
+    const auto & arr = args.get_pos(0)->as_array();
+    if (arr.empty() && start->is_numeric()) {
+        return start;
+    }
+    // compute in double and return an integer unless a float is present
     bool   is_float = is_val<value_float>(start);
     double sum      = start->is_undefined() ? 0.0 : start->as_float();
-    for (const auto & item : args.get_pos(0)->as_array()) {
-        value v = attribute->is_undefined() ? item : get_attribute(item, attribute, undef);
-        if (v->is_undefined() && !attribute->is_undefined()) {
+    const bool has_attr = has_attribute(attribute);
+    for (const auto & item : arr) {
+        value v = has_attr ? get_attribute(item, attribute, undef) : item;
+        if (v->is_undefined() && has_attr) {
             throw raised_exception("sum: " + item->type() + " has no attribute '" + attribute->as_string().str() + "'");
         }
-        if (!is_val<value_int>(v) && !is_val<value_float>(v)) {
+        if (!v->is_numeric()) {
             throw raised_exception("sum: unsupported operand type " + v->type());
         }
         is_float = is_float || is_val<value_float>(v);
@@ -1271,6 +1343,35 @@ static value normalize_case(const value & val, bool case_sensitive) {
         return mk_val<value_string>(val->as_string().lowercase());
     }
     return val;
+}
+
+template<value_compare_op op>
+static value array_extremum(const func_args & args) {
+    args.ensure_kwargs({"case_sensitive", "attribute"});
+    args.ensure_count(1, 3);
+    args.ensure_vals<value_array>();
+    value val_case  = args.get_kwarg_or_pos("case_sensitive", 1);
+    value attribute = args.get_kwarg_or_pos("attribute",      2);
+    const bool case_sensitive = val_case->as_bool(); // undefined == false
+    value undef = mk_val<value_undefined>();
+    const auto & arr = args.get_pos(0)->as_array();
+    if (arr.empty()) {
+        return undef;
+    }
+    const bool has_attr = has_attribute(attribute);
+    value result = arr[0];
+    for (const auto & item : arr) {
+        value val_arr = item;
+        value val_cmp = result;
+        if (has_attr) {
+            val_arr = get_attribute(val_arr, attribute, undef);
+            val_cmp = get_attribute(val_cmp, attribute, undef);
+        }
+        if (value_compare(normalize_case(val_arr, case_sensitive), normalize_case(val_cmp, case_sensitive), op)) {
+            result = item;
+        }
+    }
+    return result;
 }
 
 const func_builtins & value_array_t::get_builtins() const {
@@ -1307,32 +1408,10 @@ const func_builtins & value_array_t::get_builtins() const {
             return mk_val<value_int>(static_cast<int64_t>(arr.size()));
         }},
         {"slice", [](const func_args & args) -> value {
-            args.ensure_count(1, 4);
-            args.ensure_vals<value_array, value_int, value_int, value_int>(true, true, false, false);
+            auto val = args.get_pos(0);
+            args.ensure_val<value_array>(val);
 
-            auto val  = args.get_pos(0);
-            auto arg0 = args.get_pos(1);
-            auto arg1 = args.get_pos(2, mk_val<value_undefined>());
-            auto arg2 = args.get_pos(3, mk_val<value_undefined>());
-
-            int64_t start, stop, step;
-            if (args.count() == 1) {
-                start = 0;
-                stop = arg0->as_int();
-                step = 1;
-            } else if (args.count() == 2) {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = 1;
-            } else {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = arg2->as_int();
-            }
-            if (step == 0) {
-                throw raised_exception("slice step cannot be zero");
-            }
-            auto arr = slice(val->as_array(), start, stop, step);
+            auto arr = slice(val->as_array(), args);
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
         {"selectattr", select_or_reject<false, true>},
@@ -1352,10 +1431,11 @@ const func_builtins & value_array_t::get_builtins() const {
             const auto & arr = args.get_pos(0)->as_array();
             // join is a concatenation, like ~: every item and delimiter keeps the marks of its own parts
             const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            const bool has_attr = has_attribute(attribute);
             auto res = mk_val<value_string>();
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
-                if (!attribute->is_undefined()) {
+                if (has_attr) {
                     val_arr = get_attribute(val_arr, attribute, undef);
                 }
                 // like python, an undefined item renders as an empty string
@@ -1402,12 +1482,18 @@ const func_builtins & value_array_t::get_builtins() const {
                 }
                 return is_val<value_tuple>(val) ? mk_val<value_tuple>(out->as_array()) : out;
             }
-            value attribute = args.get_kwarg_or_pos("attribute", 1);
+            args.ensure_kwargs({"attribute", "default"});
+            args.ensure_count(2, 3);
+            value attribute = args.get_kwarg("attribute", value{});
+            if (!attribute) {
+                throw raised_exception("map: requires a filter or attribute argument");
+            }
             value default_val = args.get_kwarg("default", mk_val<value_undefined>());
             auto out = mk_val<value_array>();
             auto arr = val->as_array();
             for (const auto & item : arr) {
-                value attr_val = get_attribute(item, attribute, default_val);
+                // only attribute=none skips lookup; an undefined attribute keeps lookup with default
+                value attr_val = attribute->is_none() ? item : get_attribute(item, attribute, default_val);
                 out->push_back(attr_val);
             }
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(out->as_array()) : out;
@@ -1433,6 +1519,7 @@ const func_builtins & value_array_t::get_builtins() const {
             return arr_editable->pop_at(index);
         }},
         {"sort", [](const func_args & args) -> value {
+            args.ensure_kwargs({"reverse", "case_sensitive", "attribute"});
             args.ensure_count(1, 4);
             if (!is_val<value_array>(args.get_pos(0))) {
                 throw raised_exception("sort: first argument must be an array");
@@ -1445,17 +1532,24 @@ const func_builtins & value_array_t::get_builtins() const {
             const bool reverse = val_reverse->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
             std::vector<value> arr = val->as_array(); // copy
+            const std::vector<value> attrs = split_attributes(attribute);
+            const value_compare_op op = reverse ? value_compare_op::gt : value_compare_op::lt;
             std::stable_sort(arr.begin(), arr.end(), [&](const value & a, const value & b) {
-                value val_a = a;
-                value val_b = b;
-                if (!attribute->is_undefined()) {
-                    val_a = get_attribute(a, attribute, undef);
-                    val_b = get_attribute(b, attribute, undef);
+                for (const auto & attr : attrs) {
+                    value val_a = a;
+                    value val_b = b;
+                    if (has_attribute(attr)) {
+                        val_a = get_attribute(a, attr, undef);
+                        val_b = get_attribute(b, attr, undef);
+                    }
+                    val_a = normalize_case(val_a, case_sensitive);
+                    val_b = normalize_case(val_b, case_sensitive);
+                    if (!value_compare(val_a, val_b, value_compare_op::eq)) {
+                        return value_compare(val_a, val_b, op);
+                    }
+                    // equal, try the next attribute
                 }
-                return value_compare(
-                    normalize_case(val_a, case_sensitive),
-                    normalize_case(val_b, case_sensitive),
-                    reverse ? value_compare_op::gt : value_compare_op::lt);
+                return false;
             });
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
@@ -1466,71 +1560,22 @@ const func_builtins & value_array_t::get_builtins() const {
             std::reverse(arr.begin(), arr.end());
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
-        {"min", [](const func_args & args) -> value {
-            args.ensure_count(1, 4);
-            args.ensure_vals<value_array>();
-            value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
-            value attribute   = args.get_kwarg_or_pos("attribute",      2);
-            const bool case_sensitive = val_case->as_bool(); // undefined == false
-            value undef = mk_val<value_undefined>();
-            const auto & arr = args.get_pos(0)->as_array();
-            if (arr.empty()) {
-                return undef;
-            }
-            value result = arr[0];
-            for (const auto & item : arr) {
-                value val_arr = item;
-                value val_cmp = result;
-                if (!attribute->is_undefined()) {
-                    val_arr = get_attribute(val_arr, attribute, undef);
-                    val_cmp = get_attribute(val_cmp, attribute, undef);
-                }
-                if (value_compare(normalize_case(val_arr, case_sensitive), normalize_case(val_cmp, case_sensitive), value_compare_op::lt)) {
-                    result = item;
-                }
-            }
-            return result;
-        }},
-        {"max", [](const func_args & args) -> value {
-            args.ensure_count(1, 4);
-            args.ensure_vals<value_array>();
-            value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
-            value attribute   = args.get_kwarg_or_pos("attribute",      2);
-            const bool case_sensitive = val_case->as_bool(); // undefined == false
-            value undef = mk_val<value_undefined>();
-            const auto & arr = args.get_pos(0)->as_array();
-            if (arr.empty()) {
-                return undef;
-            }
-            value result = arr[0];
-            for (const auto & item : arr) {
-                value val_arr = item;
-                value val_cmp = result;
-                if (!attribute->is_undefined()) {
-                    val_arr = get_attribute(val_arr, attribute, undef);
-                    val_cmp = get_attribute(val_cmp, attribute, undef);
-                }
-                if (value_compare(normalize_case(val_arr, case_sensitive), normalize_case(val_cmp, case_sensitive), value_compare_op::gt)) {
-                    result = item;
-                }
-            }
-            return result;
-        }},
+        {"min", array_extremum<value_compare_op::lt>},
+        {"max", array_extremum<value_compare_op::gt>},
         {"unique", [](const func_args & args) -> value {
+            args.ensure_kwargs({"case_sensitive", "attribute"});
             args.ensure_count(1, 3);
             args.ensure_vals<value_array>();
             value val       = args.get_pos(0);
             value val_case  = args.get_kwarg_or_pos("case_sensitive", 1);
             value attribute = args.get_kwarg_or_pos("attribute",      2);
             const bool case_sensitive = val_case->as_bool(); // undefined == false
+            const bool has_attr = has_attribute(attribute);
             value undef = mk_val<value_undefined>();
             std::vector<value> result;
             std::vector<value> seen;
             for (const auto & item : val->as_array()) {
-                value key = item;
-                if (!attribute->is_undefined()) {
-                    key = get_attribute(item, attribute, undef);
-                }
+                value key = has_attr ? get_attribute(item, attribute, undef) : item;
                 key = normalize_case(key, case_sensitive);
                 bool dup = false;
                 for (const auto & s : seen) {
@@ -1548,10 +1593,6 @@ const func_builtins & value_array_t::get_builtins() const {
         }},
     };
     return builtins;
-}
-
-[[noreturn]] static value object_join_not_implemented(const func_args &) {
-    throw not_implemented_exception("object join not implemented");
 }
 
 const func_builtins & value_object_t::get_builtins() const {
@@ -1659,7 +1700,6 @@ const func_builtins & value_object_t::get_builtins() const {
             });
             return mk_val<value_array>(std::move(arr));
         }},
-        {"join", object_join_not_implemented},
     };
     return builtins;
 }
@@ -1783,6 +1823,8 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
                     return a->as_float() >= b->as_float();
                 } else if (op == value_compare_op::gt) {
                     return a->as_float() > b->as_float();
+                } else if (op == value_compare_op::le) {
+                    return a->as_float() <= b->as_float();
                 } else if (op == value_compare_op::lt) {
                     return a->as_float() < b->as_float();
                 } else if (op == value_compare_op::ne) {
@@ -1804,6 +1846,8 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
                     return a->as_string().str() >= b->as_string().str();
                 } else if (op == value_compare_op::gt) {
                     return a->as_string().str() > b->as_string().str();
+                } else if (op == value_compare_op::le) {
+                    return a->as_string().str() <= b->as_string().str();
                 } else if (op == value_compare_op::lt) {
                     return a->as_string().str() < b->as_string().str();
                 } else if (op == value_compare_op::ne) {

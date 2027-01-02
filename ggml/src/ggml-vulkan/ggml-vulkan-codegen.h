@@ -258,6 +258,9 @@ std::string ggml_vk_codegen_describe(const ggml_tensor * anchor, const vk_epilog
 // The same description, as a string that stays valid for the perf logger.
 const char * ggml_vk_codegen_name(const ggml_tensor * anchor, const vk_epilogue & ep);
 
+// The node that computes a tensor's data: the tensor itself, or for a view, the node it views.
+const ggml_tensor * ggml_vk_data_source(const ggml_tensor * t);
+
 // Fuses the nodes that follow an anchor into it as a generated epilogue, if possible.
 bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx);
 

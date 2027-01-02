@@ -9,6 +9,7 @@
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
+#include "mmq-moe.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
@@ -390,6 +391,10 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     }
     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
         return false;
+    }
+
+    if (is_id && ggml_cuda_should_use_mmq_moe(x_up, gate->src[0], y, up->src[2], device)) {
+        return true;
     }
 
     // The fused kernel needs one block per tile (no stream-k split), so only fuse if the tiling is efficient.

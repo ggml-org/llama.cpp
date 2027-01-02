@@ -76,7 +76,6 @@ llama-server -m models/Hy4-flash/Hy4-flash-220B-A12B-v1.0-Q3_K_L.gguf \
 The example puts the large Engram table on the CPU. Adjust placement for your hardware.
 The server detects the local sidecar from `-md`. HY4 Flash shares the context budget across all slots.
 The default is five proposals. Set `--spec-draft-n-max` to change the graph width. One position is reserved for the anchor, so the eight-position AngelSlim GGUF supports up to seven proposals. Larger requests are clamped to the sidecar limit.
-Use text prompts and an unquantized target KV cache.
 The draft uses greedy proposals. Probabilistic drafting and combining this mode with other speculators are unsupported.
 Batched target evaluation can change close greedy decisions.
 

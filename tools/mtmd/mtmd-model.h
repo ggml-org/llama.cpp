@@ -1715,8 +1715,8 @@ struct mtmd_model {
 
     int n_output_tokens(const mtmd_image_f32 * img, bool is_video = false) const;
 
-    // for M-RoPE, this will be the number of token positions in X and Y directions
-    // for other models, X will be the total number of tokens and Y will be 1
+    // for models with a spatial token grid, this is the number of tokens in X and Y directions
+    // for other models, X is the total number of tokens and Y is 1
     int n_output_tokens_x(const mtmd_image_f32 * img, bool is_video = false) const;
     int n_output_tokens_y(const mtmd_image_f32 * img, bool is_video = false) const;
 

@@ -1412,7 +1412,7 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
         case GGML_OP_ROPE:
             return { f32_or_bf16 ? sizeof(vk_op_rope_push_constants) : 0, 5 };
         case GGML_OP_RMS_NORM:
-            return { f32_or_bf16 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
+            return { f32_or_bf16 ? sizeof(vk_op_rms_norm_push_constants) : 0, 3 };
         case GGML_OP_SSM_CONV:
             return { f32_or_bf16 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
         case GGML_OP_OUT_PROD:
@@ -1429,8 +1429,7 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
     }
 }
 
-// The node that computes a tensor's data: the tensor itself, or for a view, the node it views.
-static const ggml_tensor * ggml_vk_data_source(const ggml_tensor * t) {
+const ggml_tensor * ggml_vk_data_source(const ggml_tensor * t) {
     while (ggml_op_is_empty(t->op) && t->src[0]) {
         t = t->src[0];
     }

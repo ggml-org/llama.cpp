@@ -817,6 +817,46 @@ static void ggml_opencl_ensure_fa_f32_f16_mq_decode(ggml_backend_opencl_context 
     }
 }
 
+// q8_0 / q4_0 K/V, GQA 2 at head size 128: same launch shape as the f16 kernel above.
+// Registers nullptr when the kernel cannot be used, so that it is tried only once.
+static void ggml_opencl_ensure_fa_quant_mq_decode_g2(ggml_backend_opencl_context * backend_ctx, int dk, int dv, bool is_q8_0) {
+    auto & kernels = is_q8_0 ? backend_ctx->fa.f32_q8_0_mq_decode_g2 : backend_ctx->fa.f32_q4_0_mq_decode_g2;
+    if (kernels.count({dk, dv}) > 0 || backend_ctx->kernel_compile_opts.empty()) {
+        return;
+    }
+    kernels[{dk, dv}] = nullptr;
+    const ggml_opencl_fa_dim * cfg = nullptr;
+    for (const auto & d : g_opencl_fa_dims) {
+        if (d.dk == dk && d.dv == dv) {
+            cfg = &d;
+            break;
+        }
+    }
+    if (cfg == nullptr) {
+        return;
+    }
+
+    const ggml_opencl_fa_variant variant = is_q8_0 ? FA_VARIANT_Q8_0 : FA_VARIANT_Q4_0;
+    const char * kernel_name = is_q8_0 ? "flash_attn_f32_q8_0_q1_vec_mq_split_c8" : "flash_attn_f32_q4_0_q1_vec_mq_split_c8";
+    const std::string src  = ggml_opencl_fa_kernel_src(variant);
+    const std::string opts = ggml_opencl_fa_compile_opts(backend_ctx, cfg, variant) +
+                             (backend_ctx->has_qcom_subgroup_shuffle ? " -D cl_qcom_subgroup_shuffle=1"
+                                                                     : " -D cl_khr_subgroup_shuffle=1") +
+                             " -D MQ_GQA=1 -D FA_HEAD_SUB=2 -D MQ_NSG_SPLIT=2 -D FA_CL_C=16";
+    cl_program prog = ggml_opencl_fa_build_optional(backend_ctx, src.c_str(), opts, is_q8_0 ? "fa q8_0 mq decode" : "fa q4_0 mq decode");
+    if (!prog) {
+        return;
+    }
+    ggml_opencl_fa_wg_keep keep;
+    cl_int err;
+    cl_kernel kernel = clCreateKernel(prog, kernel_name, &err);
+    if (err == CL_SUCCESS) {
+        kernels[{dk, dv}] = ggml_opencl_fa_keep_if_fits(keep, backend_ctx, kernel, 128, kernel_name, dk, dv, src.c_str(), opts);
+    }
+    ggml_opencl_fa_cache_unused_program(backend_ctx, src.c_str(), opts, keep.kept, keep.stable);
+    clReleaseProgram(prog);
+}
+
 // DK=512 prefill BM-tile
 static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_context * backend_ctx, bool split) {
     const int dk = 512;
@@ -4516,11 +4556,15 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                                 (d_head_q == 128 && mq_gqa == 16 && backend_ctx->has_subgroup_shuffle));
     const bool mq_decode_kernel = backend_ctx->gpu_family == ADRENO && is_mixed &&
                                   d_head_q == d_head_v && n_head_kv > 0 && n_head % n_head_kv == 0 &&
-                                  ((((d_head_q == 64 && mq_gqa == 8) || (d_head_q == 128 && (mq_gqa == 3 || mq_gqa == 4))) &&
+                                  ((((d_head_q == 64 && mq_gqa == 8) || (d_head_q == 128 && mq_gqa >= 2 && mq_gqa <= 4)) &&
                                     ggml_opencl_fa_use_c8(backend_ctx)) ||
                                    ((d_head_q == 256 || d_head_q == 512) && (mq_gqa == 4 || mq_gqa == 8)) ||
                                    mq_decode_x2e);
     const bool mq_decode_shape = mq_decode_kernel && n_q == 1;
+    const bool mq_decode_quant = backend_ctx->gpu_family == ADRENO && (is_q8_0 || is_q4_0) &&
+                                 d_head_q == 128 && d_head_v == 128 && mq_gqa == 2 && n_head % n_head_kv == 0 &&
+                                 ggml_opencl_fa_use_c8(backend_ctx) &&
+                                 (is_q8_0 || backend_ctx->has_integer_dot);  // the q4_0 kernel needs dp4a
 
     // Build the decode and fused prefill programs during warmup. Decomposed and WMM bin FA
     // decline some later prefill shapes (n_kv > 16384, sinks with n_q < 64), which would
@@ -4583,6 +4627,9 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         }
     } else {
         ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F32);
+    }
+    if (mq_decode_quant) {
+        ggml_opencl_ensure_fa_quant_mq_decode_g2(backend_ctx, d_head_q, d_head_v, is_q8_0);
     }
 
     const bool use_native_q8_0_q1 = is_q8_0 && n_q == 1 &&
@@ -4885,7 +4932,7 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
         if (mq_enabled && mq_kv_ok && nq_in_vec_range && !is_causal &&
             backend_ctx->gpu_family != INTEL &&
             !use_local_tile &&
-            n_kv >= (mq_decode_shape ? 32 : FD_MIN_N_KV) &&
+            n_kv >= (mq_decode_shape || mq_decode_quant ? 32 : FD_MIN_N_KV) &&
             backend_ctx->fa.f32_merge.count(dk_dv) > 0) {
             if (mq_decode_shape && backend_ctx->fa.f32_f16_mq_decode.count(mq_decode_key) > 0) {
                 fd_k_split = backend_ctx->fa.f32_f16_mq_decode.at(mq_decode_key);
@@ -4897,6 +4944,16 @@ void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggm
                     fd_k_split = backend_ctx->fa.f32_f16_mq_decode_k_img.at(mq_decode_key);
                     fd_mq_wg = backend_ctx->fa.f32_f16_mq_decode_k_img_wg.at(mq_decode_key);
                     use_fa_k_img = true;
+                }
+            } else if (nq1_only && mq_decode_quant) {
+                const auto & mq_decode_g2 = is_q8_0 ? backend_ctx->fa.f32_q8_0_mq_decode_g2 : backend_ctx->fa.f32_q4_0_mq_decode_g2;
+                const auto it = mq_decode_g2.find(dk_dv);
+                if (it != mq_decode_g2.end() && it->second != nullptr) {
+                    fd_k_split = it->second;
+                    fd_mq_wg = 128;
+                    fd_head_sub = 2;
+                    use_fd_mq = true;
+                    use_fd_mq_decode = true;
                 }
             } else if (nq1_only && lmq_on && is_mixed && d_head_q == 128 && d_head_v == 128 &&
                 gqa_ratio_dispatch == 8 &&
