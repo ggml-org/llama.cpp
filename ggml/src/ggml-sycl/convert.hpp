@@ -73,6 +73,19 @@ template<typename dst_t, typename src_t>
  inline dst_t ggml_sycl_cast(src_t x) {
     if constexpr (std::is_same_v<dst_t, src_t>) {
         return x;
+    } else if constexpr (std::is_same_v<src_t, ggml_bf16_t>) {
+        // use the bfloat16 extension when the compiler has it, else convert in software
+#ifdef GGML_SYCL_HAS_BF16
+        return ggml_sycl_cast<dst_t>(float(sycl::bit_cast<sycl::ext::oneapi::bfloat16>(x)));
+#else
+        return ggml_sycl_cast<dst_t>(ggml_compute_bf16_to_fp32(x));
+#endif
+    } else if constexpr (std::is_same_v<dst_t, ggml_bf16_t>) {
+#ifdef GGML_SYCL_HAS_BF16
+        return sycl::bit_cast<ggml_bf16_t>(sycl::ext::oneapi::bfloat16(ggml_sycl_cast<float>(x)));
+#else
+        return ggml_compute_fp32_to_bf16(ggml_sycl_cast<float>(x));
+#endif
     } else if constexpr (std::is_same_v<dst_t, ggml_fp8_e4m3_t>) {
         // ggml_fp8_e4m3_t is a struct, so this branch comes before the float(x) paths
         return { ggml_sycl_fp32_to_f8_e4m3(float(x)) };
