@@ -888,36 +888,46 @@ const func_builtins & value_float_t::get_builtins() const {
 }
 
 // python slice semantics for the optional start/end arguments of startswith/endswith
-// FIXME: start/end are byte offsets; python uses codepoint offsets
-static std::optional<int64_t> affix_bound_arg(const func_args & args, size_t pos) {
-    if (pos >= args.count()) {
-        return std::nullopt;
+static bool string_slice_bounds(const func_args & args, const std::string & str, size_t & byte_start, size_t & byte_end) {
+    const std::optional<int64_t> raw_start = args.count() > 2 ? slice_arg_to_int(args.get_pos(2)) : std::nullopt;
+    const std::optional<int64_t> raw_end   = args.count() > 3 ? slice_arg_to_int(args.get_pos(3)) : std::nullopt;
+    if (is_ascii(str)) {
+        const int64_t n = (int64_t) str.size();
+        // start is not capped at len, unlike a slice start: 'abc'.startswith('', 4) is False
+        const int64_t start = adjust_slice_bound(raw_start, 0, n, 0, std::numeric_limits<int64_t>::max());
+        const int64_t end   = adjust_slice_bound(raw_end, n, n, 0, n);
+        if (end < start) {
+            return false;
+        }
+        byte_start = (size_t) start;
+        byte_end   = (size_t) end;
+        return true;
     }
-    value v = args.get_pos(pos);
-    if (v->is_none()) {
-        return std::nullopt;
+    std::vector<size_t> offsets;
+    offsets.push_back(0);
+    for (size_t pos = 0; pos < str.size(); ) {
+        pos += utf8_char_size(str, pos);
+        offsets.push_back(pos);
     }
-    if (!is_val<value_int>(v) && !is_val<value_bool>(v)) {
-        throw raised_exception(args.func_name + "() slice indices must be integers or None");
+    const int64_t n = (int64_t) (offsets.size() - 1);
+    const int64_t start = adjust_slice_bound(raw_start, 0, n, 0, std::numeric_limits<int64_t>::max());
+    const int64_t end   = adjust_slice_bound(raw_end, n, n, 0, n);
+    if (end < start) {
+        return false;
     }
-    return v->as_int();
+    byte_start = offsets[(size_t) start];
+    byte_end   = offsets[(size_t) end];
+    return true;
 }
 
-static void string_slice_bounds(const func_args & args, size_t len, int64_t & start, int64_t & end) {
-    const int64_t n = (int64_t) len;
-    // start is not capped at len, unlike a slice start: 'abc'.startswith('', 4) is False
-    start = adjust_slice_bound(affix_bound_arg(args, 2), 0, n, 0, std::numeric_limits<int64_t>::max());
-    end   = adjust_slice_bound(affix_bound_arg(args, 3), n, n, 0, n);
+static bool string_startswith(const std::string & str, const std::string & prefix, size_t start, size_t end) {
+    if (prefix.length() > end - start) return false;
+    return str.compare(start, prefix.length(), prefix) == 0;
 }
 
-static bool string_startswith(const std::string & str, const std::string & prefix, int64_t start, int64_t end) {
-    if (end < start || (int64_t) prefix.length() > end - start) return false;
-    return str.compare((size_t) start, prefix.length(), prefix) == 0;
-}
-
-static bool string_endswith(const std::string & str, const std::string & suffix, int64_t start, int64_t end) {
-    if (end < start || (int64_t) suffix.length() > end - start) return false;
-    return str.compare((size_t) (end - (int64_t) suffix.length()), suffix.length(), suffix) == 0;
+static bool string_endswith(const std::string & str, const std::string & suffix, size_t start, size_t end) {
+    if (suffix.length() > end - start) return false;
+    return str.compare(end - suffix.length(), suffix.length(), suffix) == 0;
 }
 
 static value string_affix_impl(const func_args & args, bool is_prefix) {
@@ -925,12 +935,13 @@ static value string_affix_impl(const func_args & args, bool is_prefix) {
     args.ensure_count(2, 4);
     args.ensure_vals<value_string>();
     std::string str = args.get_pos(0)->as_string().str();
-    int64_t start, end;
-    string_slice_bounds(args, str.size(), start, end);
+    size_t start = 0;
+    size_t end   = 0;
+    const bool valid_bounds = string_slice_bounds(args, str, start, end);
     auto match = [&](const std::string & affix) {
-        return is_prefix
+        return valid_bounds && (is_prefix
             ? string_startswith(str, affix, start, end)
-            : string_endswith(str, affix, start, end);
+            : string_endswith(str, affix, start, end));
     };
     value val_affix = args.get_pos(1);
     if (is_val<value_string>(val_affix)) {

@@ -2796,12 +2796,10 @@ static void test_string_methods(testing & t) {
         "True,False,False,True,True,True,True,False,False,True"
     );
 
-    // start/end are byte offsets, not codepoints: 'é' is 2 bytes in UTF-8,
-    // while python uses codepoint offsets -- the divergence is expected here
-    test_template(t, "string.startswith() and endswith() multibyte start/end are byte offsets",
+    test_template(t, "string.startswith() and endswith() multibyte start/end use codepoint offsets",
         "{{ 'éa'.startswith('a', 1) }},{{ 'éa'.startswith('a', 2) }},{{ 'éa'.endswith('é', 0, 1) }}",
         json::object(),
-        g_python_mode ? "True,False,True" : "False,True,False"
+        "True,False,True"
     );
 
     test_template_error(t, "string.startswith() rejects non-string tuple element",
@@ -2816,7 +2814,7 @@ static void test_string_methods(testing & t) {
 
     test_template_error(t, "string.startswith() rejects non-int start",
         "{{ 'abc'.startswith('a', 1.5) }}",
-        "startswith() slice indices must be integers or None"
+        "slice indices must be integers or None, got Float"
     );
 
     test_template_error(t, "string.endswith() rejects keyword argument",
