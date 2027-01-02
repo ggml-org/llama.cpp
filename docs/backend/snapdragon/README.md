@@ -127,6 +127,26 @@ Llama-3.2-1B-Instruct-Q4_0.gguf: 1 file pushed, 0 skipped. 38.3 MB/s (773025920 
 All artifacts are already installed in the `pkg-wos` folder.
 To run, you can use the `scripts/snapdragon/run.py` runner script (see details below).
 
+## Embedding in an Android app
+
+The `pkg-android/llama.cpp/lib` directory can be shipped inside an APK and `llama-server` can be started as a child process from the app. Package the shared libraries in `jniLibs` and the server executable as `libs/arm64-v8a/libllama-server.so`, then start it with `ProcessBuilder` and point `LD_LIBRARY_PATH` at `applicationInfo.nativeLibraryDir`.
+
+The dynamic linker namespace of the child process cannot load libraries from `/vendor/lib64` (`... is not accessible for the namespace "(default)"`), so do not add `/vendor/lib64` to `LD_LIBRARY_PATH`. The same path is reported to break the FastRPC HAL fallback on Termux in [#27677](https://github.com/ggml-org/llama.cpp/issues/27677) (`fastrpc` error `0x72`). Keep the FastRPC libraries that the Hexagon backend needs inside the APK and list the app's native library directory first.
+
+```
+LD_LIBRARY_PATH=<nativeLibraryDir>[:<shimDir>]
+ADSP_LIBRARY_PATH=<nativeLibraryDir>;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/dsp/cdsp
+DSP_LIBRARY_PATH=<nativeLibraryDir>
+```
+
+`ADSP_LIBRARY_PATH` is a semicolon-separated search list that is resolved on the DSP side. Listing `<nativeLibraryDir>` first lets the Hexagon skeleton and the versioned `libggml-htp-v*.so` libraries load from the APK, while the remaining entries keep the vendor DSP libraries reachable.
+
+When the app also uses another FastRPC client such as QNN, a packaged `libcdsprpc.so` can take precedence over the device copy and make QNN `deviceCreate` fail with `0x36b1`. `ggml-hexagon` still calls `dlopen("libcdsprpc.so")` by soname from the `llama-server` child process, and that process cannot use `/vendor/lib64`. One workaround is to ship the copy under a different name, for example `libcdsprpc_hex.so`, copy it to `<filesDir>/native-shim/libcdsprpc.so` before starting the child process, and append that directory to `LD_LIBRARY_PATH`. The main process does not load the renamed copy when it resolves `libcdsprpc.so`.
+
+The versioned `libggml-htp-v73.so`, `libggml-htp-v75.so`, `libggml-htp-v79.so` and `libggml-htp-v81.so` files are DSP-side libraries that are loaded through FastRPC from `ADSP_LIBRARY_PATH`. They do not appear in `/proc/<pid>/maps` of the app process, so missing entries there do not mean that the NPU backend is not in use.
+
+On a Snapdragon 8 Elite Gen 5 (SM8850, HTP v81) device with a 4B Q4 model, a cold start of `llama-server` launched this way was ready in about 10.5 s, the `HTP0` session registered successfully, and decode ran at about 15 tok/s. These numbers were measured on one device and one model; actual results depend on both.
+
 ## How to Run
 
 The easiest way to run llama.cpp cli tools is using the provided `scripts/snapdragon/run.py` wrapper script. This script automatically
