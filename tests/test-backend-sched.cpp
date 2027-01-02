@@ -1536,6 +1536,81 @@ static bool initialize_backends(std::vector<ggml_backend_ptr> & backends) {
 }
 
 
+// Ensure a meta cgraph ending in host-buffer views closes the trailing subgraph instead of hitting GGML_ASSERT(i_start == cgraph->n_nodes).
+static test_result test_meta_trailing_host_view(int n_trailing_views) {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpu_dev == nullptr) {
+        return TEST_SKIP;
+    }
+
+    auto get_split_state = [](const ggml_tensor *, void *) -> ggml_backend_meta_split_state {
+        return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1 };
+    };
+
+    ggml_backend_dev_t devs[2] = { cpu_dev, cpu_dev };
+    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(devs, 2, get_split_state, nullptr);
+    ggml_backend_ptr meta_backend(ggml_backend_dev_init(meta_dev, nullptr));
+    if (!meta_backend) {
+        return TEST_FAIL;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 16 + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+
+    ggml_tensor * a = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 8);
+    ggml_tensor * b = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 8);
+    ggml_tensor * host_src = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 8);
+
+    ggml_backend_buffer_ptr meta_wbuf(ggml_backend_alloc_buffer(meta_backend.get(), 4096));
+    ggml_backend_buffer_ptr host_buf(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 4096));
+
+    ggml_tallocr meta_alloc = ggml_tallocr_new(meta_wbuf.get());
+    ggml_tallocr host_alloc = ggml_tallocr_new(host_buf.get());
+    ggml_tallocr_alloc(&meta_alloc, a);
+    ggml_tallocr_alloc(&meta_alloc, b);
+    ggml_tallocr_alloc(&host_alloc, host_src);
+
+    ggml_tensor * sum = ggml_add(ctx.get(), a, b);
+    ggml_set_output(sum);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, sum);
+    for (int i = 0; i < n_trailing_views; i++) {
+        ggml_tensor * tail_view = ggml_view_1d(ctx.get(), host_src, 4, (size_t) i * sizeof(float));
+        ggml_backend_view_init(tail_view);
+        ggml_build_forward_expand(gf, tail_view);
+    }
+
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(ggml_backend_get_default_buffer_type(meta_backend.get())));
+    if (!ggml_gallocr_alloc_graph(galloc.get(), gf)) {
+        return TEST_FAIL;
+    }
+
+    const float va[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const float vb[8] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+    ggml_backend_tensor_set(a, va, 0, sizeof(va));
+    ggml_backend_tensor_set(b, vb, 0, sizeof(vb));
+    ggml_backend_tensor_set(host_src, va, 0, sizeof(va));
+
+    const ggml_status st = ggml_backend_graph_compute(meta_backend.get(), gf);
+    if (st != GGML_STATUS_SUCCESS) {
+        return TEST_FAIL;
+    }
+
+    float out[8] = {};
+    ggml_backend_tensor_get(sum, out, 0, sizeof(out));
+    for (int i = 0; i < 8; i++) {
+        if (out[i] != va[i] + vb[i]) {
+            return TEST_FAIL;
+        }
+    }
+    return TEST_OK;
+}
+
 int main(int argc, char ** argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
@@ -1684,6 +1759,11 @@ int main(int argc, char ** argv) {
         }
 
         log_maybe("\n");
+    }
+
+    for (int n_trailing_views : { 1, 2 }) {
+        case_begin("test_meta_trailing_host_view n_trailing_views = %d", n_trailing_views);
+        case_end(test_meta_trailing_host_view(n_trailing_views));
     }
 
     if (print_log || n_ok + n_skip != n_test) {
