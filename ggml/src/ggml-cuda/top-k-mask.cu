@@ -147,14 +147,24 @@ void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 }
 
 // Merge the last warp-sized part of a bitonic sequence in registers.
+template <int width>
 static __device__ __forceinline__ int32_t top_k_rows_merge(int32_t v, int i, int k) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-#pragma unroll
-    for (int j = min(k, warp_size)/2; j > 0; j >>= 1) {
-        const int32_t other = ggml_cuda_shfl_xor(v, j, warp_size);
-        v = ((i & k) != 0) == ((i & j) == 0) ? max(v, other) : min(v, other);
+    constexpr int j = width/2;
+    const int32_t other = ggml_cuda_shfl_xor(v, j, warp_size);
+    v = ((i & k) != 0) == ((i & j) == 0) ? max(v, other) : min(v, other);
+    if constexpr (j > 1) {
+        v = top_k_rows_merge<j>(v, i, k);
     }
     return v;
+}
+
+template <int k>
+static __device__ __forceinline__ int32_t top_k_rows_sort_warp(int32_t v, int i) {
+    if constexpr (k > 2) {
+        v = top_k_rows_sort_warp<k/2>(v, i);
+    }
+    return top_k_rows_merge<k>(v, i, k);
 }
 
 // n_pad is a power of two at least as large as a physical warp.
@@ -163,11 +173,7 @@ static __device__ __forceinline__ void top_k_rows_sort(int32_t * picks, const in
     const int tid = threadIdx.x;
     for (int i = tid; i < n_pad; i += blockDim.x) {
         int32_t v = i < n_top ? src[i*stride] : INT32_MAX;
-#pragma unroll
-        for (int k = 2; k <= warp_size; k <<= 1) {
-            v = top_k_rows_merge(v, i, k);
-        }
-        picks[i] = v;
+        picks[i] = top_k_rows_sort_warp<warp_size>(v, i);
     }
     __syncthreads();
 
@@ -183,7 +189,7 @@ static __device__ __forceinline__ void top_k_rows_sort(int32_t * picks, const in
             __syncthreads();
         }
         for (int i = tid; i < n_pad; i += blockDim.x) {
-            picks[i] = top_k_rows_merge(picks[i], i, k);
+            picks[i] = top_k_rows_merge<warp_size>(picks[i], i, k);
         }
         __syncthreads();
     }
