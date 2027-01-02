@@ -702,7 +702,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 return ggml_view_3d(ctx0, k, n_embd, 1, n_comp, k->nb[1], k->nb[2], s*k->nb[3] + offs);
             }
             k = ggml_view_2d(ctx0, k, n_embd, k->ne[1], k->nb[1], offs);
-            ggml_tensor * rows = ggml_view_1d(ctx0, ggml_cont(ctx0, ci.rows), n_comp, s*n_comp*ggml_element_size(ci.rows));
+            ggml_tensor * rows = ggml_view_1d(ctx0, get_comp_rows(ci, il), n_comp, s*n_comp*ggml_element_size(ci.rows));
             ggml_tensor * res  = ggml_get_rows(ctx0, k, rows);
             if (k->type == GGML_TYPE_F16) {
                 res = ggml_cast(ctx0, res, GGML_TYPE_F16); // exact
@@ -728,7 +728,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 // only the index-K columns of the rows of each slice
                 ggml_tensor * ik_flat = ggml_view_2d(ctx0, comp_flat, n_idx_embd, comp_flat->ne[1], comp_flat->nb[1],
                         ggml_row_size(comp_flat->type, n_embd_head));
-                ik = ggml_get_rows(ctx0, ik_flat, ci.rows);
+                ik = ggml_get_rows(ctx0, ik_flat, get_comp_rows(ci, il));
                 if (fused_idx && comp_flat->type == GGML_TYPE_F16) {
                     // exact: the rows hold F16 values, and the CUDA indexer has a tensor core kernel for F16 keys
                     ik = ggml_cast(ctx0, ik, GGML_TYPE_F16);
@@ -788,7 +788,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                                 ggml_view_3d(ctx0, iq, iq->ne[0], iq->ne[1], nc, iq->nb[1], iq->nb[2], s0*iq->nb[3] + t0*iq->nb[2]),
                                 ik, rows(iw), mask);
                     } else if (fused_idx) {
-                        score = ggml_lightning_indexer(ctx0, iq, ik, iw, get_comp_mask(ci, n_stream, il));
+                        ggml_tensor * mask = get_comp_mask(ci, n_stream, il);
+                        // the gather of the keys goes right before the indexer, so that backends can fuse them
+                        for (ggml_tensor * t : { iq, iw, mask }) {
+                            ggml_build_forward_expand(gf, t);
+                        }
+                        score = ggml_lightning_indexer(ctx0, iq, ik, iw, mask);
                     } else {
                         ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
 
@@ -922,7 +927,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_2d(ctx0, sel, k_sel*n_tps, n_stream));
                 } else {
                     // selected columns -> cache rows of the slice, then only those rows
-                    ggml_tensor * ids = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ci.rows, 1, n_comp, n_stream),
+                    ggml_tensor * ids = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, get_comp_rows(ci, il), 1, n_comp, n_stream),
                             ggml_reshape_2d(ctx0, sel, k_sel*n_tps, n_stream));
                     ggml_tensor * src_rows = ggml_view_2d(ctx0, comp_flat, n_embd_head, comp_flat->ne[1], comp_flat->nb[1], 0);
                     comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_1d(ctx0, ids, k_sel*nt));
@@ -1018,7 +1023,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             ggml_tensor * comp_k = nullptr;
             if (comp_rows) {
                 ggml_tensor * src_rows = ggml_view_2d(ctx0, comp_flat, n_embd_head, comp_flat->ne[1], comp_flat->nb[1], 0);
-                comp_k = ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, src_rows, ci.rows), n_embd_head, 1, n_comp, n_stream); // F32
+                comp_k = ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, src_rows, get_comp_rows(ci, il)), n_embd_head, 1, n_comp, n_stream); // F32
             } else {
                 comp_k = ggml_view_4d(ctx0, comp_all, n_embd_head, 1, n_comp, n_stream,
                         comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], 0);

@@ -7,6 +7,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "lightning-indexer.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2290,6 +2291,81 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
     return n - 1;
 }
 
+// GET_ROWS -> (cast) -> LIGHTNING_INDEXER: the indexer reads the keys through the row list, without a copy of them
+// returns the index of the indexer node, or -1
+static int ggml_cuda_match_indexer_rows(const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * gr = cgraph->nodes[i];
+    if (gr->op != GGML_OP_GET_ROWS) {
+        return -1;
+    }
+
+    // the gathered rows, their cast and reshapes, each used only by the next one
+    int     idxs[6];
+    ggml_op ops[6];
+    int     n = 0;
+    idxs[n]  = i;
+    ops[n++] = gr->op;
+
+    const ggml_tensor * last = gr; // the keys so far
+    const ggml_tensor * cast = nullptr;
+    int j = i + 1;
+    for (; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        const bool is_cast = !cast && ggml_cuda_is_cast(t);
+        if (t->src[0] == last && (t->op == GGML_OP_RESHAPE || is_cast) && n < 5) {
+            cast     = is_cast ? t : cast;
+            last     = t;
+            idxs[n]  = j;
+            ops[n++] = t->op;
+        } else if (!ggml_cuda_is_view_or_noop(t)) {
+            break;
+        }
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_LIGHTNING_INDEXER) {
+        return -1;
+    }
+    idxs[n]  = j;
+    ops[n++] = GGML_OP_LIGHTNING_INDEXER;
+
+    const ggml_tensor * indexer = cgraph->nodes[j];
+    const ggml_tensor * k       = indexer->src[1];
+    const ggml_tensor * src     = gr->src[0];
+    const ggml_tensor * rows    = gr->src[1];
+
+    // the keys are all gathered rows in their order, and a cast restores the type of the rows
+    if (k != last || (cast && cast->type != src->type) ||
+        k->ne[0] != gr->ne[0] || k->ne[2]*k->ne[3] != ggml_nelements(rows) || !ggml_is_contiguous(k)) {
+        return -1;
+    }
+    if (rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) || rows->ne[1] != 1 || rows->ne[2] != 1 || src->ne[2] != 1 || src->ne[3] != 1) {
+        return -1;
+    }
+    if (!ggml_cuda_lightning_indexer_supported_k(src->type) || (!ggml_is_quantized(src->type) && src->nb[1] % 16 != 0)) {
+        return -1;
+    }
+
+    return ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, &idxs[n - 1], 1) ? j : -1;
+}
+
+static int ggml_cuda_try_fuse_indexer_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int j = ggml_cuda_match_indexer_rows(cgraph, i);
+    if (j < 0) {
+        return 0;
+    }
+
+    const ggml_tensor * src     = cgraph->nodes[i]->src[0];
+    const ggml_tensor * rows    = cgraph->nodes[i]->src[1];
+    ggml_tensor *       indexer = cgraph->nodes[j];
+    if (ggml_cuda_tensors_overlap(indexer, src) || ggml_cuda_tensors_overlap(indexer, rows) ||
+        (!ggml_is_quantized(src->type) && (uintptr_t) src->data % 16 != 0)) {
+        return 0;
+    }
+
+    ggml_cuda_fusion_count(cuda_ctx->device, "GET_ROWS+LIGHTNING_INDEXER");
+    ggml_cuda_lightning_indexer(*cuda_ctx, indexer, src, rows);
+    return j - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2300,6 +2376,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_indexer_rows(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
@@ -2993,6 +3072,14 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 i += 2;
                 continue;
             }
+        }
+
+        // Keep the keys and the row list of the fused indexer alive until it runs.
+        if (const int j = ggml_cuda_match_indexer_rows(cgraph, i); j > 0) {
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[j]);
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], cgraph->nodes[j]);
+            i = j;
+            continue;
         }
 
         // Keep the inputs of the fused depth mix alive until its output so that they cannot alias it.

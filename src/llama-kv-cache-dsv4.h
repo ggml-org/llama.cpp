@@ -312,7 +312,7 @@ public:
         uint32_t strm     = 0;
 
         std::vector<int32_t>   rows; // [n_kv, n_slices] global rows, padding repeats a valid row
-        std::vector<llama_pos> pos;  // [n_kv, n_slices] position / block of each column, -1 = never visible
+        std::vector<llama_pos> pos;  // window: [n_kv, n_slices] position of each column, -1 = never visible
         std::vector<int32_t>   n_visible; // comp: visible pools of each token
     };
 

@@ -1482,6 +1482,10 @@ struct llama_model_deepseek4 : public llama_model_base {
         ggml_tensor * get_comp_mask(const llm_graph_input_dsv4::comp_input & inp, int64_t n_slices, int il) const;
         mutable std::map<std::pair<ggml_tensor *, ggml_backend_dev_t>, ggml_tensor *> comp_mask_of;
 
+        // the row list of the pools, copied once per device: each view of an input is a separate upload
+        ggml_tensor * get_comp_rows(const llm_graph_input_dsv4::comp_input & inp, int il) const;
+        mutable std::map<std::pair<ggml_tensor *, ggml_backend_dev_t>, ggml_tensor *> comp_rows_of;
+
         // the mask of the selected pools sel [n_sel, n_tokens], as [n_sel, 1, 1, n_tokens]
         ggml_tensor * build_sel_mask(const llm_graph_input_dsv4::comp_input & inp, ggml_tensor * sel) const;
 

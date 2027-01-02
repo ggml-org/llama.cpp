@@ -644,6 +644,21 @@ ggml_tensor * llama_model_deepseek4::graph::get_comp_mask(const llm_graph_input_
     return mask;
 }
 
+ggml_tensor * llama_model_deepseek4::graph::get_comp_rows(const llm_graph_input_dsv4::comp_input & inp, int il) const {
+    if (!inp.rows) {
+        return nullptr;
+    }
+
+    ggml_tensor *& rows = comp_rows_of[{inp.rows, model.dev_layer(il)}];
+    if (!rows) {
+        rows = ggml_cont(ctx0, inp.rows);
+        cb(rows, "comp_rows", il);
+        ggml_build_forward_expand(gf, rows);
+    }
+
+    return rows;
+}
+
 ggml_tensor * llama_model_deepseek4::graph::build_sel_mask(const llm_graph_input_dsv4::comp_input & inp, ggml_tensor * sel) const {
     const int64_t n_sel = sel->ne[0];
     const int64_t nt    = sel->ne[1];
@@ -688,7 +703,12 @@ ggml_tensor * llama_model_deepseek4::graph::build_lid_top_k(
 
     auto [indexer_q, indexer_weights] = build_lid_query(inp_dsv4, qr, cur, inp_pos, il);
 
-    ggml_tensor * indexer_k = inp_dsv4->mctx->get_lid()->get_k(ctx0, il, inp_lid.rows);
+    // the gather of the keys goes right before the indexer, so that backends can fuse them
+    for (ggml_tensor * t : { indexer_q, indexer_weights, kq_mask }) {
+        ggml_build_forward_expand(gf, t);
+    }
+
+    ggml_tensor * indexer_k = inp_dsv4->mctx->get_lid()->get_k(ctx0, il, get_comp_rows(inp_dsv4->get_csa(), il));
     GGML_ASSERT(indexer_k->ne[2] == kq_mask->ne[0]);
     cb(indexer_k, "lid_k", il);
 
@@ -776,7 +796,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_gather_attention(
     ggml_tensor * sel_slice = ggml_reshape_2d(ctx0, sel, n_sel*n_tps, n_slices);
     ggml_tensor * comp_k = nullptr;
     if (inp_csa.rows) {
-        ggml_tensor * rows = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, inp_csa.rows, 1, n_comp, n_slices), sel_slice);
+        ggml_tensor * rows = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, get_comp_rows(inp_csa, il), 1, n_comp, n_slices), sel_slice);
         comp_k = ggml_get_rows(ctx0, inp_dsv4->mctx->get_csa()->get_k_rows(ctx0, il), ggml_reshape_1d(ctx0, rows, n_sel*nt));
     } else {
         ggml_tensor * k = inp_dsv4->mctx->get_csa()->get_k(ctx0, il, nullptr);
@@ -837,7 +857,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_chunked_attention(
     // one copy of the inputs on the device of the layer: a view of an input is a separate copy for the scheduler
     ggml_tensor * raw_mask = ggml_cont(ctx0, inp_attn->self_attn_mask.raw);
     ggml_tensor * n_vis    = ggml_cont(ctx0, inp_csa.n_vis);
-    ggml_tensor * rows     = inp_csa.rows ? ggml_cont(ctx0, inp_csa.rows) : nullptr;
+    ggml_tensor * rows     = get_comp_rows(inp_csa, il);
 
     // keys of slice s from a cache of pools
     const auto slice_k = [&](const llama_kv_cache_dsv4_comp_context * pools, int64_t s) {
@@ -944,7 +964,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
         return out;
     }
 
-    ggml_tensor * csa_k = inp_dsv4->mctx->get_csa()->get_k(ctx0, il, inp_csa.rows);
+    ggml_tensor * csa_k = inp_dsv4->mctx->get_csa()->get_k(ctx0, il, get_comp_rows(inp_csa, il));
     GGML_ASSERT(csa_k->ne[2] == inp_csa.n_kv);
     cb(csa_k, "csa_comp_k", il);
 

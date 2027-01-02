@@ -1434,44 +1434,48 @@ void llama_kv_cache_dsv4_context::build_reads() {
         ri = {};
         ri.n_slices = n_slices;
 
+        // the pools of each slice in block order, and the first row of its stream
+        std::vector<const std::vector<std::pair<llama_pos, uint32_t>> *> pools(n_slices);
+        std::vector<int64_t> offs(n_slices);
+
+        bool   view  = use_view;
         size_t n_max = 0;
         for (int64_t s = 0; s < n_slices; ++s) {
-            dsv4_seq_rows(kvc, slice_seq[s], lists[s]);
-            n_max = std::max(n_max, lists[s].size());
-        }
-
-        bool view = use_view;
-        for (int64_t s = 0; s < n_slices && view; ++s) {
-            const int64_t off = (int64_t) kvc->get_stream(slice_seq[s])*kvc->get_size();
-            for (size_t j = 0; j < lists[s].size() && view; ++j) {
-                view = lists[s][j].second == off + (int64_t) j;
+            const auto & l = kvc->get_cells(slice_seq[s]).seq_pos_get_list(slice_seq[s]);
+            pools[s] = &l;
+            offs [s] = (int64_t) kvc->get_stream(slice_seq[s])*kvc->get_size();
+            n_max = std::max(n_max, l.size());
+            for (size_t j = 0; j < l.size() && view; ++j) {
+                view = l[j].second == j;
             }
         }
 
-        const int64_t n_kv = std::min<int64_t>(dsv4_pad_n_kv(n_max), kvc->get_size());
+        ri.view = view;
+        ri.n_kv = std::min<int64_t>(dsv4_pad_n_kv(n_max), kvc->get_size());
         if (view) {
-            ri.view = true;
             ri.strm = streams_of(kvc);
-            ri.n_kv = n_kv;
-            ri.pos.assign(n_kv*n_slices, -1);
-            for (int64_t s = 0; s < n_slices; ++s) {
-                for (size_t j = 0; j < lists[s].size(); ++j) {
-                    ri.pos[s*n_kv + j] = lists[s][j].first;
-                }
-            }
         } else {
-            fill_rows(ri, n_kv);
+            ri.rows.resize(ri.n_kv*n_slices);
+            for (int64_t s = 0; s < n_slices; ++s) {
+                const auto & l = *pools[s];
+                const int64_t n = std::min<int64_t>(l.size(), ri.n_kv);
+                int32_t * rows = ri.rows.data() + s*ri.n_kv;
+                for (int64_t j = 0; j < n; ++j) {
+                    rows[j] = (int32_t) (offs[s] + l[j].second);
+                }
+                std::fill(rows + n, rows + ri.n_kv, n > 0 ? rows[0] : 0);
+            }
         }
 
         ri.n_visible.assign(ubatch.n_tokens, 0);
         for (int64_t s = 0; s < n_slices; ++s) {
-            const auto beg = ri.pos.begin() + s*ri.n_kv;
-            const auto end = beg + std::min<int64_t>(lists[s].size(), ri.n_kv);
+            const auto beg = pools[s]->begin();
+            const auto end = beg + std::min<int64_t>(pools[s]->size(), ri.n_kv);
             for (int64_t t = 0; t < n_tps; ++t) {
                 const int64_t i = s*n_tps + t;
                 const llama_pos p = ubatch.pos[i];
                 const llama_pos b_lim = p >= 0 ? (p + 1)/(llama_pos) ratio : 0;
-                ri.n_visible[i] = (int32_t) (std::lower_bound(beg, end, b_lim) - beg);
+                ri.n_visible[i] = (int32_t) (std::lower_bound(beg, end, std::make_pair(b_lim, 0u)) - beg);
             }
         }
     };
