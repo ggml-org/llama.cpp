@@ -40,6 +40,9 @@ static llama_model_ptr load_model(const test_args & args) {
     if (args.device != "auto") {
         if (args.device == "gpu") {
             devs[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            if (devs[0] == nullptr) {
+                devs[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+            }
 
             if (devs[0] == nullptr) {
                 fprintf(stderr, "Error: GPU requested but not available\n");
