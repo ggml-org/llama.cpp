@@ -821,7 +821,7 @@ public:
         }
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+                              ubatch, new_pool_pos, select);
     }
 
     // the cells are the ubatch tokens, the blocks are kpool consecutive tokens of one sequence
@@ -934,6 +934,7 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    bool     select = true; // false for MTP catch-up, which only pools the new blocks
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -960,7 +961,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->tail_idxs);
 
     // Catch-up only writes the new pools. Do not allocate selection inputs that grow with the context.
-    if (!is_mtp_catch_up()) {
+    inp->select = !is_mtp_catch_up();
+    if (inp->select) {
+        // set_input fills them all, so keep them allocated even when no op reads them
         ggml_build_forward_expand(gf, inp->pool_cells);
         ggml_build_forward_expand(gf, inp->pool_idxs);
         ggml_build_forward_expand(gf, inp->pool_mask);
@@ -1420,7 +1423,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     Kcur = build_rope(Kcur, inp_pos, il);
 
     if (is_mtp_catch_up()) {
-        build_mtp_kv(inp, Kcur, Vcur, il, qsa);
+        build_mtp_kv(inp, Kcur, Vcur, il, /*scale_kv*/ !qsa);
         return nullptr;
     }
 

@@ -825,10 +825,9 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, bool select) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
-    // MTP catch-up only needs the indices and positions of newly pooled keys.
-    const bool select = pool_cells->buffer != nullptr;
+    GGML_ASSERT(select || sel_mask == nullptr);
     if (select) {
         GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
         GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));

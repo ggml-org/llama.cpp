@@ -1452,7 +1452,7 @@ struct llm_graph_context {
                cparams.embeddings_nextn_masked && !cparams.training;
     }
 
-    void build_mtp_kv(llm_graph_input_attn_kv * inp, ggml_tensor * k, ggml_tensor * v, int il, bool qsa = false) const;
+    void build_mtp_kv(llm_graph_input_attn_kv * inp, ggml_tensor * k, ggml_tensor * v, int il, bool scale_kv = true) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
