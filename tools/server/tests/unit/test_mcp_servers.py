@@ -120,6 +120,32 @@ def test_mcp_tool_invocation():
         server.stop()
 
 
+def test_mcp_tool_call_does_not_forward_request_fields():
+    """Fields the server adds from request headers are for the built-in tools, an MCP server must not get them."""
+    global server
+    mcp_json = _mcp_config_json({
+        "echo": {
+            "command": sys.executable,
+            "args": [MCP_ECHO_SERVER],
+        }
+    })
+    server = _start_server_with_mcp(mcp_json)
+
+    try:
+        res = server.make_request("POST", "/tools", data={
+            "tool": "echo_echo",
+            "params": {"message": "hello"}
+        }, headers={
+            "X-Conversation-Id": "conv-1",
+            "X-Tool-Cwd": "/tmp",
+            "X-Resp-Type": "base64",
+        })
+        assert res.status_code == 200, res.body
+        assert "error" not in res.body, res.body
+    finally:
+        server.stop()
+
+
 def test_mcp_bad_command_does_not_crash():
     """A misconfigured MCP server should not crash the llama-server."""
     global server
