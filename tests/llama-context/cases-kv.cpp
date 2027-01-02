@@ -746,6 +746,66 @@ struct case_state_restore_fragmented : ctx_test {
     }
 };
 
+struct case_state_restore_larger : ctx_test {
+    const char * name() const override { return "larger"; }
+
+    const char * description() const override {
+        return "restore a full sequence into a larger context and continue past the original capacity";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (mr.is_recurrent() || llama_model_n_swa(mr.model) > 0 || llama_model_has_encoder(mr.model) || llama_model_is_diffusion(mr.model)) {
+            return "requires a full attention KV cache";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        ctx_opts opts;
+        opts.n_ctx     = 256;
+        opts.n_seq_max = 1;
+        opts.n_batch   = 256;
+        opts.n_ubatch  = 256;
+
+        auto src = mr.ctx(opts);
+        CTX_REQUIRE(src, "failed to create the source context");
+        const llama_pos n = (llama_pos) llama_n_ctx_seq(src.get());
+        CTX_REQUIRE(n > 0 && n <= (llama_pos) llama_n_batch(src.get()), "expected a single batch to fill the source context");
+        CTX_REQUIRE(decode_gen(src.get(), n_vocab, 0, 0, n), "failed to fill the source context");
+
+        std::vector<uint8_t> state;
+        CTX_REQUIRE(get_seq_state(src.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state), "failed to save the sequence");
+        src.reset();
+
+        opts.n_ctx = 512;
+        auto dst = mr.ctx(opts);
+        auto ref = mr.ctx(opts);
+        CTX_REQUIRE(dst && ref, "failed to create the larger contexts");
+        CTX_REQUIRE(llama_n_ctx_seq(dst.get()) > (uint32_t) n, "the destination did not grow");
+        CTX_REQUIRE(set_seq_state(dst.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state), "failed to restore into the larger context");
+
+        std::vector<uint8_t> restored;
+        CTX_REQUIRE(get_seq_state(dst.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, restored), "failed to read the restored state");
+        CTX_REQUIRE(blobs_equal(state, restored), "the sequence state changed across context sizes");
+
+        CTX_REQUIRE(decode_gen(ref.get(), n_vocab, 0, 0, n), "failed to decode the reference prefix");
+        const llama_token token = gen_token(n_vocab, 0, n);
+        CTX_REQUIRE(decode_one(dst.get(), token, n) && decode_one(ref.get(), token, n), "failed to continue past the original capacity");
+
+        const float * logits_ref = llama_get_logits(ref.get());
+        const float * logits_dst = llama_get_logits(dst.get());
+        CTX_REQUIRE(logits_ref && logits_dst, "missing continuation logits");
+        const logits_diff diff = compare_logits(logits_ref, logits_dst, n_vocab);
+        CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD, "continuation logits differ: nmse " + std::to_string(diff.nmse()));
+
+        TLOG_INF("%s: restored %d tokens into %u positions, nmse %g\n", __func__, n, llama_n_ctx_seq(dst.get()), diff.nmse());
+        return case_result::pass();
+    }
+};
+
 //
 // no_alloc
 //
@@ -867,6 +927,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
+    cases.push_back(std::make_unique<case_state_restore_larger>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
 
