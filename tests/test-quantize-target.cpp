@@ -7,6 +7,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -147,6 +148,7 @@ static std::vector<llama_model_imatrix_data> imatrix_list(const imatrix_data & i
 struct quant_run {
     uint32_t rc = 1; // 0 when quantization succeeds and output is processed
     std::string log;
+    int64_t file_type = -1;
     std::map<std::string, ggml_type> types;
     size_t n_bytes = 0; // tensor data
     size_t n_elements = 0;
@@ -194,6 +196,8 @@ static quant_run quantize(const std::string & fname_inp, const std::string & fna
         run.n_elements += ggml_nelements(ggml_get_tensor(meta.get(), name));
     }
 
+    const int64_t file_type_id = gguf_find_key(ctx.get(), "general.file_type");
+    run.file_type = file_type_id >= 0 ? gguf_get_val_u32(ctx.get(), file_type_id) : -1;
     run.file_size = std::filesystem::file_size(fname_out);
 
     return run;
@@ -425,6 +429,7 @@ static void test_target_size(testing & t, const fixture & f) {
     llama_model_quantize_params params = base_params(f);
     params.target_bpw  = -1.0f;
     params.target_size = (int64_t) f.base.file_size * 9 / 10;
+    params.ftype       = LLAMA_FTYPE_MOSTLY_F16; // placeholder the CLI passes with --target-size
 
     const quant_run run = quantize(f.fname_model, f.fname_out, f.im, params);
     t.assert_equal("quantize succeeds", 0u, run.rc);
@@ -432,6 +437,29 @@ static void test_target_size(testing & t, const fixture & f) {
     const int64_t diff = (int64_t) run.file_size - params.target_size;
     t.log("file size " + std::to_string(run.file_size) + ", " + std::to_string(diff) + " bytes from the target");
     t.assert_true("the file is within 8 KiB of the target", std::abs(diff) <= 8 * 1024);
+    // general.file_type labels the quantized tensors, not the F16 placeholder
+    size_t n_majority = 0;
+    for (int i = 0; i < GGML_TYPE_COUNT; i++) {
+        if ((ggml_type) i != GGML_TYPE_F32) {
+            n_majority = std::max(n_majority, count_type(run, (ggml_type) i));
+        }
+    }
+    const std::string file_type_name = llama_ftype_name((llama_ftype) run.file_type);
+    std::string majority_name;
+    for (int i = 0; i < GGML_TYPE_COUNT; i++) {
+        if ((ggml_type) i != GGML_TYPE_F32 && count_type(run, (ggml_type) i) == n_majority) {
+            std::string type_name = ggml_type_name((ggml_type) i);
+            std::string type_name_upper = type_name;
+            for (char & c : type_name_upper) { c = std::toupper((unsigned char) c); }
+            if (file_type_name.find(type_name_upper) != std::string::npos) {
+                majority_name = type_name;
+            }
+        }
+    }
+    t.log("file_type " + std::to_string(run.file_type) + " (" + file_type_name + "), majority " + majority_name + " x" + std::to_string(n_majority));
+    t.assert_true("a majority non-F32 tensor type exists", n_majority > 0);
+    t.assert_true("general.file_type is not the F16 placeholder", run.file_type != LLAMA_FTYPE_MOSTLY_F16);
+    t.assert_true("general.file_type names a majority tensor type", !majority_name.empty());
 }
 
 static void test_excluded_type(testing & t, const fixture & f) {
