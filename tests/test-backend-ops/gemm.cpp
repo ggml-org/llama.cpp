@@ -1591,6 +1591,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+    // non-contiguous views in compute buffers exercise the cuBLAS convert_nc fallback for all quant types
+    for (ggml_type type : {
+            GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+            GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+            GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4}) {
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 17, 16, 256, {2, 2}, {1, 1}, {0, 1, 2, 3}, 512, 1, false, 20, 0, ggml_row_size(type, 256)));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 17, 16, 64, {2, 2}, {1, 1}, {0, 1, 2, 3}, 128, 1, false, 20, 0, ggml_row_size(GGML_TYPE_NVFP4, 64), false, 1));
 
     // testing very large N
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16, 2105344, 32, {1, 1}, {1, 1}));
