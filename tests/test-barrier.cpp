@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <cstdio>
@@ -9,7 +10,57 @@
 #include <vector>
 #include <thread>
 
+#if defined(__gnu_linux__)
+#include <sched.h>
+#include <cstring>
+#endif
+
 #define MAX_NARGS 2
+
+#if defined(__gnu_linux__)
+static void test_openmp_affinity() {
+    auto reg = ggml_backend_cpu_reg();
+    auto get_features = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features");
+    bool openmp = false;
+    for (auto feature = get_features ? get_features(reg) : nullptr; feature && feature->name; ++feature) {
+        openmp |= std::strcmp(feature->name, "OPENMP") == 0;
+    }
+
+    cpu_set_t before;
+    if (!openmp || sched_getaffinity(0, sizeof(before), &before) != 0 || CPU_COUNT(&before) < 2) {
+        return;
+    }
+
+    auto settings = ggml_threadpool_params_default(2);
+    settings.strict_cpu = true;
+    int count = 0;
+    for (int cpu = 0; cpu < std::min(CPU_SETSIZE, GGML_MAX_N_THREADS) && count < 2; ++cpu) {
+        if (CPU_ISSET(cpu, &before)) {
+            settings.cpumask[cpu] = true;
+            ++count;
+        }
+    }
+    if (count < 2) {
+        return;
+    }
+
+    auto * ctx = ggml_init({ 1024*1024, nullptr, false });
+    auto * graph = ggml_new_graph_custom(ctx, 16, false);
+    auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 32);
+    ggml_set_zero(input);
+    ggml_build_forward_expand(graph, ggml_add(ctx, input, input));
+    auto * pool = ggml_threadpool_new(&settings);
+    auto plan = ggml_graph_plan(graph, settings.n_threads, pool);
+    std::vector<uint8_t> work(plan.work_size);
+    plan.work_data = work.data();
+    GGML_ASSERT(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS);
+    cpu_set_t after;
+    GGML_ASSERT(sched_getaffinity(0, sizeof(after), &after) == 0);
+    GGML_ASSERT(CPU_EQUAL(&before, &after));
+    ggml_threadpool_free(pool);
+    ggml_free(ctx);
+}
+#endif
 
 static void test_barrier(int n_threads, int n_rounds) {
     struct ggml_init_params params = {
@@ -231,6 +282,10 @@ int main(int argc, char *argv[]) {
     test_active(n_threads,  n_rounds * 100);
 
     test_multi_graph(n_threads,  n_rounds * 10);
+
+#if defined(__gnu_linux__)
+    test_openmp_affinity();
+#endif
 
     return 0;
 }
