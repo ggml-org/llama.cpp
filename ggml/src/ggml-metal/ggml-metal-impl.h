@@ -145,6 +145,7 @@
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
+#define FC_TOP_K_ROWS                  2600
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1395,6 +1396,37 @@ typedef struct {
     uint64_t nbe2;
     uint64_t nbe3;
 } ggml_metal_kargs_top_k_mask;
+
+typedef struct {
+    int32_t  n_res;
+    int32_t  ne1;
+    int32_t  n_grp1;
+    int32_t  ne2;
+    int32_t  n_kv;
+    int32_t  n_group;
+    int32_t  n_top;
+    int32_t  n_pick;
+    int32_t  n_blk;
+    int32_t  n_extra;
+    int32_t  p_tile;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t nbk0;
+    uint64_t nbk1;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    uint64_t nbs0;
+    uint64_t nbs1;
+    uint64_t nbs2;
+    uint64_t nbs3;
+    uint64_t nbb0;
+    uint64_t nbb1;
+    uint64_t nbe0;
+    uint64_t nbe1;
+    uint64_t nbe2;
+    uint64_t nbe3;
+} ggml_metal_kargs_top_k_rows;
 
 typedef struct {
     int32_t  n_tokens;
