@@ -905,6 +905,15 @@ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
     [encoder->obj endEncoding];
 }
 
+struct ggml_metal_host_entry {
+    void * base;
+    size_t size;
+    ggml_metal_buffer_t buf; // non-null for borrowed Metal_Host buffers (!owned)
+    id<MTLBuffer> metal;     // non-nil for directly registered host ranges (owned)
+    void * metal_base;       // page-aligned base of `metal`
+    bool owned;
+};
+
 struct ggml_metal_device {
     id<MTLDevice> mtl_device;
 
@@ -924,6 +933,12 @@ struct ggml_metal_device {
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
+
+    // registered host memory ranges (Metal_Host buffers and pinned mmap ranges)
+    NSLock * host_lock;
+    struct ggml_metal_host_entry * host_entries;
+    size_t host_count;
+    size_t host_cap;
 };
 
 //
@@ -1385,6 +1400,8 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
         }
     }
 
+    dev->host_lock = [[NSLock alloc] init];
+
     return dev;
 }
 
@@ -1392,6 +1409,22 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
     assert(dev != NULL);
 
     @autoreleasepool {
+        if (dev->host_lock) {
+            [dev->host_lock lock];
+            for (size_t i = 0; i < dev->host_count; ++i) {
+                if (dev->host_entries[i].owned && dev->host_entries[i].metal != nil) {
+                    [dev->host_entries[i].metal release];
+                }
+            }
+            free(dev->host_entries);
+            dev->host_entries = NULL;
+            dev->host_count = 0;
+            dev->host_cap = 0;
+            [dev->host_lock unlock];
+            [dev->host_lock release];
+            dev->host_lock = nil;
+        }
+
         ggml_metal_fusion_info_free(dev->finfo);
 
         ggml_metal_rsets_free(dev->rsets);
@@ -1646,6 +1679,30 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
         default:
             return false;
     }
+}
+
+static bool ggml_metal_cache_state_supported(
+        const struct ggml_tensor * op, const struct ggml_tensor * map, const struct ggml_tensor * lru,
+        const struct ggml_tensor * crf, const struct ggml_tensor * last_use,
+        const struct ggml_tensor * clock, const struct ggml_tensor * decay) {
+    if (lru == NULL || crf == NULL || last_use == NULL || clock == NULL || decay == NULL) {
+        return false;
+    }
+    if (!ggml_is_contiguous(lru) || !ggml_is_contiguous(crf) || !ggml_is_contiguous(last_use) ||
+        !ggml_is_contiguous(clock) || !ggml_is_contiguous(decay) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    const int64_t il      = op->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const int64_t n_slots = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+    const int64_t n_class = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+
+    return lru->type == GGML_TYPE_I32 && crf->type == GGML_TYPE_F32 && decay->type == GGML_TYPE_F32 &&
+        last_use->type == GGML_TYPE_I64 && clock->type == GGML_TYPE_I64 &&
+        (map == NULL || (map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) && ggml_are_same_shape(map, crf))) &&
+        ggml_are_same_shape(crf, last_use) && clock->ne[0] == crf->ne[1] + 2 && ggml_nelements(crf) <= INT32_MAX &&
+        il >= 0 && il < crf->ne[1] && n_slots > 0 && n_slots <= INT32_MAX/8 &&
+        n_class > 0 && n_class <= 32 && decay->ne[0] >= n_class &&
+        ggml_nelements(lru) >= 4*n_slots + 2*n_class + 4;
 }
 
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
@@ -2045,6 +2102,50 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
                 (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_I32) &&
                 (op->src[4] == NULL || op->src[4]->type == GGML_TYPE_I32);
+        case GGML_OP_CUSTOM:
+            {
+                const char * id = ggml_internal_op_id(op);
+                if (id == NULL) {
+                    return false;
+                }
+                if (strcmp(id, "ggml_internal_cache_assign") == 0) {
+                    const struct ggml_tensor * ids = op->src[0];
+                    const struct ggml_tensor * map = op->src[1];
+                    const struct ggml_tensor * lru = op->src[2];
+                    const struct ggml_tensor * crf = op->src[3];
+                    if (!has_simdgroup_reduction || op->src[7] != NULL || ids == NULL || map == NULL ||
+                        !ggml_metal_cache_state_supported(op, map, lru, crf, op->src[4], op->src[5], op->src[6])) {
+                        return false;
+                    }
+                    const int64_t n_slots = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+                    const int64_t n_class = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+                    const int64_t n_ids   = ggml_nelements(ids);
+                    const int64_t n_log   = (ggml_nelements(lru) - (4*n_slots + 2*n_class + 4))/2;
+                    const size_t  smem    = ((size_t)(2*crf->ne[0] + 4*n_ids)*sizeof(int32_t) + 15) & ~(size_t)15;
+                    return ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && op->type == GGML_TYPE_I32 &&
+                        op->ne[0] == n_ids && op->ne[1] == 4 && n_ids > 0 &&
+                        (n_ids < crf->ne[0] ? n_ids : crf->ne[0]) <= (n_slots < n_log ? n_slots : n_log) &&
+                        smem <= dev->props.max_theadgroup_memory_size;
+                }
+                if (strcmp(id, "ggml_internal_cache_book") == 0) {
+                    return op->type == GGML_TYPE_I32 &&
+                        ggml_metal_cache_state_supported(op, NULL, op->src[0], op->src[2], op->src[3], op->src[4], op->src[5]);
+                }
+                if (strcmp(id, "ggml_internal_cache_fill") == 0) {
+                    const struct ggml_tensor * fills = op->src[0];
+                    const struct ggml_tensor * rows  = op->src[1];
+                    const int32_t dim = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+                    if (fills == NULL || fills->type != GGML_TYPE_I32 || !ggml_is_contiguous(fills) || fills->ne[1] < 2 ||
+                        rows == NULL || dim < 0 || dim >= GGML_MAX_DIMS || !ggml_is_contiguous(rows)) {
+                        return false;
+                    }
+                    int64_t addr = 0;
+                    memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(addr));
+                    const void * host = (const void *)(intptr_t)addr;
+                    return host == NULL || ggml_metal_device_host_get_id(dev, host).metal != nil;
+                }
+                return false;
+            }
         case GGML_OP_SSM_SCAN:
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV:
@@ -2912,5 +3013,130 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
 
     GGML_LOG_ERROR("%s: error: tensor '%s' buffer is nil\n", __func__, t->name);
 
+    return res;
+}
+
+static void ggml_metal_device_host_append(
+        ggml_metal_device_t dev, void * base, size_t size,
+        ggml_metal_buffer_t buf, id<MTLBuffer> metal, void * metal_base, bool owned) {
+    if (dev->host_count == dev->host_cap) {
+        const size_t new_cap = dev->host_cap ? dev->host_cap * 2 : 64;
+        dev->host_entries = (struct ggml_metal_host_entry *) realloc(dev->host_entries, new_cap * sizeof(struct ggml_metal_host_entry));
+        dev->host_cap = new_cap;
+    }
+    dev->host_entries[dev->host_count++] = (struct ggml_metal_host_entry) {
+        .base       = base,
+        .size       = size,
+        .buf        = buf,
+        .metal      = metal,
+        .metal_base = metal_base,
+        .owned      = owned,
+    };
+}
+
+bool ggml_metal_device_host_register(ggml_metal_device_t dev, void * ptr, size_t size) {
+    if (!dev->props.use_shared_buffers || ptr == NULL || size == 0) {
+        return false;
+    }
+
+    const size_t size_page = sysconf(_SC_PAGESIZE);
+    const uintptr_t offs = (uintptr_t) ptr % size_page;
+    void * aligned_ptr = (void *) ((char *) ptr - offs);
+
+    size_t size_aligned = size + offs;
+    if ((size_aligned % size_page) != 0) {
+        size_aligned += (size_page - (size_aligned % size_page));
+    }
+
+    if (size_aligned > dev->props.max_buffer_size) {
+        return false;
+    }
+
+    // Bind-only no-copy MTLBuffer: compute encoders bind it directly via setBuffer:offset:atIndex:,
+    // so no per-entry MTLResidencySet is needed (avoids 100+ residency set commits during mmap pinning).
+    id<MTLBuffer> metal = [dev->mtl_device newBufferWithBytesNoCopy:aligned_ptr
+                                                             length:size_aligned
+                                                            options:MTLResourceStorageModeShared
+                                                        deallocator:nil];
+    if (metal == nil) {
+        return false;
+    }
+
+    [dev->host_lock lock];
+    ggml_metal_device_host_append(dev, ptr, size, NULL, metal, aligned_ptr, true);
+    [dev->host_lock unlock];
+    return true;
+}
+
+void ggml_metal_device_host_unregister(ggml_metal_device_t dev, void * ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    id<MTLBuffer> to_release = nil;
+    [dev->host_lock lock];
+    for (size_t i = 0; i < dev->host_count; ++i) {
+        if (dev->host_entries[i].owned && dev->host_entries[i].base == ptr) {
+            to_release = dev->host_entries[i].metal;
+            dev->host_entries[i] = dev->host_entries[--dev->host_count];
+            break;
+        }
+    }
+    [dev->host_lock unlock];
+    if (to_release != nil) {
+        [to_release release];
+    }
+}
+
+void ggml_metal_device_host_register_buf(ggml_metal_device_t dev, ggml_metal_buffer_t buf) {
+    if (buf == NULL || buf->all_data == NULL || buf->all_size == 0) {
+        return;
+    }
+    [dev->host_lock lock];
+    ggml_metal_device_host_append(dev, buf->all_data, buf->all_size, buf, nil, NULL, false);
+    [dev->host_lock unlock];
+}
+
+void ggml_metal_device_host_unregister_buf(ggml_metal_device_t dev, ggml_metal_buffer_t buf) {
+    if (buf == NULL) {
+        return;
+    }
+    [dev->host_lock lock];
+    for (size_t i = 0; i < dev->host_count; ++i) {
+        if (!dev->host_entries[i].owned && dev->host_entries[i].buf == buf) {
+            dev->host_entries[i] = dev->host_entries[--dev->host_count];
+            break;
+        }
+    }
+    [dev->host_lock unlock];
+}
+
+struct ggml_metal_buffer_id ggml_metal_device_host_get_id(ggml_metal_device_t dev, const void * ptr) {
+    struct ggml_metal_buffer_id res = { nil, 0 };
+    if (ptr == NULL) {
+        return res;
+    }
+    const uintptr_t p = (uintptr_t) ptr;
+    [dev->host_lock lock];
+    for (size_t i = 0; i < dev->host_count; ++i) {
+        const uintptr_t base = (uintptr_t) dev->host_entries[i].base;
+        if (p >= base && p < base + dev->host_entries[i].size) {
+            if (dev->host_entries[i].metal != nil) {
+                res.metal = dev->host_entries[i].metal;
+                res.offs  = (size_t) (p - (uintptr_t) dev->host_entries[i].metal_base);
+            } else if (dev->host_entries[i].buf != NULL) {
+                ggml_metal_buffer_t buf = dev->host_entries[i].buf;
+                for (int j = 0; j < buf->n_buffers; ++j) {
+                    const int64_t ioffs = (int64_t) p - (int64_t) buf->buffers[j].data;
+                    if (ioffs >= 0 && ioffs < (int64_t) buf->buffers[j].size) {
+                        res.metal = buf->buffers[j].metal;
+                        res.offs  = (size_t) ioffs;
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    [dev->host_lock unlock];
     return res;
 }
