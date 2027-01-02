@@ -3405,6 +3405,19 @@ static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<t
     qs.n_ffn_down = qs.n_ffn_gate = qs.n_ffn_up = (int)qs.model.hparams.n_layer_all;
 }
 
+static bool same_override_value(const llama_model_kv_override & a, const llama_model_kv_override & b) {
+    if (a.tag != b.tag) {
+        return false;
+    }
+    switch (a.tag) {
+        case LLAMA_KV_OVERRIDE_TYPE_INT:   return a.val_i64 == b.val_i64;
+        case LLAMA_KV_OVERRIDE_TYPE_FLOAT: return std::memcmp(&a.val_f64, &b.val_f64, sizeof(a.val_f64)) == 0;
+        case LLAMA_KV_OVERRIDE_TYPE_BOOL:  return a.val_bool == b.val_bool;
+        case LLAMA_KV_OVERRIDE_TYPE_STR:   return std::strcmp(a.val_str, b.val_str) == 0;
+    }
+    return false;
+}
+
 // main quantization driver
 static void llama_model_quantize_impl(const std::string & fname_inp, const std::string & fname_out, const llama_model_quantize_params * params) {
     llama_ftype ftype = params->ftype;
@@ -3423,9 +3436,56 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 #endif
 
     const llama_model_kv_override * kv_overrides = params->kv_overrides;
+    std::unordered_map<std::string, size_t> override_indices;
+    std::vector<llama_model_kv_override> unique_overrides;
+    if (kv_overrides) {
+        for (const llama_model_kv_override * o = kv_overrides; o->key[0] != 0; ++o) {
+            const auto entry = override_indices.emplace(o->key, unique_overrides.size());
+            if (entry.second) {
+                unique_overrides.push_back(*o);
+            } else if (!same_override_value(unique_overrides[entry.first->second], *o)) {
+                throw std::runtime_error(format("conflicting duplicate metadata override: %s", o->key));
+            }
+        }
+        unique_overrides.push_back({});
+        kv_overrides = unique_overrides.data();
+    }
+
+    std::vector<int> prune_list;
+    if (params->prune_layers) {
+        for (const int32_t * p = params->prune_layers; * p != -1; ++p) {
+            prune_list.push_back(* p);
+        }
+        std::sort(prune_list.begin(), prune_list.end());
+        prune_list.erase(std::unique(prune_list.begin(), prune_list.end()), prune_list.end());
+    }
+
     std::vector<std::string> splits = {};
     llama_model_loader ml(/*metadata*/ nullptr, /*set_tensor_data*/ nullptr, /*set_tensor_data_ud*/ nullptr,
         fname_inp, splits, /*file*/ nullptr, /*load_mode*/ load_mode, /*check_tensors*/ true, /*no_alloc*/ false, /*load_mtp*/ true, kv_overrides, nullptr);
+
+    const LLM_KV unknown_kv(LLM_ARCH_UNKNOWN);
+    const int64_t arch_id = gguf_find_key(ml.metadata, unknown_kv(LLM_KV_GENERAL_ARCHITECTURE).c_str());
+    const llm_arch input_arch = (arch_id >= 0 && gguf_get_kv_type(ml.metadata, arch_id) == GGUF_TYPE_STRING)
+        ? llm_arch_from_string(gguf_get_val_str(ml.metadata, arch_id))
+        : LLM_ARCH_UNKNOWN;
+    const bool arch_supports_value_residual = (input_arch == LLM_ARCH_QWEN3 || input_arch == LLM_ARCH_GLM4_MOE);
+    const LLM_KV arch_kv(arch_supports_value_residual ? input_arch : LLM_ARCH_QWEN3);
+    const std::string value_residual_key = arch_kv(LLM_KV_ATTENTION_VALUE_RESIDUAL);
+    const int64_t value_residual_id = arch_supports_value_residual
+        ? gguf_find_key(ml.metadata, value_residual_key.c_str())
+        : -1;
+    const bool input_value_residual = arch_supports_value_residual && value_residual_id >= 0 &&
+        gguf_get_kv_type(ml.metadata, value_residual_id) == GGUF_TYPE_BOOL &&
+        gguf_get_val_bool(ml.metadata, value_residual_id);
+    if (input_value_residual) {
+        for (const auto & key : { value_residual_key, arch_kv(LLM_KV_BLOCK_COUNT) }) {
+            if (override_indices.count(key)) {
+                throw std::runtime_error(format("cannot override %s on a value_residual model", key.c_str()));
+            }
+        }
+    }
+
     ml.init_mappings(false); // no prefetching
 
     auto mparams = llama_model_default_params();
@@ -3438,6 +3498,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
     model->load_hparams(ml);
     model->load_stats  (ml);
+
+    if (!prune_list.empty() && (input_value_residual || model->hparams.attn_value_residual)) {
+        throw std::runtime_error("cannot prune layers of a value_residual model");
+    }
 
     quantize_state_impl qs(*model, params);
 
@@ -3502,11 +3566,6 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     const size_t align = GGUF_DEFAULT_ALIGNMENT;
     gguf_context_ptr ctx_out { gguf_init_empty() };
 
-    std::vector<int> prune_list = {};
-    if (params->prune_layers) {
-        for (const int32_t * p = params->prune_layers; * p != -1; p++) { prune_list.push_back(* p); }
-    }
-
     // copy the KV pairs from the input file
     gguf_set_kv     (ctx_out.get(), ml.metadata);
     gguf_set_val_u32(ctx_out.get(), ml.llm_kv(LLM_KV_GENERAL_QUANTIZATION_VERSION).c_str(), GGML_QNT_VERSION);
@@ -3517,8 +3576,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_COUNT).c_str());
     gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str());
 
-    if (params->kv_overrides) {
-        for (const llama_model_kv_override * kvo = params->kv_overrides; kvo->key[0] != 0; ++kvo) {
+    if (kv_overrides) {
+        for (const llama_model_kv_override * kvo = kv_overrides; kvo->key[0] != 0; ++kvo) {
             if (kvo->tag == LLAMA_KV_OVERRIDE_TYPE_FLOAT) {
                 gguf_set_val_f32(ctx_out.get(), kvo->key, kvo->val_f64);
             } else if (kvo->tag == LLAMA_KV_OVERRIDE_TYPE_INT) {

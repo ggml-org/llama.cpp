@@ -956,6 +956,13 @@ const llama_model_loader::llama_tensor_weight & llama_model_loader::require_weig
     return *weight;
 }
 
+bool llama_model_loader::has_tensor(const char * name) const {
+    if (files.empty()) {
+        return gguf_find_tensor(metadata, name) >= 0;
+    }
+    return get_weight(name) != nullptr;
+}
+
 struct ggml_tensor * llama_model_loader::get_tensor_meta(const char * name) const {
     const auto * weight = get_weight(name);
     if (!weight) {

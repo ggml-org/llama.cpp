@@ -1087,7 +1087,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     tensor_config tc = get_tensor_config();
     split_state.axis = tc.axis;
     if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
-        const int64_t blck_size = ggml_blck_size(tc.tensor_axis_0->type);
+        int64_t blck_size = ggml_blck_size(tc.tensor_axis_0->type);
+        if (hparams.attn_value_residual && tc.il < ud->model->layers.size() && tc.tensor_axis_0 == ud->model->layers[tc.il].wo) {
+            // The value residual adds the same KV heads across layers, including when output weights use different quant types.
+            tc.rotation = 0;
+            for (const llama_layer & layer : ud->model->layers) {
+                if (layer.wo) {
+                    blck_size = std::lcm(blck_size, ggml_blck_size(layer.wo->type));
+                }
+            }
+        }
         const float * tensor_split = ud->model->tensor_split();
         std::vector<float> tensor_split_scan;
         tensor_split_scan.reserve(ud->n_devices);
@@ -2223,6 +2232,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     for (auto & [ctx, bufs] : ctx_bufs) {
         if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
+        }
+    }
+
+    if ((arch == LLM_ARCH_QWEN3 || arch == LLM_ARCH_GLM4_MOE) && hparams.attn_value_residual) {
+        for (uint32_t i = 1; i < hparams.n_layer(); ++i) {
+            const auto * tensor = layers[i].attn_v_residual;
+            float value;
+            ggml_backend_tensor_get(tensor, &value, 0, sizeof(value));
+            if (!std::isfinite(value)) {
+                throw std::runtime_error(format("tensor '%s' must be finite", ggml_get_name(tensor)));
+            }
         }
     }
 
@@ -3905,13 +3925,15 @@ void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
     }
 
     layer.wqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", bid), {n_embd_, n_embd_qkv}, TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+    // Virtual models synthesize optional projections. Residual attention requires a bias-free V.
+    const int v_bias_flags = TENSOR_NOT_REQUIRED | (hparams.attn_value_residual ? TENSOR_SKIP_IF_VIRTUAL : 0);
     if (layer.wqkv) {
         layer.wqkv_b = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "bias", bid), {n_embd_qkv}, TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
         // Fused weights may coexist with separate Q/K/V biases in legacy or custom GGUFs.
         if (!layer.wqkv_b) {
             layer.wq_b = create_tensor(tn(LLM_TENSOR_ATTN_Q, "bias", bid), {n_embd_q_}, TENSOR_NOT_REQUIRED);
             layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K, "bias", bid), {n_embd_k_}, TENSOR_NOT_REQUIRED);
-            layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V, "bias", bid), {n_embd_v_}, TENSOR_NOT_REQUIRED);
+            layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V, "bias", bid), {n_embd_v_}, v_bias_flags);
         }
     } else {
         layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", bid), {n_embd_, n_embd_q_}, flags);
@@ -3919,7 +3941,7 @@ void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
         layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", bid), {n_embd_, n_embd_v_}, flags);
         layer.wq_b = create_tensor(tn(LLM_TENSOR_ATTN_Q, "bias", bid), {n_embd_q_}, TENSOR_NOT_REQUIRED);
         layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K, "bias", bid), {n_embd_k_}, TENSOR_NOT_REQUIRED);
-        layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V, "bias", bid), {n_embd_v_}, TENSOR_NOT_REQUIRED);
+        layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V, "bias", bid), {n_embd_v_}, v_bias_flags);
     }
 }
 

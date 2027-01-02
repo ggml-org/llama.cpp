@@ -236,6 +236,8 @@ struct llama_model_loader {
 
     const llama_tensor_weight & require_weight(const char * name) const;
 
+    bool has_tensor(const char * name) const;
+
     struct ggml_tensor * get_tensor_meta(const char * name) const;
 
     struct ggml_tensor * require_tensor_meta(const std::string & name) const;
