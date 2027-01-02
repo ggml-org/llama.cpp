@@ -36,7 +36,7 @@ struct mul_mm_dequant<half, block_f8_e4m3, nl, dequantize_func, T0, T1> {
 template<
     typename S0, typename S1,
     typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &),
-    typename T0, typename T1>
+    typename T0, typename T1, short NR1 = 32>
 kernel void kernel_mul_mm(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * src0,
@@ -55,18 +55,21 @@ kernel void kernel_mul_mm(
     using T1_2x4 = typename value_type_2x4<T1>::type;
 
     constexpr int NR0 = 64;
-    constexpr int NR1 = 32;
+    static_assert(NR1 == 32 || NR1 == 64, "NR1 must be 32 or 64");
 
-    constexpr int NK  = 32;
-    constexpr int NL0 = NK/16;
-    constexpr int NL1 = NK/8;
+    constexpr int NK      = 32;
+    constexpr int NL0     = NK/16;
+    constexpr int NL1     = NK/8;
+    constexpr int NR1_REP = NR1/32;
+    constexpr int NT1     = NR1/8;
+    constexpr int NMB     = NT1/2; // 8x8 B tiles per simdgroup
 
     threadgroup S0 * sa = (threadgroup S0 *)(shmem);
     threadgroup S1 * sb = (threadgroup S1 *)(shmem + NR0*NK*sizeof(S0));
 
     constexpr bool use_lut = is_same<S0, half>::value && is_same<block_q, block_f8_e4m3>::value;
 
-    const size_t smem_lut = FC_mul_mm_bc_out ? 8192 : (NR0*NK*sizeof(S0) + NR1*NK*sizeof(S1));
+    const size_t smem_lut = FC_mul_mm_bc_out ? NR0*NR1*sizeof(float) : (NR0*NK*sizeof(S0) + NR1*NK*sizeof(S1));
     threadgroup half * lut = (threadgroup half *)(shmem + smem_lut);
 
     if (use_lut) {
@@ -80,13 +83,12 @@ kernel void kernel_mul_mm(
     const int r0 = tgpig.y*NR0;
     const int r1 = tgpig.x*NR1;
 
-    // if this block is of 64x32 shape or smaller
+    // number of valid rows and columns in this tile
     const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
     const short nr1 = (args.ne1 - r1 < NR1) ? (args.ne1 - r1) : NR1;
 
     // a thread shouldn't load data outside of the matrix
     const short lr0 = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1; // 0 .. 63
-    const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1; // 0 .. 31
 
     const short il0 = (tiitg % NL0);
 
@@ -102,22 +104,30 @@ kernel void kernel_mul_mm(
 
     const short iy = 8*(tiitg % NL1);
 
-    device const T1 * y = (device const T1 *)(src1
-        + args.nb13*i13
-        + args.nb12*i12
-        + args.nb11*(r1 + lr1)
-        + args.nb10*iy);
+    device const T1 * y[NR1_REP];
+    FOR_UNROLL (short r = 0; r < NR1_REP; r++) {
+        const short col = tiitg/NL1 + 32*r;
+        const short lr1 = col < nr1 ? col : nr1 - 1;
+
+        y[r] = (device const T1 *)(src1
+            + args.nb13*i13
+            + args.nb12*i12
+            + args.nb11*(r1 + lr1)
+            + args.nb10*iy);
+    }
 
     S0_8x8 ma[4];
-    S1_8x8 mb[2];
+    S1_8x8 mb[NMB];
 
-    simdgroup_float8x8 mc[8];
+    simdgroup_float8x8 mc[4*NMB];
 
-    for (short i = 0; i < 8; i++){
+    for (short i = 0; i < 4*NMB; i++) {
         mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
     }
 
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+        S1_2x4 temp_b[NR1_REP];
+
         // load data and store to threadgroup memory
         if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -140,6 +150,12 @@ kernel void kernel_mul_mm(
             S0_4x4 temp_a;
             mul_mm_dequant<S0, block_q, nl, dequantize_func, T0, T1>::apply(x, il, temp_a, lut);
 
+            if (NR1 == 64 && !FC_mul_mm_bc_inp) {
+                FOR_UNROLL (short r = 0; r < NR1_REP; r++) {
+                    temp_b[r] = (S1_2x4)(*((device T1_2x4 *) y[r]));
+                }
+            }
+
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             FOR_UNROLL (short i = 0; i < 16; i++) {
@@ -160,66 +176,62 @@ kernel void kernel_mul_mm(
             }
         }
 
-        if (FC_mul_mm_bc_inp) {
-            for (short i = 0; i < 8; ++i) {
-                const short sx = (tiitg%NL1);
-                const short sy = (tiitg/NL1)/8;
-
-                const short lx = i;
-                const short ly = (tiitg/NL1)%8;
-              //const short lx = (tiitg/NL1)%8;
-              //const short ly = i;
-
-                const short ib = 4*sx + sy;
-
-                *(sb + 64*ib + 8*ly + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
-            }
-        } else {
+        FOR_UNROLL (short r = 0; r < NR1_REP; r++) {
             const short sx = (tiitg%NL1);
-            const short sy = (tiitg/NL1)/8;
-
-          //const short dx = sx;
-          //const short dy = sy;
-
+            const short sy = (tiitg/NL1)/8 + 4*r; // 4 eight-column strips per 32-column half
             const short ly = (tiitg/NL1)%8;
+            const short ib = NT1*sx + sy;
 
-            const short ib = 4*sx + sy;
+            if (FC_mul_mm_bc_inp) {
+                for (short i = 0; i < 8; ++i) {
+                    *(sb + 64*ib + 8*ly + i) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y[r] + i) : 0;
+                }
+            } else if (NR1 == 64) {
+                *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = temp_b[r];
+            } else {
+                *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y[r]));
+            }
 
-            *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y));
+            y[r] += NK;
         }
 
         il = (il + 2 < nl) ? il + 2 : il % 2;
         x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
 
-        y += NK;
-
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // load matrices from threadgroup memory and conduct outer products
         threadgroup const S0 * lsma = (sa + 4*64*(sgitg%2));
-        threadgroup const S1 * lsmb = (sb + 2*64*(sgitg/2));
+        threadgroup const S1 * lsmb = (sb + NMB*64*(sgitg/2));
 
+        // keep the original simdgroup barriers for the 32-column tile
         FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
-            simdgroup_barrier(mem_flags::mem_none);
+            if (NR1 == 32) {
+                simdgroup_barrier(mem_flags::mem_none);
+            }
 
             FOR_UNROLL (short i = 0; i < 4; i++) {
                 simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
             }
 
-            simdgroup_barrier(mem_flags::mem_none);
+            if (NR1 == 32) {
+                simdgroup_barrier(mem_flags::mem_none);
+            }
 
-            FOR_UNROLL (short i = 0; i < 2; i++) {
+            FOR_UNROLL (short i = 0; i < NMB; i++) {
                 simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
             }
 
-            simdgroup_barrier(mem_flags::mem_none);
+            if (NR1 == 32) {
+                simdgroup_barrier(mem_flags::mem_none);
+            }
 
-            FOR_UNROLL (short i = 0; i < 8; i++){
+            FOR_UNROLL (short i = 0; i < 4*NMB; i++) {
                 simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
             }
 
             lsma += 8*64;
-            lsmb += 4*64;
+            lsmb += NT1*64;
         }
     }
 
@@ -227,25 +239,25 @@ kernel void kernel_mul_mm(
         // if no bounds checks on the output are needed, we can directly write to device memory
         device float * C = (device float *) dst +
             (r0 + 32*(sgitg &  1)) + \
-            (uint64_t) (r1 + 16*(sgitg >> 1))*args.ne0 + (uint64_t) im*args.ne1*args.ne0;
+            (uint64_t) (r1 + (NR1/2)*(sgitg >> 1))*args.ne0 + (uint64_t) im*args.ne1*args.ne0;
 
-        for (short i = 0; i < 8; i++) {
+        for (short i = 0; i < 4*NMB; i++) {
             simdgroup_store(mc[i], C + 8*(i%4) + (uint64_t) 8*args.ne0*(i/4), args.ne0, 0, false);
         }
     } else {
-        // block is smaller than 64x32, we should avoid writing data outside of the matrix
+        // stage a partial tile and copy only the valid elements
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
+        threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + ((NR1/2)*(sgitg >> 1))*NR0;
 
-        for (short i = 0; i < 8; i++) {
+        for (short i = 0; i < 4*NMB; i++) {
             simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (sgitg == 0) {
-            for (int j = tiitg; j < nr1; j += NR1) {
+            for (int j = tiitg; j < nr1; j += N_SIMDWIDTH) {
                 device float  * D  = (device float  *) dst + r0 + (uint64_t) (r1 + j)*args.ne0 + (uint64_t) im*args.ne1*args.ne0;
                 device float4 * D4 = (device float4 *) D;
 
@@ -822,6 +834,15 @@ template [[host_name("kernel_mul_mm_iq4_nl_f16")]]  kernel mul_mm_t kernel_mul_m
 template [[host_name("kernel_mul_mm_iq4_xs_f16")]]  kernel mul_mm_t kernel_mul_mm<half, half, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, half>;
 template [[host_name("kernel_mul_mm_tq2_0_f16")]]   kernel mul_mm_t kernel_mul_mm<half, half, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, half>;
 template [[host_name("kernel_mul_mm_tq1_0_f16")]]   kernel mul_mm_t kernel_mul_mm<half, half, block_tq1_0,   QK_NL, dequantize_tq1_0,   float, half>;
+
+template [[host_name("kernel_mul_mm_q4_0_f32_nr1_64")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_q4_0,    2,     dequantize_q4_0,    float, float, 64>;
+template [[host_name("kernel_mul_mm_q8_0_f32_nr1_64")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_q8_0,    2,     dequantize_q8_0,    float, float, 64>;
+template [[host_name("kernel_mul_mm_mxfp4_f32_nr1_64")]]   kernel mul_mm_t kernel_mul_mm<half, half, block_mxfp4,   2,     dequantize_mxfp4,   float, float, 64>;
+template [[host_name("kernel_mul_mm_q4_K_f32_nr1_64")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_q4_K,    QK_NL, dequantize_q4_K,    float, float, 64>;
+template [[host_name("kernel_mul_mm_q5_K_f32_nr1_64")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_q5_K,    QK_NL, dequantize_q5_K,    float, float, 64>;
+template [[host_name("kernel_mul_mm_q6_K_f32_nr1_64")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_q6_K,    QK_NL, dequantize_q6_K,    float, float, 64>;
+template [[host_name("kernel_mul_mm_iq4_nl_f32_nr1_64")]]  kernel mul_mm_t kernel_mul_mm<half, half, block_iq4_nl,  2,     dequantize_iq4_nl,  float, float, 64>;
+template [[host_name("kernel_mul_mm_iq4_xs_f32_nr1_64")]]  kernel mul_mm_t kernel_mul_mm<half, half, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, float, 64>;
 
 //
 // indirect matrix-matrix multiplication
