@@ -204,9 +204,10 @@ struct vk_moe_vec_key {
     int32_t glu;        // >= 0 for MOE_GATE_UP
     bool bias;
     uint32_t ksplit;    // subgroups that split K for the same rows (MOE_GATE_UP)
+    bool int8;          // the activations are quantized to q8_1
 
     bool operator<(const vk_moe_vec_key & o) const {
-        return std::tie(type, b_type, d_type, K, sum_slots, glu, bias, ksplit) < std::tie(o.type, o.b_type, o.d_type, o.K, o.sum_slots, o.glu, o.bias, o.ksplit);
+        return std::tie(type, b_type, d_type, K, sum_slots, glu, bias, ksplit, int8) < std::tie(o.type, o.b_type, o.d_type, o.K, o.sum_slots, o.glu, o.bias, o.ksplit, o.int8);
     }
 };
 
