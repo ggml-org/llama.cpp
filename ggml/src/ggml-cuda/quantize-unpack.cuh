@@ -141,6 +141,33 @@ static __device__ __forceinline__ int ggml_cuda_tq_load_u32(
     return ggml_cuda_tq_funnelshift_r(p0, p1, odd);
 }
 
+// Load a 17-byte MXFP4 block (1-byte E8M0 scale + 16-byte qs) via five 4-byte-aligned reads.
+static __device__ __forceinline__ void ggml_cuda_load_mxfp4_block(
+    const block_mxfp4 * bq4, int (&qs)[4], uint8_t & e) {
+    const uint8_t  * b   = (const uint8_t *) bq4;
+    const uint32_t   rem = (uintptr_t) b & 3;
+    const uint32_t * pw  = (const uint32_t *) (b - rem);
+    // pw[0] contains b[0] and pw[4] contains b[16]; ggml CUDA buffers are 128-byte aligned and 4-byte padded, so all 5 reads stay in bounds.
+    const uint32_t   w0  = __ldg(pw + 0);
+    const uint32_t   w1  = __ldg(pw + 1);
+    const uint32_t   w2  = __ldg(pw + 2);
+    const uint32_t   w3  = __ldg(pw + 3);
+    const uint32_t   w4  = __ldg(pw + 4);
+    e = (w0 >> (8 * rem)) & 0xFF;
+    const uint32_t shift = 8 * (rem + 1);
+#if defined(GGML_USE_MUSA)
+    qs[0] = (int) (shift == 32 ? w1 : ((w0 >> shift) | (w1 << (32 - shift))));
+    qs[1] = (int) (shift == 32 ? w2 : ((w1 >> shift) | (w2 << (32 - shift))));
+    qs[2] = (int) (shift == 32 ? w3 : ((w2 >> shift) | (w3 << (32 - shift))));
+    qs[3] = (int) (shift == 32 ? w4 : ((w3 >> shift) | (w4 << (32 - shift))));
+#else
+    qs[0] = (int) __funnelshift_rc(w0, w1, shift);
+    qs[1] = (int) __funnelshift_rc(w1, w2, shift);
+    qs[2] = (int) __funnelshift_rc(w2, w3, shift);
+    qs[3] = (int) __funnelshift_rc(w3, w4, shift);
+#endif // defined(GGML_USE_MUSA)
+}
+
 static __device__ __forceinline__ int ggml_cuda_tq2_0_unpack4(const uint32_t q, const int shift) {
     const uint32_t indices = (q >> shift) & 0x03030303;
 #ifdef GGML_USE_HIP

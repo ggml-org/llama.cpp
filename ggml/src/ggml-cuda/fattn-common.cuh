@@ -23,6 +23,14 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+// With similar KQ values the sum of the softmax weights grows with the number of KV cells and the FP16 VKQ accumulators can overflow.
+// Above this sum the KQ maximum is raised by log(2), which halves the accumulators and the sum. The normalized result does not change.
+#define FATTN_KQ_SUM_LIMIT 2.0f
+
+static __device__ __forceinline__ float fattn_limit_KQ_sum(const float KQ_max, const float KQ_sum) {
+    return KQ_sum > FATTN_KQ_SUM_LIMIT ? KQ_max + 0.69314718f : KQ_max;
+}
+
 struct fattn_bias_indexed {
     const float   * bias;
     const int32_t * bias_idxs;

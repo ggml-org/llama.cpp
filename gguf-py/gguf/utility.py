@@ -6,6 +6,7 @@ from typing import Literal
 
 import os
 import json
+import time
 import numpy as np
 
 
@@ -84,7 +85,6 @@ class RemoteTensor:
     url: str
 
     def data(self) -> bytearray:
-        # TODO: handle request errors (maybe with limited retries?)
         # NOTE: using a bytearray, otherwise PyTorch complains the buffer is not writeable
         data = bytearray(SafetensorRemote.get_data_by_range(url=self.url, start=self.offset_start, size=self.size))
         return data
@@ -233,11 +233,27 @@ class SafetensorRemote:
         headers = cls._get_request_headers()
         if size > -1:
             headers["Range"] = f"bytes={start}-{start + size}"
-        response = requests.get(url, allow_redirects=True, headers=headers)
-        response.raise_for_status()
 
-        # Get raw byte data
-        return response.content[slice(size if size > -1 else None)]
+        retries = 0
+        max_retries = 2
+        while True:
+            try:
+                response = requests.get(url, allow_redirects=True, headers=headers, timeout=60)
+                response.raise_for_status()
+                return response.content[slice(size if size > -1 else None)]
+            except requests.RequestException as e:
+                retryable = isinstance(e, (
+                    requests.ConnectionError,
+                    requests.Timeout,
+                    requests.exceptions.ChunkedEncodingError,
+                ))
+                if isinstance(e, requests.HTTPError):
+                    status_code = e.response.status_code if e.response is not None else None
+                    retryable = status_code in (408, 429, 500, 502, 503, 504)
+                if not retryable or retries >= max_retries:
+                    raise
+                time.sleep(0.5 * (2 ** retries))
+                retries += 1
 
     @classmethod
     def check_file_exist(cls, url: str) -> bool:

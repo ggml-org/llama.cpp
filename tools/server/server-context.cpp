@@ -1424,6 +1424,13 @@ private:
             }
         }
 
+        // the prompt cache grows up to --cache-ram after the load, --moe-cache-fit leaves this RAM free
+        // without a limit it is counted with the default one
+        if (params_base.moe_cache_fit) {
+            const int32_t cache_ram_mib = params_base.cache_ram_mib < 0 ? common_params().cache_ram_mib : params_base.cache_ram_mib;
+            params_base.moe_cache_fit_ram = (size_t) cache_ram_mib*1024*1024;
+        }
+
         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
         // it is created with the target context as its ctx_other below (common_speculative_init_from_params)
         params_base.speculative.draft.ctx_paired = true;
@@ -1460,6 +1467,7 @@ private:
         try {
             decision.init(model_tgt);
             decision.n_spans_max = llama_n_spans_max(ctx_tgt);
+            decision.causal_attn = llama_get_causal_attn(ctx_tgt);
         } catch (const std::exception & e) {
             SRV_ERR("failed to init decision model: %s\n", e.what());
             return false;
@@ -2270,6 +2278,7 @@ private:
 
         slot.prompt.n_system = -1;
         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
+        slot.prompt.last_user_end = task.params.message_spans.last_user_message_end();
         for (const auto & span : task.params.message_spans.spans) {
             if (span.role == COMMON_CHAT_ROLE_USER) {
                 slot.prompt.n_system = (int32_t) span.pos;
@@ -6892,8 +6901,8 @@ void server_routes::init_routes() {
     // same with handle_chat_completions, but without inference part
     this->post_apply_template = [this](const server_http_req & req) {
         auto res = create_response();
-        std::vector<raw_buffer> files; // dummy, unused
-        common_chat_session session;   // dummy, unused
+        std::vector<raw_buffer> files;
+        common_chat_session session;
         json body = json::parse(req.body);
         json data = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -6901,6 +6910,12 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        // /completion uses the server marker, while chat uses a fresh marker for each request.
+        if (!files.empty()) {
+            std::string prompt = data.at("prompt");
+            string_replace_all(prompt, session.media_marker(), get_media_marker());
+            data.at("prompt") = std::move(prompt);
+        }
         res->ok({{ "prompt", std::move(data.at("prompt")) }});
         return res;
     };

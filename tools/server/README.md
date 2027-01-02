@@ -375,7 +375,7 @@ llama-server -m model.gguf --cache-disk /path/to/cache --cache-disk-max-size 327
 
 Notes:
 
-- The files hold the prompt tokens as they are, so anyone who can read the directory can read the prompts.
+- The files hold the prompt tokens as they are, so anyone who can read them can read the prompts. On Linux and macOS, only the user who runs the server can read a new file, so servers that share the directory must run as the same user. On Windows, the files get the permissions of the directory.
 - While a large state is written or read, the other requests wait.
 - A new file needs enough free space for the whole state. The cache can temporarily exceed `--cache-disk-max-size` by one file because the server removes old files only after the new file is in place.
 - Several servers can share the directory, for example the models of a router, and `--cache-disk-max-size` then applies to all of them together. They take turns: while one reads or writes a file, the others wait.
@@ -571,7 +571,7 @@ Multiple prompts are also supported. In this case, the completion result will be
   - Strings, JSON objects, and sequences of tokens: `["string1", [12, 34, 56], { "prompt_string": "string", "multimodal_data": ["base64"]}]`
   - Mixed types: `[[12, 34, "string", 56, 78], [12, 34, 56], "string", { "prompt_string": "string" }]`
 
-Note for `multimodal_data` in JSON object prompts. This should be an array of strings, containing base64 encoded multimodal data such as images and audio. There must be an identical number of MTMD media markers in the string prompt element which act as placeholders for the data provided to this parameter. The multimodal data files will be substituted in order. The marker string (e.g. `<__media__>`) can be found by calling `mtmd_default_marker()` defined in [the MTMD C API](https://github.com/ggml-org/llama.cpp/blob/5fd160bbd9d70b94b5b11b0001fd7f477005e4a0/tools/mtmd/mtmd.h#L87). A client *must not* specify this field unless the server has the multimodal capability. Clients should check `/models` or `/v1/models` for the `multimodal` capability before a multimodal request.
+For multimodal prompts, set `multimodal_data` to an array of base64-encoded files in prompt order. Each file needs one media marker in `prompt_string`. Use the prompt returned by `/apply-template` on the same server, or get the marker from the `media_marker` field of `/props`. A client *must not* specify this field unless the server has the multimodal capability. Clients should check `/models` or `/v1/models` for the `multimodal` capability before a multimodal request.
 
 `temperature`: Adjust the randomness of the generated text. Default: `0.8`
 
@@ -2747,7 +2747,8 @@ For systemd or launchd, use `llama service run` to keep the router in the foregr
   - New arguments replace the entire previous set. Include any authentication options you want to keep.
 - **Start models with `llama serve`, not `llama service start`.**
   - Specify a model with `-m`, `-hf`, `-mu` or `-dr`. The command fails if a model with the same name is already running.
-  - Without a model, or when `-hf` points to a preset repo, `llama serve` runs a separate foreground router.
+  - Without a model, or when `-hf` points to a preset repo, `llama serve` runs the service in the foreground, like `llama service run`. Ctrl+C stops it and all its models.
+  - Only one service can run at a time, even on another port. Use `llama-server` for an independent router.
   - `llama-server` never connects to the background service.
 - **An idle model can be evicted.**
   - The router can unload a model to stay within `--models-max` or `--models-memory-margin`.

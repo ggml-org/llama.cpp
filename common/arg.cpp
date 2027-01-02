@@ -734,6 +734,25 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             task.on_done();
         }
     }
+
+    const auto & types = params.speculative.types;
+    if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLY) != types.end()) {
+        if (std::any_of(types.begin(), types.end(), [](common_speculative_type type) {
+                return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLY;
+            }) || params.speculative.draft.probabilistic) {
+            throw std::invalid_argument("draft-dfly requires greedy drafting and a dedicated draft model");
+        }
+        if (!params.speculative.has_dft()) {
+            throw std::invalid_argument("draft-dfly requires -md");
+        }
+        auto & draft = params.speculative.draft;
+        if (!draft.n_max_explicit) {
+            draft.n_max = 5;
+        }
+        if (draft.n_min < 0 || draft.n_min > draft.n_max) {
+            throw std::invalid_argument("draft-dfly requires 0 <= n_min <= n_max");
+        }
+    }
 }
 
 //
@@ -1338,6 +1357,9 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
         if (ctx_arg.params.completion) {
             common_params_print_completion(ctx_arg);
             exit(0);
+        }
+        if (ctx_arg.params.moe_cache_host_size > 0 && ctx_arg.params.moe_cache_size == 0 && !ctx_arg.params.moe_cache_fit) {
+            throw std::invalid_argument("--moe-cache-host-mib requires --moe-cache-mib or --moe-cache-fit");
         }
         params.lr.init();
     } catch (const std::invalid_argument & ex) {
@@ -2880,12 +2902,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--moe-cache-mib"}, "N",
         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
         [](common_params & params, int value) {
-            if (value < 0) {
+            if (value < 0 || (size_t) value > SIZE_MAX/1024/1024) {
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_size = (size_t) value*1024*1024;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+    add_opt(common_arg(
+        {"--moe-cache-host-mib"}, "N",
+        "host RAM tier in MiB between the MoE cache and the model files, for models that do not fit in RAM. use with --moe-cache-mib or --moe-cache-fit, which picks it if not given. split among the GPUs like the cache (default: 0, disabled)",
+        [](common_params & params, int value) {
+            if (value < 0 || (size_t) value > SIZE_MAX/1024/1024) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_host_size = (size_t) value*1024*1024;
+            params.moe_cache_fit_keep.host_size = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_HOST_MIB"));
     add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
@@ -2900,7 +2933,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
         {"--moe-cache-fit"},
-        "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
+        "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --moe-cache-host-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
         [](common_params & params) {
             params.moe_cache_fit = true;
         }
@@ -4397,6 +4430,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(

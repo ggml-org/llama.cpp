@@ -9,8 +9,6 @@ namespace frontend {
 namespace ggml {
 
 class FrontEnd;
-class GgmlDecoder;
-using ov::frontend::ggml::GgmlDecoder;
 
 class InputModel : public ov::frontend::InputModel {
     friend class ::ov::frontend::ggml::FrontEnd;

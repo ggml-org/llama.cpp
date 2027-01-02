@@ -1323,9 +1323,7 @@ common_chat_prompt common_chat_template_direct_apply_impl(
             inp[k] = v;
         }
     }
-    if (inputs.add_generation_prompt) {
-        inp["add_generation_prompt"] = true;
-    }
+    inp["add_generation_prompt"] = inputs.add_generation_prompt;
     if (inp.contains("preserve_reasoning") && inp["preserve_reasoning"].is_boolean()) {
         bool enabled = inp["preserve_reasoning"].get<bool>();
         jinja::caps_apply_preserve_reasoning(ctx, enabled);

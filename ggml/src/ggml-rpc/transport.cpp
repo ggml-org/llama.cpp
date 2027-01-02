@@ -654,6 +654,7 @@ static bool rdma_cm_wait(struct rdma_event_channel * ch, enum rdma_cm_event_type
 // The listening side binds an rdma_cm listener to an ephemeral port and
 // advertises it. The connecting side only checks that its local address has an
 // RDMA device, so it never makes the peer wait for a connection it cannot make.
+// Binding a loopback address succeeds without a device, so check id->verbs too.
 bool socket_t::impl::rdma_cm_probe() {
     rdma.reset();
 
@@ -669,7 +670,8 @@ bool socket_t::impl::rdma_cm_probe() {
         }
         struct rdma_cm_id * id = nullptr;
         bool ok = rdma_create_id(ch, &id, nullptr, RDMA_PS_TCP) == 0 &&
-                  rdma_bind_addr(id, reinterpret_cast<sockaddr *>(&local)) == 0;
+                  rdma_bind_addr(id, reinterpret_cast<sockaddr *>(&local)) == 0 &&
+                  id->verbs != nullptr;
         if (id) {
             rdma_destroy_id(id);
         }
@@ -690,7 +692,8 @@ bool socket_t::impl::rdma_cm_probe() {
     if (rdma_create_id(rdma->cm_ch, &rdma->cm_listen_id, nullptr, RDMA_PS_TCP) != 0) {
         return false;
     }
-    if (rdma_bind_addr(rdma->cm_listen_id, reinterpret_cast<sockaddr *>(&local)) != 0) {
+    if (rdma_bind_addr(rdma->cm_listen_id, reinterpret_cast<sockaddr *>(&local)) != 0 ||
+        rdma->cm_listen_id->verbs == nullptr) {
         return false;
     }
     if (rdma_listen(rdma->cm_listen_id, 1) != 0) {

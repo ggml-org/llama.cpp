@@ -2954,6 +2954,7 @@ if (ne11 < 32) {
 }
 
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 // K split for the generic q4_0/q4_1/q8_0 GEMM on a narrow output: a weight the Adreno layout
 // declines (260 x 8192 hc_*_down_inject in Qwen4) gets few workgroups, each over all of K.
 // Each K chunk runs as one batch of the same kernel into the split-K scratch, then the chunks
@@ -3026,6 +3027,7 @@ static bool ggml_cl_lm_splitk(ggml_backend_opencl_context * backend_ctx, cl_kern
     backend_ctx->enqueue_ndrange_kernel(rk, 1, r_global, r_local, dst);
     return true;
 }
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
 static bool ggml_cl_mm_q4_0_f32(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_LOCALS(int, ne0, src0, ne);
@@ -3079,9 +3081,11 @@ static bool ggml_cl_mm_q4_0_f32(ggml_backend_t backend, const ggml_tensor * src0
     CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2));
     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r3));
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     if (ggml_cl_lm_splitk(backend_ctx, kernel, 4, nth0, ne00, ne01, ne10, ne11, ne02, ne12, ne13, extrad, offsetd, dst)) {
         return true;
     }
+#endif
     // 64 is block tile size BM and BN - change here when BM and BN in the kernel are changed.
     size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, 64)*nth0), (size_t)(CEIL_DIV(ne11, 64)), (size_t)ne12*ne13};
     size_t local_work_size[] = {(size_t)nth0, 1, 1};
@@ -3143,9 +3147,11 @@ static bool ggml_cl_mm_q4_1_f32(ggml_backend_t backend, const ggml_tensor * src0
     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r2));
     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &r3));
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     if (ggml_cl_lm_splitk(backend_ctx, kernel, 5, nth0, ne00, ne01, ne10, ne11, ne02, ne12, ne13, extrad, offsetd, dst)) {
         return true;
     }
+#endif
     // 64 is block tile size BM and BN - change here when BM and BN in the kernel are changed.
     size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, 64)*nth0), (size_t)(CEIL_DIV(ne11, 64)), (size_t)ne12*ne13};
     size_t local_work_size[] = {(size_t)nth0, 1, 1};
@@ -3277,6 +3283,7 @@ static bool ggml_cl_mm_q5_1_f32(ggml_backend_t backend, const ggml_tensor * src0
     return true;
 }
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 // A q8_0 weight the Adreno layout declines for rows not a multiple of 64 (260 x 8192 in Qwen4)
 // runs the generic GEMM. Where the q8_0 coopmat GEMM exists (the 850), rewrite the weight per call
 // into its layout padded to 64 rows, run it into a scratch and copy out without the padding.
@@ -3379,6 +3386,7 @@ static bool ggml_cl_mm_q8_0_flat_coopmat(ggml_backend_opencl_context * backend_c
     }
     return true;
 }
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
 static bool ggml_cl_mm_q8_0_f32(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_LOCALS(int, ne0, src0, ne);
@@ -3405,9 +3413,11 @@ static bool ggml_cl_mm_q8_0_f32(ggml_backend_t backend, const ggml_tensor * src0
     int r2 = ne12/ne02;
     int r3 = ne13/ne03;
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     if (ggml_cl_mm_q8_0_flat_coopmat(backend_ctx, src0, src1, dst, extra0)) {
         return true;
     }
+#endif
 
     cl_kernel kernel = backend_ctx->mul_mat.kernel_mul_mm_q8_0_f32_l4_lm;
     const int nth0 = 128; // calculated as (BM*BN)/(TM*TN)
@@ -3436,9 +3446,11 @@ static bool ggml_cl_mm_q8_0_f32(ggml_backend_t backend, const ggml_tensor * src0
     CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &r2));
     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &r3));
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     if (ggml_cl_lm_splitk(backend_ctx, kernel, 4, nth0, ne00, ne01, ne10, ne11, ne02, ne12, ne13, extrad, offsetd, dst)) {
         return true;
     }
+#endif
     // 64 is block tile size BM and BN - change here when BM and BN in the kernel are changed.
     size_t global_work_size[] = {(size_t)(CEIL_DIV(ne01, 64)*nth0), (size_t)(CEIL_DIV(ne11, 64)), (size_t)ne12*ne13};
     size_t local_work_size[] = {(size_t)nth0, 1, 1};
