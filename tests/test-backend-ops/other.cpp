@@ -2496,6 +2496,20 @@ struct test_argsort : public test_case {
     }
 };
 
+// A fixed sampling draw can pick a different token if the same backend reorders the candidates.
+struct test_top_k_order : public test_top_k {
+    test_top_k_order(bool ties) : test_top_k(GGML_TYPE_F32, {2051, 1, 1, 1}, 50, ties) {}
+
+    bool deterministic(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(name, "Vulkan") == 0;
+    }
+
+    bool same_output(ggml_tensor * t1, ggml_tensor * t2) override {
+        return test_case::same_output(t1, t2);
+    }
+};
+
 // GGML_OP_SUM
 struct test_sum : public test_case {
     const ggml_type type;
@@ -4830,6 +4844,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n, 2, 1, 3}, k, true));
         }
     }
+    test_cases.emplace_back(new test_top_k_order(false));
+    test_cases.emplace_back(new test_top_k_order(true));
+
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
 
