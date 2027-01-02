@@ -62,9 +62,12 @@ static __global__ void lightning_indexer_kernel_mma(
     const char  * q_base = (const char  *)                 Q + i_batch*nbq2 + i_stream*nbq3;
     const float * w_base = (const float *) ((const char *) W + i_batch*nbw1 + i_stream*nbw3);
 
+    using T_MMA  = std::conditional_t<TYPE_K == GGML_TYPE_BF16, nv_bfloat16,  half>;
+    using T_MMA2 = std::conditional_t<TYPE_K == GGML_TYPE_BF16, nv_bfloat162, half2>;
+
     __shared__ float w_shared[N_HEAD];
-    __shared__ half  q_shared[2][HEAD_CHUNK][N_EMBD_PADDED];
-    __shared__ half  k_shared[K_VECS_PER_BLOCK][N_EMBD_PADDED];
+    __shared__ T_MMA q_shared[2][HEAD_CHUNK][N_EMBD_PADDED];
+    __shared__ T_MMA k_shared[K_VECS_PER_BLOCK][N_EMBD_PADDED];
     __shared__ float qk_chunk[HEAD_CHUNK][K_VECS_PADDED];
     __shared__ float score_shared[K_VECS_PER_BLOCK];
 
@@ -76,7 +79,7 @@ static __global__ void lightning_indexer_kernel_mma(
     }
 
     constexpr int N_K_VEC = K_VECS_PER_BLOCK * (N_EMBD / 4);
-    if constexpr (TYPE_K == GGML_TYPE_F16) {
+    if constexpr (TYPE_K == GGML_TYPE_F16 || TYPE_K == GGML_TYPE_BF16) {
         for (int i = tid; i < N_K_VEC; i += THREADS_PER_BLOCK) {
             const int i_k_vec = i / (N_EMBD / 4);
             const int i_embd4 = i % (N_EMBD / 4);
@@ -110,7 +113,10 @@ static __global__ void lightning_indexer_kernel_mma(
         const int i_head  = i / (N_EMBD / 4);
         const int i_embd4 = i % (N_EMBD / 4);
         const float4 q = *(const float4 *) (q_base + i_head*nbq1 + i_embd4*sizeof(float4));
-        const half2 qh[2] = {make_half2(q.x, q.y), make_half2(q.z, q.w)};
+        const T_MMA2 qh[2] = {
+            ggml_cuda_cast<T_MMA2>(make_float2(q.x, q.y)),
+            ggml_cuda_cast<T_MMA2>(make_float2(q.z, q.w)),
+        };
         ggml_cuda_memcpy_1<sizeof(qh)>(&q_shared[0][i_head][i_embd4*4], qh);
     }
 
@@ -137,10 +143,10 @@ static __global__ void lightning_indexer_kernel_mma(
             tile_qk Dqk;
 #pragma unroll
             for (int et = 0; et < N_EMBD_TILES; ++et) {
-                ggml_cuda_mma::tile<MMA_DIM, MMA_DIM/2, half2, input_layout> Aq;
-                ggml_cuda_mma::tile<MMA_DIM, MMA_DIM/2, half2, input_layout> Bk;
-                ggml_cuda_mma::load_generic(Aq, (const half2 *) &q_shared[buf][0][et*MMA_DIM], N_EMBD_PADDED/2);
-                ggml_cuda_mma::load_generic(Bk, (const half2 *) &k_shared[kt*MMA_DIM][et*MMA_DIM], N_EMBD_PADDED/2);
+                ggml_cuda_mma::tile<MMA_DIM, MMA_DIM/2, T_MMA2, input_layout> Aq;
+                ggml_cuda_mma::tile<MMA_DIM, MMA_DIM/2, T_MMA2, input_layout> Bk;
+                ggml_cuda_mma::load_generic(Aq, (const T_MMA2 *) &q_shared[buf][0][et*MMA_DIM], N_EMBD_PADDED/2);
+                ggml_cuda_mma::load_generic(Bk, (const T_MMA2 *) &k_shared[kt*MMA_DIM][et*MMA_DIM], N_EMBD_PADDED/2);
                 ggml_cuda_mma::mma(Dqk, Aq, Bk);
             }
 #pragma unroll
@@ -158,7 +164,10 @@ static __global__ void lightning_indexer_kernel_mma(
             for (int i = tid, j = 0; i < N_Q_CHUNK_VEC; i += THREADS_PER_BLOCK, ++j) {
                 const int i_head  = i / (N_EMBD / 4);
                 const int i_embd4 = i % (N_EMBD / 4);
-                const half2 qh[2] = {make_half2(q_next[j].x, q_next[j].y), make_half2(q_next[j].z, q_next[j].w)};
+                const T_MMA2 qh[2] = {
+                    ggml_cuda_cast<T_MMA2>(make_float2(q_next[j].x, q_next[j].y)),
+                    ggml_cuda_cast<T_MMA2>(make_float2(q_next[j].z, q_next[j].w)),
+                };
                 ggml_cuda_memcpy_1<sizeof(qh)>(&q_shared[nbuf][i_head][i_embd4*4], qh);
             }
         }
@@ -556,8 +565,12 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
 
+    const bool use_mma =
+        (k->type == GGML_TYPE_BF16 && (ampere_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc))) ||
+        (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16 && (turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)));
+
     if (n_embd == 128 && n_head == 64) {
-        if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
+        if (use_mma) {
             constexpr int K_VECS_PER_BLOCK = 32;
             constexpr int WARPS_PER_BLOCK  = 4;
 
@@ -566,6 +579,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             dim3 grid(num_kv_blocks, n_batch, n_stream);
 
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 64, k, GGML_TYPE_F16)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 64, k, GGML_TYPE_BF16)
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 64, k, GGML_TYPE_Q4_0)
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 64, k, GGML_TYPE_Q4_1)
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 64, k, GGML_TYPE_Q5_0)
@@ -595,7 +609,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if (n_embd == 128 && n_head == 32) {
-        if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
+        if (use_mma) {
             constexpr int K_VECS_PER_BLOCK = 32;
             constexpr int WARPS_PER_BLOCK  = 4;
 
@@ -604,6 +618,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             dim3 grid(num_kv_blocks, n_batch, n_stream);
 
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 32, k, GGML_TYPE_F16)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 32, k, GGML_TYPE_BF16)
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 32, k, GGML_TYPE_Q4_0)
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 32, k, GGML_TYPE_Q4_1)
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 32, k, GGML_TYPE_Q5_0)
@@ -633,7 +648,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if (n_embd == 128 && n_head == 16) {
-        if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
+        if (use_mma) {
             constexpr int K_VECS_PER_BLOCK = 32;
             constexpr int WARPS_PER_BLOCK  = 4;
 
@@ -642,6 +657,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             dim3 grid(num_kv_blocks, n_batch, n_stream);
 
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 16, k, GGML_TYPE_F16)
+            LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 16, k, GGML_TYPE_BF16)
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 16, k, GGML_TYPE_Q4_0)
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 16, k, GGML_TYPE_Q4_1)
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 16, k, GGML_TYPE_Q5_0)
