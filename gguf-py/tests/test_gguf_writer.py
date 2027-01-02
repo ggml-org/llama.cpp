@@ -27,9 +27,11 @@ def test_tensor_filter_preserves_data_offsets(tmp_path, use_temp_file):
 
 
 @pytest.mark.parametrize("alignment", [16, 256])
-def test_custom_alignment_in_split_files(tmp_path, alignment):
+@pytest.mark.parametrize("use_temp_file", [False, True])
+@pytest.mark.parametrize("small_first_shard", [False, True])
+def test_custom_alignment_in_split_files(tmp_path, alignment, use_temp_file, small_first_shard):
     path = tmp_path / "split.gguf"
-    writer = GGUFWriter(path, "llama", split_max_tensors=2)
+    writer = GGUFWriter(path, "llama", split_max_tensors=2, use_temp_file=use_temp_file, small_first_shard=small_first_shard)
     writer.add_custom_alignment(alignment)
     data = np.arange(1, 17, dtype=np.float32).reshape(4, 4)
     for i, row in enumerate(data):
@@ -40,6 +42,11 @@ def test_custom_alignment_in_split_files(tmp_path, alignment):
     writer.close()
 
     shards = writer.format_shard_names(path)
+    if small_first_shard:
+        first = GGUFReader(shards[0])
+        assert not first.tensors
+        assert shards[0].stat().st_size == first.data_offset
+        shards = shards[1:]
     assert len(shards) == 2
     for shard, expected in zip(shards, np.split(data, 2)):
         reader = GGUFReader(shard)
