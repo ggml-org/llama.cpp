@@ -132,6 +132,8 @@ class ServerProcess:
     spec_synth_rates: List[float] | None = None
     no_ui: bool | None = None
     jinja: bool | None = None
+    skip_chat_parsing: bool | None = None
+    prefill_assistant: bool | None = None
     reasoning_format: Literal['deepseek', 'none', 'nothink'] | None = None
     reasoning: Literal['on', 'off', 'auto'] | None = None
     chat_template: str | None = None
@@ -331,6 +333,10 @@ class ServerProcess:
             server_args.append("--jinja")
         else:
             server_args.append("--no-jinja")
+        if self.skip_chat_parsing:
+            server_args.append("--skip-chat-parsing")
+        if self.prefill_assistant is False:
+            server_args.append("--no-prefill-assistant")
         if self.reasoning_format is not None:
             server_args.extend(("--reasoning-format", self.reasoning_format))
         if self.reasoning is not None:

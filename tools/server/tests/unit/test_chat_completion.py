@@ -222,6 +222,36 @@ def test_chat_template_continue_final_message_mutual_exclusion():
     assert res.status_code == 400
 
 
+@pytest.mark.parametrize("prefill_assistant,continue_final_message,status_code", [
+    (True,  False, 400),
+    (True,  True,  400),
+    (False, True,  400),
+    (False, False, 200),
+])
+def test_chat_template_assistant_prefill_skip_chat_parsing(prefill_assistant, continue_final_message, status_code):
+    """the pure content parser cannot continue an assistant message, so a prefill must be rejected"""
+    global server
+    server.jinja = True
+    server.skip_chat_parsing = True
+    server.prefill_assistant = prefill_assistant
+    server.chat_template_file = "../../../models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja"
+    server.start()
+    data = {
+        "max_tokens": 8,
+        "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+        ]
+    }
+    if continue_final_message:
+        data["add_generation_prompt"] = False
+        data["continue_final_message"] = True
+    res = server.make_request("POST", "/chat/completions", data=data)
+    assert res.status_code == status_code
+    if status_code == 400:
+        assert "--skip-chat-parsing" in res.body["error"]["message"]
+
+
 def test_apply_chat_template():
     global server
     server.chat_template = "command-r"
