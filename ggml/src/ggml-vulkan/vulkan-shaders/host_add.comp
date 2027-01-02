@@ -1,0 +1,40 @@
+#version 450
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// ggml_internal_host_add: add rows that the function of a ggml_internal_host_call left in host memory, in place,
+// as host_add in ggml-cuda/internal-ops.cu. Workgroups: [rows, chunks of a row]
+// UNIT is vec4 or float: 4 elements per load, the reads of the host memory are bound by their latency
+
+#define BLOCK_SIZE 256
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4)         coherent buffer I32 { int  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = UNIT_SIZE) coherent buffer FXX { UNIT v[]; };
+
+layout(push_constant) uniform parameter {
+    uint64_t ticket; // [1]
+    uint64_t rows;   // [n_rows], 0 if all the rows are added
+    uint64_t host;
+    uint64_t dst;
+    uint     n_unit; // units of a row
+} p;
+
+void main() {
+    const uint k = gl_WorkGroupID.x;
+    const uint i = gl_WorkGroupID.y*BLOCK_SIZE + gl_LocalInvocationID.x;
+
+    if (I32(p.ticket).v[0] == 0 || i >= p.n_unit) {
+        return;
+    }
+    if (p.rows != 0ul && I32(p.rows).v[k] < 0) {
+        return;
+    }
+
+    FXX host = FXX(p.host);
+    FXX dst  = FXX(p.dst);
+    const uint j = k*p.n_unit + i;
+    dst.v[j] = dst.v[j] + host.v[j];
+}
