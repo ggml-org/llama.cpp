@@ -80,11 +80,23 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const float2 v
 
 #if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA))
 #define V_DOT2_F32_F16_AVAILABLE
+#if defined(CDNA2) || defined(CDNA3) || defined(CDNA4)
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_amdgcn_fdot2)
+#define GGML_HIP_USE_FDOT2_BUILTIN
+#endif // __has_builtin(__builtin_amdgcn_fdot2)
+#endif // defined(__has_builtin)
+#endif // defined(CDNA2) || defined(CDNA3) || defined(CDNA4)
 #endif // defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA))
 
 static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v, const half2 u) {
 #ifdef V_DOT2_F32_F16_AVAILABLE
+#ifdef GGML_HIP_USE_FDOT2_BUILTIN
+    // CDNA2/3/4 require compiler wait states after v_dot2 before reading acc; inline asm hides this hazard from the backend.
+    acc = __builtin_amdgcn_fdot2(static_cast<__half2_raw>(v).data, static_cast<__half2_raw>(u).data, acc, false);
+#else
     asm volatile("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(acc) : "v"(v), "v"(u));
+#endif // GGML_HIP_USE_FDOT2_BUILTIN
 #else
 #ifdef FAST_FP16_AVAILABLE
     const float2 tmp = __half22float2(v*u);
