@@ -7,6 +7,7 @@
 #include "amx/amx.h"
 
 #include <cctype>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -374,8 +375,22 @@ static void ggml_backend_cpu_device_get_memory(ggml_backend_dev_t dev, size_t * 
     long page_size = sysconf(_SC_PAGE_SIZE);
     *total = pages * page_size;
 
-    // "free" system memory is ill-defined, for practical purposes assume that all of it is free:
+    // assume all memory is free unless a better estimate is available (Linux: MemAvailable below)
     *free = *total;
+#if defined(__linux__)
+    if (FILE * f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long avail_kb = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &avail_kb) == 1) {
+                const unsigned long long avail_bytes = avail_kb * 1024ULL;
+                *free = avail_bytes < *total ? static_cast<size_t>(avail_bytes) : *total;
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+#endif
 #endif // _WIN32
 
     GGML_UNUSED(dev);
