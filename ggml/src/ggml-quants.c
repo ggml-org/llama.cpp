@@ -83,9 +83,12 @@ void quantize_row_q2_0_ref(const float * GGML_RESTRICT x, block_q2_0 * GGML_REST
             if (a > amax) amax = a;
         }
         const float d = amax;
-        const float id = d > 0.0f ? 1.0f / d : 0.0f;
-
         y[i].d = GGML_FP32_TO_FP16(d);
+        if (y[i].d == 0) {
+            memset(y[i].qs, 0x55, sizeof(y[i].qs));
+            continue;
+        }
+        const float id = 1.0f / d;
 
         // Clear quant bytes
         for (int j = 0; j < qk / 4; ++j) {

@@ -560,6 +560,24 @@ static int test_ptq1_0_roundtrip(bool verbose) {
     return failed || byte_failures != 0;
 }
 
+static int test_q2_0_subnormal(bool verbose) {
+    const int n = ggml_blck_size(GGML_TYPE_Q2_0);
+    const auto * qfns = ggml_get_type_traits(GGML_TYPE_Q2_0);
+    std::vector<float> x(n, std::numeric_limits<float>::denorm_min());
+    std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_Q2_0, n));
+    qfns->from_float_ref(x.data(), q.data(), n);
+
+    const size_t scale_size = sizeof(ggml_fp16_t);
+    const bool scale_failed = !std::all_of(q.begin(), q.begin() + scale_size, [](uint8_t v) { return v == 0; });
+    const bool codes_failed = !std::all_of(q.begin() + scale_size, q.end(), [](uint8_t v) { return v == 0x55; });
+    const bool failed = scale_failed || codes_failed;
+    if (failed || verbose) {
+        printf("q2_0 subnormal zero-scale encoding: %s (scale=%s 0x%02x%02x, codes=%s first=0x%02x)\n",
+                RESULT_STR[failed], RESULT_STR[scale_failed], q[1], q[0], RESULT_STR[codes_failed], q[scale_size]);
+    }
+    return failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -585,6 +603,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_q2_0_subnormal(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);
