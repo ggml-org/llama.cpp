@@ -21,11 +21,15 @@ class ExaoneModel(TextModel):
         super().set_gguf_parameters()
         hparams = self.hparams
 
-        assert (hparams["activation_function"] == "silu")
+        assert self.find_hparam(["activation_function", "hidden_act"]) == "silu"
 
         rotary_factor = self.rope_parameters.get("partial_rotary_factor")
         rotary_factor = rotary_factor if rotary_factor is not None else 1.0
         self.gguf_writer.add_rope_dimension_count(int(rotary_factor * (hparams["hidden_size"] // hparams["num_attention_heads"])))
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        pre = super().get_vocab_base_pre(tokenizer)
+        return "exaone" if pre == "exaone4" else pre
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         if rope_params := self.rope_parameters.get("full_attention", self.rope_parameters):
