@@ -1907,28 +1907,35 @@ static __dpct_inline__ void dequantize_block_iq4_xs_reorder(const void * __restr
     *reinterpret_cast<sycl::vec<dst_t, 4> *>(yb + 16) = hi;
 }
 
-template<typename dst_t>
-static void dequantize_block_mxfp4(const void * __restrict__ vx, dst_t * __restrict__ yy,
-                                   const sycl::nd_item<3> &item_ct1) {
-    // auto                item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    const int64_t       i        = item_ct1.get_group(2);
-    const block_mxfp4 * x = (const block_mxfp4 *) vx + i*(QK_K/QK_MXFP4);
+// same bits as ggml_e8m0_to_fp32_half on the CPU for every x
+static __dpct_inline__ float ggml_sycl_e8m0_to_fp32_half(uint8_t x) {
+    return sycl::bit_cast<float>(x < 2 ? 0x00200000u << x : (uint32_t) (x - 1) << 23);
+}
 
-    const int64_t    tid = item_ct1.get_local_id(2);
-    const int64_t il = tid/8; // 0...3
-    const int64_t ib = tid%8; // 0...7
-    dst_t * y = yy + i*QK_K + 32*ib + 4*il;
-    const uint8_t  * q4 = x[ib].qs + 4*il;
-    const float d = ggml_sycl_e8m0_to_fp32(x[ib].e);
+// four qs bytes per item, all inside one block: two vec<dst_t,4> stores.
+template<typename dst_t>
+static void dequantize_block_mxfp4(const void * __restrict__ vx, dst_t * __restrict__ yy, const sycl::id<1> idx) {
+    const int64_t i  = (int64_t) idx[0];
+    const int64_t ib = i / 4;
+    const int64_t iq = 4 * (i % 4);   // first of four qs bytes in the block
+
+    const block_mxfp4 * x = (const block_mxfp4 *) vx + ib;
+    const float         d = ggml_sycl_e8m0_to_fp32_half(x->e);
+    dst_t *             y = yy + ib * QK_MXFP4 + iq;
+
+    sycl::vec<dst_t, 4> lo, hi;
+#pragma unroll
     for (int j = 0; j < 4; ++j) {
-        y[j+ 0] = d * kvalues_mxfp4[q4[j] & 0xf]*0.5f;
-        y[j+16] = d * kvalues_mxfp4[q4[j] >>  4]*0.5f;
+        lo[j] = d * kvalues_mxfp4[x->qs[iq + j] & 0xf];
+        hi[j] = d * kvalues_mxfp4[x->qs[iq + j] >> 4];
     }
+    *reinterpret_cast<sycl::vec<dst_t, 4> *>(y)                = lo;
+    *reinterpret_cast<sycl::vec<dst_t, 4> *>(y + QK_MXFP4 / 2) = hi;
 }
 
 // Reordered MXFP4 ([qs...][e...], see ggml_sycl_reordered::block_q_t<MXFP4>).
 // four qs bytes per item, all inside one 32-element block: two vec<dst_t,4> stores.
-// same LUT lookups and per-block scale; bit-identical output.
+// same LUT lookups and per-block scale; bit-identical output, except for the invalid e = 255.
 template<typename dst_t>
 static void dequantize_block_mxfp4_reorder_wide(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t k,
                                                 const sycl::id<1> idx) {
