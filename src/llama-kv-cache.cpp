@@ -13,6 +13,8 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#include <thread>
+#include <vector>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -1881,6 +1883,69 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
         seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
+    }
+
+    // Parallel per-token full-row fill. The serial path below reuses each sequence's previous mask
+    // row (copy + small delta), which serializes the tokens of a batch; each token's row is in fact
+    // independent, so it can be filled from scratch on several threads. The per-cell predicate is
+    // identical to the serial path, so the output is byte-for-byte the same. Opt-in: the serial path
+    // stays the default and the reference.
+    static const bool mask_parallel = [] {
+        const char * v = getenv("LLAMA_MASK_PARALLEL");
+        return v != nullptr && atoi(v) != 0;
+    }();
+
+    if (mask_parallel && n_stream == 1 && n_tps >= 256 && !alibi) {
+        // One thread per core. Spawning them costs roughly 0.5 ms per batch, which the n_tps >= 256
+        // gate amortizes (each token then pays on the order of a few microseconds of launch overhead).
+        const int n_threads = (int) std::thread::hardware_concurrency();
+        const int32_t * rows = rows_all; // n_stream == 1
+
+        auto fill_token = [&](uint32_t ii) {
+            const llama_seq_id seq_id = ubatch->seq_id[ii][0];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            const uint32_t iq = args.block_uniform ? seq_first[seq_id] : ii;
+            const llama_pos p1   = ubatch->pos[iq];
+            const llama_pos p1_x = is_2d ? ubatch->pos[iq + ubatch->n_tokens*2] : 0;
+            const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
+            T * dst = data + n_kv*ii;
+
+            for (int64_t jj = 0; jj < n_kv; ++jj) {
+                const int32_t c = (int32_t) jj;
+                const int32_t j = rows ? rows[c] : c;
+                if (j < 0 || cells.is_empty(j)) { dst[c] = mask_drop; continue; }
+                if (!cells.seq_has(j, seq_id))  { dst[c] = mask_drop; continue; }
+                const llama_pos p0 = cells.pos_get(j);
+                if (causal) {
+                    if (p0 > p1) { dst[c] = mask_drop; continue; }
+                    if (is_2d && p0 == p1) {
+                        const auto & p0_ext = cells.ext_get(j);
+                        if (p0_ext.is_2d_gt(p1_x, p1_y)) { dst[c] = mask_drop; continue; }
+                    }
+                }
+                if (swa) {
+                    const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= seq_pos_min[seq_id];
+                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) { dst[c] = mask_drop; continue; }
+                }
+                dst[c] = mask_keep;
+            }
+        };
+
+        if (n_threads > 1) {
+            std::vector<std::thread> threads;
+            threads.reserve(n_threads);
+            for (int t = 0; t < n_threads; ++t) {
+                threads.emplace_back([&, t] {
+                    for (uint32_t ii = t; ii < n_tps; ii += n_threads) {
+                        fill_token(ii);
+                    }
+                });
+            }
+            for (auto & th : threads) th.join();
+        } else {
+            for (uint32_t ii = 0; ii < n_tps; ++ii) fill_token(ii);
+        }
+        return;
     }
 
     for (uint32_t s = 0; s < n_stream; ++s) {
