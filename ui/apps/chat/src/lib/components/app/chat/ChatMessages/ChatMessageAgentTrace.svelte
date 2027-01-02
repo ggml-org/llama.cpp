@@ -4,6 +4,7 @@
 	import { parseExecShellCommandMeta } from './ChatMessage/ChatMessageToolCall/parsers/exec-shell-command';
 	import { setToolCallElapsedContext } from './ChatMessage/ChatMessageToolCall/tool-call-elapsed';
 	import ChatMessageReasoningBlock from './ChatMessageReasoningBlock.svelte';
+	import ChatMessageSkipReasoningButton from './ChatMessageSkipReasoningButton.svelte';
 	import { groupToolCallRuns, isToolCallStep } from '@ggml-org/llama-harness';
 	import {
 		ChatMessageActionCardContinueRequest,
@@ -110,6 +111,13 @@
 	}
 
 	const sections = $derived(deriveAgenticSections(message, toolMessages, [], isStreaming));
+
+	// The skip-reasoning control sits under the block it ends: while the last
+	// section is reasoning still streaming, the reply is live and the button
+	// offers to end the reasoning now.
+	const showSkipReasoning = $derived(
+		isStreaming && sections.at(-1)?.type === AgenticSectionType.REASONING_PENDING
+	);
 
 	// The command the pending call would run, for the permission card: the gate
 	// names the call it is asking about, so an earlier call of the same tool
@@ -312,6 +320,10 @@
 			open={isExpanded(index, section)}
 			{section}
 		/>
+
+		{#if showSkipReasoning && index === sections.length - 1}
+			<ChatMessageSkipReasoningButton {message} />
+		{/if}
 	{:else if section.type === AgenticSectionType.TOOL_CALL || section.type === AgenticSectionType.TOOL_CALL_PENDING || section.type === AgenticSectionType.TOOL_CALL_STREAMING}
 		<ChatMessageToolCallBlock
 			attachments={section.toolResultExtras}
