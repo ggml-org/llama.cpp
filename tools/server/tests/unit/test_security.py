@@ -218,6 +218,28 @@ def test_cors_origins_localhost_blocks_dns_rebinding(host: str, headers: dict, e
     assert res.status_code == expected_status
 
 
+@pytest.mark.parametrize("host,headers,expected_status", [
+    ("{lan_ip}",   {"Origin": "http://{lan_ip}:{port}"}, 200),   # Llama Chat opened via LAN address
+    ("evil.com",   {"Origin": "http://evil.com:{port}"}, 403),   # rebinding to the LAN address, Origin matches Host
+    ("evil.com",   {"Sec-Fetch-Site": "same-origin"}, 403),      # rebinding, same-origin GET has no Origin
+])
+def test_cors_origins_localhost_blocks_dns_rebinding_on_lan(host: str, headers: dict, expected_status: int):
+    global server
+    server.api_key = None
+    server.cors_origins = "localhost"
+    server.server_host = "0.0.0.0"
+    server.start()
+    lan_ip = get_lan_ip(server)
+    if lan_ip is None:
+        pytest.skip("no LAN address reachable from this host")  # ty: ignore[too-many-positional-arguments]
+    port = server.server_port
+    host = host.format(lan_ip=lan_ip)
+    headers = {k: v.format(lan_ip=lan_ip, port=port) for k, v in headers.items()}
+    res = requests.post(server.make_url("/tokenize", host=lan_ip), data='{"content": "hello"}', timeout=DEFAULT_REQUEST_TIMEOUT,
+                        headers={"Content-Type": "text/plain", "Host": f"{host}:{port}", **headers})
+    assert res.status_code == expected_status
+
+
 def test_cors_origins_explicit_list_allows_its_hosts():
     global server
     server.api_key = None
