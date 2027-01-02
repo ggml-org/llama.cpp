@@ -3,6 +3,29 @@ include(ExternalProject)
 set(GGML_VULKAN_SHADERC_SOURCE_DIR "" CACHE PATH "Use a local Shaderc checkout with its third_party dependencies")
 
 function(ggml_vk_add_shaderc)
+    if (GGML_VULKAN_USE_SYSTEM_SHADERC)
+        if (GGML_VULKAN_SHADERC_SOURCE_DIR)
+            message(FATAL_ERROR "GGML_VULKAN_USE_SYSTEM_SHADERC and GGML_VULKAN_SHADERC_SOURCE_DIR are mutually exclusive")
+        endif()
+
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(SHADERC REQUIRED IMPORTED_TARGET GLOBAL shaderc)
+
+        add_library(ggml-vulkan::shaderc INTERFACE IMPORTED GLOBAL)
+        target_link_libraries(ggml-vulkan::shaderc INTERFACE PkgConfig::SHADERC)
+
+        pkg_check_modules(SPIRV_HEADERS QUIET IMPORTED_TARGET GLOBAL SPIRV-Headers)
+        if (TARGET PkgConfig::SPIRV_HEADERS)
+            target_link_libraries(ggml-vulkan::shaderc INTERFACE PkgConfig::SPIRV_HEADERS)
+        endif()
+
+        if (GGML_VULKAN_VALIDATE)
+            pkg_check_modules(SPIRV_TOOLS REQUIRED IMPORTED_TARGET GLOBAL SPIRV-Tools)
+            target_link_libraries(ggml-vulkan::shaderc INTERFACE PkgConfig::SPIRV_TOOLS)
+        endif()
+        return()
+    endif()
+
     set(build_dir "${CMAKE_BINARY_DIR}/vk-shaderc")
 
     # The private configure needs the target toolchain even when the shader metadata generator uses the host toolchain.
