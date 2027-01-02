@@ -661,9 +661,9 @@ private:
         Returns a rule that matches a JSON string that is none of the provided strings
 
         not_strings({"a"})
-            -> ["] ( [a] char+ | [^"a] char* )? ["]
+            -> ["] ( [a] char+ | [^"\\\x7F\x00-\x1Fa] char* )? ["]
         not_strings({"and", "also"})
-            -> ["] ( [a] ([l] ([s] ([o] char+ | [^"o] char*) | [^"s] char*) | [n] ([d] char+ | [^"d] char*) | [^"ln] char*) | [^"a] char* )? ["]
+            -> ["] ( [a] ([l] ([s] ([o] char+ | [^"\\\x7F\x00-\x1Fo] char*) | [^"\\\x7F\x00-\x1Fs] char*) | [n] ([d] char+ | [^"\\\x7F\x00-\x1Fd] char*) | [^"\\\x7F\x00-\x1Fln] char*) | [^"\\\x7F\x00-\x1Fa] char* )? ["]
     */
     std::string _not_strings(const std::vector<std::string> & strings) {
         common_trie trie(strings);
@@ -697,7 +697,8 @@ private:
                 }
             }
             if (!node.children.empty()) {
-                out << " | [^\"" << rejects << "] " << char_rule << "*";
+                // no escapes here, they can spell a rejected char
+                out << " | [^\"\\\\\\x7F\\x00-\\x1F" << rejects << "] " << char_rule << "*";
             }
         };
         visit(0, 0);
