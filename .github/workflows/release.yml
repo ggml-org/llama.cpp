@@ -949,7 +949,8 @@ jobs:
       matrix:
         include:
           - ROCM_VERSION: "10.0.0"
-            gpu_targets: "gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1033;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201"
+            # ggml-hip adds native RDNA 3.5 targets for MMQ and MMVQ.
+            gpu_targets: "gfx10-1-generic;gfx10-3-generic;gfx11-generic;gfx12-generic"
             build: x64
 
     steps:
@@ -1033,7 +1034,7 @@ jobs:
             -DCMAKE_C_FLAGS="-Wno-error=incompatible-pointer-types" `
             -DCMAKE_HIP_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
             -DHIP_PATH="${env:HIP_PATH}" `
-            -DAMDGPU_TARGETS="${{ matrix.gpu_targets }}"
+            -DGPU_TARGETS="${{ matrix.gpu_targets }}"
           cmake --build build --config Release --parallel ${env:NUMBER_OF_PROCESSORS} --target ggml-hip
 
       - name: Verify HIP backend was built
