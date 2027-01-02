@@ -333,7 +333,7 @@ static std::vector<int> parse_int_range(const std::string & s, bool allow_negati
 }
 
 struct cmd_params {
-    std::vector<std::string>         model;
+    std::vector<common_params_model> model;
     std::vector<std::string>         hf_repo;
     std::vector<std::string>         hf_file;
     std::string                      hf_token;
@@ -380,7 +380,7 @@ struct cmd_params {
 };
 
 static const cmd_params cmd_params_defaults = {
-    /* model                */ { "models/7B/ggml-model-q4_0.gguf" },
+    /* model                */ { { "models/7B/ggml-model-q4_0.gguf", "", "", "", "", {} } },
     /* hf_repo              */ {},
     /* hf_file              */ {},
     /* hf_token             */ "",
@@ -449,7 +449,8 @@ static void print_usage(int /* argc */, char ** argv) {
     }
     printf("\n");
     printf("test parameters:\n");
-    printf("  -m, --model <filename>                            (default: %s)\n", join(cmd_params_defaults.model, ",").c_str());
+    printf("  -m, --model <filename>                            (default: %s)\n", cmd_params_defaults.model.front().path.c_str());
+    printf("  --shard, --ple <file,...>                         append GGUF shards to the preceding single -m (repeatable)\n");
     printf("  -hf, -hfr, --hf-repo <user>/<model>[:quant]       Hugging Face model repository; quant is optional, case-insensitive\n");
     printf("                                                    default to Q4_K_M, or falls back to the first file in the repo if Q4_K_M doesn't exist.\n");
     printf("                                                    example: ggml-org/GLM-4.7-Flash-GGUF:Q4_K_M\n");
@@ -491,7 +492,8 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  --repack <0|1>                                    (default: %s)\n", join(cmd_params_defaults.repack, ",").c_str());
     printf("\n");
     printf(
-        "Multiple values can be given for each parameter by separating them with ','\n"
+        "Repeated --shard or --ple values add files to one model. Repeat -m to compare models.\n"
+        "Multiple test values can be given by separating them with ','\n"
         "or by specifying the parameter multiple times. Ranges can be given as\n"
         "'first-last' or 'first-last+step' or 'first-last*mult'.\n");
 }
@@ -500,6 +502,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     cmd_params        params;
     std::string       arg;
     bool              invalid_param = false;
+    bool              can_add_shards = false;
     const std::string arg_prefix    = "--";
     const char        split_delim   = ',';
 
@@ -537,13 +540,30 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 auto p = string_split<std::string>(argv[i], split_delim);
-                params.model.insert(params.model.end(), p.begin(), p.end());
+                can_add_shards = p.size() == 1 && !p.front().empty();
+                for (const auto & path : p) {
+                    params.model.emplace_back();
+                    params.model.back().path = path;
+                }
+            } else if (arg == "--shard" || arg == "--ple") {
+                if (!can_add_shards || ++i >= argc) {
+                    fprintf(stderr, "%s requires a preceding single -m and a list of extra files\n", arg.c_str());
+                    invalid_param = true;
+                    break;
+                }
+                for (const auto & path : common_arg_utils::parse_csv_row(argv[i])) {
+                    if (path.empty()) {
+                        throw std::invalid_argument("empty shard path");
+                    }
+                    params.model.back().shards.push_back(path);
+                }
             } else if (arg == "-hf" || arg == "-hfr" || arg == "--hf-repo") {
                 if (++i >= argc) {
                     invalid_param = true;
                     break;
                 }
                 auto p = string_split<std::string>(argv[i], split_delim);
+                can_add_shards = false;
                 params.hf_repo.insert(params.hf_repo.end(), p.begin(), p.end());
             } else if (arg == "-hff" || arg == "--hf-file") {
                 if (++i >= argc) {
@@ -551,6 +571,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 auto p = string_split<std::string>(argv[i], split_delim);
+                can_add_shards = false;
                 params.hf_file.insert(params.hf_file.end(), p.begin(), p.end());
             } else if (arg == "-hft" || arg == "--hf-token") {
                 if (++i >= argc) {
@@ -1103,7 +1124,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 exit(1);
             }
 
-            params.model.push_back(p.model.path);
+            params.model.push_back(p.model);
         }
     }
 
@@ -1206,7 +1227,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
 }
 
 struct cmd_params_instance {
-    std::string        model;
+    std::vector<std::string> model_paths;
     int                n_prompt;
     int                n_gen;
     int                n_depth;
@@ -1292,7 +1313,8 @@ struct cmd_params_instance {
     }
 
     bool equal_mparams(const cmd_params_instance & other) const {
-        return model == other.model && n_gpu_layers == other.n_gpu_layers && n_cpu_moe == other.n_cpu_moe &&
+        return model_paths == other.model_paths &&
+               n_gpu_layers == other.n_gpu_layers && n_cpu_moe == other.n_cpu_moe &&
                split_mode == other.split_mode &&
                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
@@ -1357,7 +1379,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 continue;
             }
             cmd_params_instance instance = {
-                /* .model                 = */ m,
+                /* .model_paths           = */ m.get_paths(),
                 /* .n_prompt              = */ n_prompt,
                 /* .n_gen                 = */ 0,
                 /* .n_depth               = */ nd,
@@ -1396,7 +1418,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 continue;
             }
             cmd_params_instance instance = {
-                /* .model                 = */ m,
+                /* .model_paths           = */ m.get_paths(),
                 /* .n_prompt              = */ 0,
                 /* .n_gen                 = */ n_gen,
                 /* .n_depth               = */ nd,
@@ -1435,7 +1457,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 continue;
             }
             cmd_params_instance instance = {
-                /* .model                 = */ m,
+                /* .model_paths           = */ m.get_paths(),
                 /* .n_prompt              = */ n_pg.first,
                 /* .n_gen                 = */ n_pg.second,
                 /* .n_depth               = */ nd,
@@ -1474,11 +1496,14 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     return instances;
 }
 
+static std::string escape_json(const std::string & value);
+
 struct test {
     static const std::string build_commit;
     static const int         build_number;
     const std::string        cpu_info;
     const std::string        gpu_info;
+    bool                     has_shards;
     std::string              model_filename;
     std::string              model_type;
     uint64_t                 model_size;
@@ -1519,7 +1544,15 @@ struct test {
         cpu_info(get_cpu_info()),
         gpu_info(get_gpu_info()) {
 
-        model_filename = inst.model;
+        model_filename = inst.model_paths.front();
+        has_shards = inst.model_paths.size() > 1;
+        if (has_shards) {
+            std::vector<std::string> paths;
+            for (const auto & path : inst.model_paths) {
+                paths.push_back("\"" + escape_json(path) + "\"");
+            }
+            model_filename = "[" + join(paths, ",") + "]";
+        }
         char buf[128];
         llama_model_desc(lmodel, buf, sizeof(buf));
         model_type     = buf;
@@ -2079,6 +2112,10 @@ struct markdown_printer : public printer {
             char        buf[128];
             if (field == "model") {
                 value = t.model_type;
+                if (t.has_shards) {
+                    value += " " + t.model_filename;
+                    string_replace_all(value, "|", "\\|");
+                }
             } else if (field == "size") {
                 if (t.model_size < 1024 * 1024 * 1024) {
                     snprintf(buf, sizeof(buf), "%.2f MiB", t.model_size / 1024.0 / 1024.0);
@@ -2166,6 +2203,7 @@ struct sql_printer : public printer {
         fprintf(fout, "VALUES (");
         std::vector<std::string> values = t.get_values();
         for (size_t i = 0; i < values.size(); i++) {
+            string_replace_all(values.at(i), "'", "''");
             fprintf(fout, "'%s'%s", values.at(i).c_str(), i < values.size() - 1 ? ", " : "");
         }
         fprintf(fout, ");\n");
@@ -2365,7 +2403,7 @@ int llama_bench(int argc, char ** argv) {
             uint32_t n_ctx_needed = std::max<uint32_t>(inst.n_prompt + inst.n_gen + inst.n_depth, inst.fit_min_ctx);
             cparams.n_ctx = std::max(cparams.n_ctx, n_ctx_needed);
 
-            common_fit_params({ inst.model }, &mparams, &cparams,
+            common_fit_params(inst.model_paths, &mparams, &cparams,
                 fit_tensor_split.data(),
                 fit_overrides.data(),
                 margins.data(),
@@ -2380,9 +2418,10 @@ int llama_bench(int argc, char ** argv) {
                 llama_model_free(lmodel);
             }
 
-            lmodel = llama_model_load_from_file(inst.model.c_str(), mparams);
+            cstate = {};
+            lmodel = common_model_load(inst.model_paths, mparams);
             if (lmodel == NULL) {
-                fprintf(stderr, "%s: error: failed to load model '%s'\n", __func__, inst.model.c_str());
+                fprintf(stderr, "%s: error: failed to load model '%s'\n", __func__, inst.model_paths.front().c_str());
                 return 1;
             }
             prev_inst = &inst;
@@ -2402,7 +2441,7 @@ int llama_bench(int argc, char ** argv) {
         }
 
         if (ctx == NULL) {
-            fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, inst.model.c_str());
+            fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, inst.model_paths.front().c_str());
             llama_model_free(lmodel);
             return 1;
         }

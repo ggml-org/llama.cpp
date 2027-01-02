@@ -6,10 +6,11 @@ Performance testing tool for llama.cpp.
 
 1. [Syntax](#syntax)
 2. [Examples](#examples)
-    1. [Text generation with different models](#text-generation-with-different-models)
-    2. [Prompt processing with different batch sizes](#prompt-processing-with-different-batch-sizes)
-    3. [Different numbers of threads](#different-numbers-of-threads)
-    4. [Different numbers of layers offloaded to the GPU](#different-numbers-of-layers-offloaded-to-the-gpu)
+    1. [Extra GGUF shards](#extra-gguf-shards)
+    2. [Text generation with different models](#text-generation-with-different-models)
+    3. [Prompt processing with different batch sizes](#prompt-processing-with-different-batch-sizes)
+    4. [Different numbers of threads](#different-numbers-of-threads)
+    5. [Different numbers of layers offloaded to the GPU](#different-numbers-of-layers-offloaded-to-the-gpu)
 3. [Output formats](#output-formats)
     1. [Markdown](#markdown)
     2. [CSV](#csv)
@@ -40,6 +41,7 @@ options:
 
 test parameters:
   -m, --model <filename>                    (default: models/7B/ggml-model-q4_0.gguf)
+  --shard, --ple <file,...>                 append GGUF shards to the preceding single -m (repeatable)
   -hf, -hfr, --hf-repo <user>/<model>[:quant] Hugging Face model repository; quant is optional, case-insensitive
                                             default to Q4_K_M, or falls back to the first file in the repo if Q4_K_M doesn't exist.
                                             example: ggml-org/GLM-4.7-Flash-GGUF:Q4_K_M
@@ -79,7 +81,8 @@ test parameters:
   --no-host <0|1>                           (default: 0)
   --repack <0|1>                            (default: 1)
 
-Multiple values can be given for each parameter by separating them with ','
+Repeated --shard or --ple values add files to one model. Repeat -m to compare models.
+Multiple test values can be given by separating them with ','
 or by specifying the parameter multiple times. Ranges can be given as
 'first-last' or 'first-last+step' or 'first-last*mult'.
 ```
@@ -90,7 +93,7 @@ llama-bench can perform three types of tests:
 - Text generation (tg): generating a sequence of tokens (`-n`)
 - Prompt processing + text generation (pg): processing a prompt followed by generating a sequence of tokens (`-pg`)
 
-With the exception of `-r`, `-o` and `-v`, all options can be specified multiple times to run multiple tests. Each pp and tg test is run with all combinations of the specified options. To specify multiple values for an option, the values can be separated by commas (e.g. `-n 16,32`), or the option can be specified multiple times (e.g. `-n 16 -n 32`).
+Each pp and tg test runs with all combinations of the specified test parameters. Separate values with commas (e.g. `-n 16,32`) or repeat the option (e.g. `-n 16 -n 32`). [Extra GGUF shards](#extra-gguf-shards) belong to one model and do not create additional tests.
 
 Each test is repeated the number of times given by `-r`, and the results are averaged. The results are given in average tokens per second (t/s) and standard deviation. Some output formats (e.g. json) also include the individual results of each repetition.
 
@@ -102,6 +105,19 @@ For a description of the other options, see the [completion example](../completi
 > The measurements with `llama-bench` do not include the times for tokenization and for sampling.
 
 ## Examples
+
+### Extra GGUF shards
+
+Pass `--shard` or its alias `--ple` after a single local `-m` path. Both accept a comma-separated list and can be repeated. Files are added in order and duplicate paths are used once per model. A model list such as `-m a.gguf,b.gguf` or a Hugging Face repository cannot take extra shards.
+
+To load two additional files or compare two embedding tables with the same main file, use the following commands.
+
+```sh
+./llama-bench -m main.gguf --shard part1.gguf,part2.gguf
+./llama-bench -m main.gguf --ple table-a.gguf -m main.gguf --ple table-b.gguf -o json
+```
+
+With explicit extra files, `model_filename` is a string containing a JSON array of paths with the main file first. The Markdown model column also lists those paths. Single files and automatic numbered splits keep the original filename.
 
 ### Text generation with different models
 
