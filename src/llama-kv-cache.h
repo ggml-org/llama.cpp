@@ -168,6 +168,7 @@ public:
 
     // see swa_keep_all
     void set_swa_keep_all(bool value) { swa_keep_all = value; }
+    bool get_swa_keep_all() const { return swa_keep_all; }
 
     //
     // llama_kv_cache specific API

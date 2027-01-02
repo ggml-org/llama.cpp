@@ -10,6 +10,73 @@
 #include <utility>
 
 
+// GET_ROWS + (cast) + LIGHTNING_INDEXER: keys read through a row list
+struct test_lightning_indexer_rows : public test_case {
+    const int64_t nh; // num indexer heads
+    const int64_t kv; // keys per stream
+    const int64_t nb; // batch size
+    const int64_t ns; // num streams
+    const ggml_type type_K;
+    const bool cast;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LIGHTNING_INDEXER_ROWS";
+    }
+
+    std::string vars() override { return VARS_TO_STR6(nh, kv, nb, ns, type_K, cast); }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-6; }
+
+    test_lightning_indexer_rows(int64_t nh, int64_t kv, int64_t nb, int64_t ns, ggml_type type_K, bool cast)
+        : nh(nh), kv(kv), nb(nb), ns(ns), type_K(type_K), cast(cast) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // the index columns [64, 192) of a store with more rows than the streams read
+        ggml_tensor * store = ggml_new_tensor_2d(ctx, type_K, 192, 2*kv*ns + 3);
+        ggml_set_name(store, "store");
+        ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv*ns);
+        ggml_set_name(rows, "rows");
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, nh, nb, ns);
+        ggml_set_name(q, "q");
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
+        ggml_set_name(w, "w");
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, ns);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * k = ggml_view_2d(ctx, store, 128, store->ne[1], store->nb[1], ggml_row_size(type_K, 64));
+        k = ggml_get_rows(ctx, k, rows);
+        if (cast) {
+            k = ggml_cast(ctx, k, type_K);
+        }
+        k = ggml_reshape_4d(ctx, k, 128, 1, kv, ns);
+
+        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "rows") == 0) {
+                // any order, not contiguous
+                std::vector<int32_t> data(t->ne[0]);
+                for (int64_t i = 0; i < t->ne[0]; ++i) {
+                    data[i] = (int32_t) ((i*7919 + 5) % (2*kv*ns + 3));
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (t->view_src == nullptr && t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_ROPE + GGML_OP_VIEW + GGML_OP_SET_ROWS
 struct test_rope_set_rows : public test_case {
     const ggml_type type;
@@ -4425,6 +4492,17 @@ struct test_l2_norm_batch : public test_case {
 #endif
 
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    for (int64_t nh : { 4, 64 }) {
+        for (int64_t nb : { 1, 33 }) {
+            for (auto [kv, ns] : { std::pair{65, 1}, std::pair{1000, 4} }) {
+                test_cases.emplace_back(new test_lightning_indexer_rows(nh, kv, nb, ns, GGML_TYPE_F16,  true));
+                test_cases.emplace_back(new test_lightning_indexer_rows(nh, kv, nb, ns, GGML_TYPE_F16,  false));
+                test_cases.emplace_back(new test_lightning_indexer_rows(nh, kv, nb, ns, GGML_TYPE_F32,  false));
+                test_cases.emplace_back(new test_lightning_indexer_rows(nh, kv, nb, ns, GGML_TYPE_Q8_0, false));
+            }
+        }
+    }
+
 
     // fused relu + sqr (squared ReLU)
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {

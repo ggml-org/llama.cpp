@@ -91,6 +91,7 @@ public:
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
+            seq_list[s] = {};
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
         }
     }
@@ -392,6 +393,21 @@ public:
         return seq_pos[seq_id];
     }
 
+    // same as seq_pos_get(), as an array: only the part after the first change since the last call is updated
+    const std::vector<std::pair<llama_pos, uint32_t>> & seq_pos_get_list(llama_seq_id seq_id) const {
+        const auto & sp = seq_pos_get(seq_id);
+
+        auto & sl = seq_list[seq_id];
+        if (sl.changed != seq_list_cache::NONE) {
+            sl.list.erase(std::lower_bound(sl.list.begin(), sl.list.end(), sl.changed), sl.list.end());
+            sl.list.insert(sl.list.end(), sp.lower_bound(sl.changed), sp.end());
+            sl.changed = seq_list_cache::NONE;
+        }
+        assert(sl.list.size() == sp.size());
+
+        return sl.list;
+    }
+
     // the token of the cell of sequence seq_id at the largest position <= p
     // when several cells share that position, the one with the highest index wins
     // return LLAMA_TOKEN_NULL if the sequence has no cell at or before p
@@ -689,6 +705,16 @@ private:
     //
     std::set<std::pair<llama_pos, uint32_t>> seq_pos[LLAMA_MAX_SEQ];
 
+    // seq_pos[s] as an array, updated by seq_pos_get_list()
+    struct seq_list_cache {
+        static constexpr std::pair<llama_pos, uint32_t> NONE = { std::numeric_limits<llama_pos>::max(), std::numeric_limits<uint32_t>::max() };
+
+        std::vector<std::pair<llama_pos, uint32_t>> list;
+        std::pair<llama_pos, uint32_t> changed = NONE; // the lowest entry added or removed since the last update
+    };
+
+    mutable seq_list_cache seq_list[LLAMA_MAX_SEQ];
+
     // bit i of seq_bits[s] is set if cell i carries sequence s (the transpose of `seq`), used to build the cell lists
     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
     std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
@@ -696,6 +722,8 @@ private:
     // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
 
     void seq_pos_dec(llama_seq_id s, uint32_t i) {
+        seq_list[s].changed = std::min(seq_list[s].changed, { pos[i], i });
+
         const auto n = seq_pos[s].erase({ pos[i], i });
         assert(n == 1);
         GGML_UNUSED(n);
@@ -704,6 +732,8 @@ private:
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
+        seq_list[s].changed = std::min(seq_list[s].changed, { pos[i], i });
+
         seq_pos[s].insert({ pos[i], i });
 
         if (seq_bits[s].empty()) {

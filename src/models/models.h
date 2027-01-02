@@ -1454,24 +1454,53 @@ struct llama_model_deepseek4 : public llama_model_base {
                 int il) const;
 
         ggml_tensor * build_hca_compressed_kv_from_state(
-                ggml_tensor * kv_state,
-                ggml_tensor * score_state,
-                ggml_tensor * state_read_idxs,
-                ggml_tensor * comp_pos,
-                ggml_tensor * norm,
-                int64_t n_embd_head,
-                const char * name,
-                int il) const;
-
-        ggml_tensor * build_overlap_compressed_kv_from_state(
-                ggml_tensor * kv_state,
-                ggml_tensor * score_state,
-                ggml_tensor * state_read_idxs,
+                ggml_tensor * side,
+                ggml_tensor * read_idxs,
+                ggml_tensor * read_mask,
                 ggml_tensor * comp_pos,
                 ggml_tensor * norm,
                 int64_t ratio,
                 int64_t n_embd_head,
                 const char * name,
+                int il) const;
+
+        ggml_tensor * build_overlap_compressed_kv_from_state(
+                ggml_tensor * side,
+                ggml_tensor * read_idxs,
+                ggml_tensor * read_mask,
+                ggml_tensor * comp_pos,
+                ggml_tensor * norm,
+                int64_t ratio,
+                int64_t n_embd_head,
+                const char * name,
+                int il) const;
+
+        // F16 [n_kv, n_tokens]: each token sees the columns [0, n_vis)
+        ggml_tensor * build_n_vis_mask(ggml_tensor * n_vis, int64_t n_kv) const;
+
+        // the mask of the pools [n_kv, n_tokens/n_slices, 1, n_slices], built once per device
+        ggml_tensor * get_comp_mask(const llm_graph_input_dsv4::comp_input & inp, int64_t n_slices, int il) const;
+        mutable std::map<std::pair<ggml_tensor *, ggml_backend_dev_t>, ggml_tensor *> comp_mask_of;
+
+        // the row list of the pools, copied once per device: each view of an input is a separate upload
+        ggml_tensor * get_comp_rows(const llm_graph_input_dsv4::comp_input & inp, int il) const;
+        mutable std::map<std::pair<ggml_tensor *, ggml_backend_dev_t>, ggml_tensor *> comp_rows_of;
+
+        // the mask of the selected pools sel [n_sel, n_tokens], as [n_sel, 1, 1, n_tokens]
+        ggml_tensor * build_sel_mask(const llm_graph_input_dsv4::comp_input & inp, ggml_tensor * sel) const;
+
+        // tokens per part of a chunked indexer or attention
+        static int64_t get_n_chunk(int64_t n_kv, int64_t n_tokens);
+
+        // concatenate the parts along dim 1
+        ggml_tensor * join_parts(std::vector<ggml_tensor *> parts) const;
+
+        // indexer queries [n_embd_idx, n_head_idx, n_tokens] and scaled head weights [n_head_idx, n_tokens]
+        std::pair<ggml_tensor *, ggml_tensor *> build_lid_query(
+                llm_graph_input_dsv4 * inp_dsv4,
+                ggml_tensor * qr,
+                ggml_tensor * cur,
+                ggml_tensor * inp_pos,
                 int il) const;
 
         ggml_tensor * build_lid_top_k(
@@ -1485,6 +1514,28 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * kq_mask,
                 ggml_tensor * top_k,
                 const char * name,
+                int il) const;
+
+        ggml_tensor * build_csa_gather_attention(
+                llm_graph_input_dsv4 * inp_dsv4,
+                llm_graph_input_dsv4_raw * inp_attn,
+                ggml_tensor * q,
+                ggml_tensor * raw_k,
+                ggml_tensor * top_k,
+                ggml_tensor * sinks,
+                float kq_scale,
+                int il) const;
+
+        ggml_tensor * build_csa_chunked_attention(
+                llm_graph_input_dsv4 * inp_dsv4,
+                llm_graph_input_dsv4_raw * inp_attn,
+                ggml_tensor * q,
+                ggml_tensor * raw_k,
+                ggml_tensor * qr,
+                ggml_tensor * cur,
+                ggml_tensor * inp_pos,
+                ggml_tensor * sinks,
+                float kq_scale,
                 int il) const;
 
         ggml_tensor * build_csa_lid_attention(
@@ -1570,6 +1621,8 @@ struct llama_model_xing4_0 : public llama_model_base {
 
 
 struct llama_model_deepseek41 : public llama_model_deepseek4 {
+    uint32_t graph_nodes_per_tensor() const override { return 96; }
+
     llama_model_deepseek41(const struct llama_model_params & params) : llama_model_deepseek4(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;

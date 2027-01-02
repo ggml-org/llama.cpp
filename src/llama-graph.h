@@ -33,7 +33,6 @@ class llama_kv_cache_context;
 class llama_kv_cache_dsa_context;
 class llama_kv_cache_dsa_iswa_context;
 class llama_kv_cache_msa_context;
-class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
 class llama_kv_cache_iswa_context;
 class llama_memory_recurrent_context;
@@ -652,47 +651,56 @@ public:
     const llama_kv_cache_iswa_context * mctx;
 };
 
-// DSV4 raw graph inputs are SWA-only, but their mask may be stream-shaped
-// so raw K can be concatenated with DSV4 compressed K in one attention op.
-class llm_graph_input_dsv4_raw {
+// DSV4 window inputs: one mask per slice (tokens of one sequence set); with several slices each reads the
+// cells of its first sequence through a row list, so raw K can be concatenated with the pools in one attention op
+class llm_graph_input_dsv4_raw : public llm_graph_input_i {
 public:
     llm_graph_input_dsv4_raw(
+            const llama_hparams & hparams,
             const llama_cparams & cparams,
-            const llama_kv_cache_dsv4_raw_context * mctx) :
+            const llama_kv_cache_dsv4_context * mctx) :
+        hparams(hparams),
         cparams(cparams),
         mctx(mctx) {
     }
+    ~llm_graph_input_dsv4_raw() = default;
 
-    void set_input(const llama_ubatch * ubatch);
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
 
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
+    ggml_tensor * self_k_rows = nullptr; // I32 [n_kv*n_slices], null: view of stream `strm`
+    uint32_t      strm        = 0;
 
-    llm_attn_mask self_attn_mask;
+    llm_attn_mask self_attn_mask; // [n_kv, n_batch/n_slices, 1, n_slices]
 
     std::vector<ggml_tensor *> self_k_rot;
 
+    const llama_hparams hparams;
     const llama_cparams cparams;
 
-    const llama_kv_cache_dsv4_raw_context * mctx;
+    const llama_kv_cache_dsv4_context * mctx;
 };
 
 class llm_graph_input_dsv4 : public llm_graph_input_i {
 public:
     struct comp_input {
-        ggml_tensor * state_pos        = nullptr; // I32 [n_state]
-        ggml_tensor * state_persist_src_idxs = nullptr; // I32 [n_state_persist]
-        ggml_tensor * state_persist_dst_idxs = nullptr; // I32 [n_state_persist]
-        ggml_tensor * state_restore_src_idxs = nullptr; // I32 [n_state_restore]
-        ggml_tensor * state_restore_dst_idxs = nullptr; // I32 [n_state_restore]
-        ggml_tensor * state_snapshot_src_idxs = nullptr; // I32 [n_state_snapshot]
-        ggml_tensor * state_snapshot_dst_idxs = nullptr; // I32 [n_state_snapshot]
-        ggml_tensor * state_read_idxs  = nullptr; // I32 [ratio*n_state_write]
-        ggml_tensor * state_write_idxs = nullptr; // I64 [n_state_write]
-        ggml_tensor * state_write_pos  = nullptr; // I32 [n_state_write]
+        ggml_tensor * state_pos  = nullptr; // I32 [n_batch]          APE row of each token
+        ggml_tensor * read_idxs  = nullptr; // I32 [n_members*n_pool] member rows of each pool
+        ggml_tensor * read_mask  = nullptr; // F32 [n_members*n_pool] 0, -inf for a member before position 0
+        ggml_tensor * write_idxs = nullptr; // I64 [n_pool]           pool cache rows
+        ggml_tensor * write_pos  = nullptr; // I32 [n_pool]           RoPE position of each pool
 
-        ggml_tensor * kq_mask    = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
+        ggml_tensor * rows = nullptr;       // I32 [n_kv*n_slices], null: view of stream `strm`
+        uint32_t      strm = 0;
+
+        int64_t       n_kv    = 0;
+        ggml_tensor * kq_mask = nullptr;    // [n_kv, n_batch/n_slices, 1, n_slices]
+        ggml_tensor * n_vis   = nullptr;    // F32 [n_batch], instead of the mask: each token sees the columns [0, n_vis)
+        bool          chunked = false;      // with n_vis: too large for one mask
 
         std::vector<ggml_tensor *> k_rot;
     };
@@ -714,13 +722,20 @@ public:
     llm_graph_input_dsv4_raw * get_raw() const { return inp_raw.get(); }
     const comp_input & get_csa() const { return inp_csa; }
     const comp_input & get_hca() const { return inp_hca; }
-    const comp_input & get_lid() const { return inp_lid; }
+    const comp_input & get_lid() const { return inp_lid; } // the CSA plan and rows, its own F16 mask
+
+    int64_t get_n_slices() const { return n_slices; }
+
+    // the indexer and the attention to its picks process at most this many [pools, tokens] elements at once
+    static constexpr int64_t n_chunk_max = INT64_C(1) << 26;
 
     std::unique_ptr<llm_graph_input_dsv4_raw> inp_raw;
 
     comp_input inp_csa;
     comp_input inp_hca;
     comp_input inp_lid;
+
+    int64_t n_slices = 1;
 
     const llama_cparams cparams;
 
