@@ -1173,7 +1173,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
             const char * fname = checkpoint_file.c_str();
             FILE * f = std::fopen(fname, "rb");
             if (!f && errno == ENOENT) {
-                f = std::fopen(fname, "wbx");
+                f = std::fopen(fname, "wb");
                 if (!f) { throw std::runtime_error(format("%s: failed to open %s: %s\n", func, fname, std::strerror(errno))); }
                 std::fclose(f);
                 if (std::remove(fname) != 0) { LLAMA_LOG_WARN("%s: failed to remove %s: %s\n", func, fname, std::strerror(errno)); }
