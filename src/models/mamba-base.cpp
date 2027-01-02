@@ -187,17 +187,21 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
     // Keep the projection 2D: with a {n_embd, 1, n_seqs} batch the CUDA backend
     // dispatches a column-batched GEMV for what is a large dense GEMM.
     // {n_embd, d_in_proj} @ {n_embd, n_tokens} => {d_in_proj, n_tokens}
-    ggml_tensor * zxBCdt = build_lora_mm(model.layers[il].ssm_in, cur);
+    // a split projection computes the z rows separately, zxBCdt then starts with x
+    const auto & layer = model.layers[il];
+    ggml_tensor * zxBCdt = build_lora_mm(layer.ssm_in_z ? layer.ssm_in_xbcdt : layer.ssm_in, cur);
     // {d_in_proj, n_tokens} => {d_in_proj, n_seq_tokens, n_seqs}
     zxBCdt = ggml_reshape_3d(ctx0, zxBCdt, zxBCdt->ne[0], n_seq_tokens, n_seqs);
+    ggml_tensor * z_src    = layer.ssm_in_z ? ggml_reshape_3d(ctx0, build_lora_mm(layer.ssm_in_z, cur), d_inner, n_seq_tokens, n_seqs) : zxBCdt;
+    const int64_t x_offset = layer.ssm_in_z ? 0 : d_inner;
 
     // split the above in three
-    ggml_tensor * z   = ggml_view_4d(ctx0, zxBCdt, head_dim, n_head, n_seq_tokens, n_seqs, head_dim * zxBCdt->nb[0],
-                                     zxBCdt->nb[1], zxBCdt->nb[2], 0);
+    ggml_tensor * z   = ggml_view_4d(ctx0, z_src, head_dim, n_head, n_seq_tokens, n_seqs, head_dim * z_src->nb[0],
+                                     z_src->nb[1], z_src->nb[2], 0);
     ggml_tensor * xBC = ggml_view_3d(ctx0, zxBCdt, d_inner + 2 * n_group * d_state, n_seq_tokens, n_seqs, zxBCdt->nb[1],
-                                     zxBCdt->nb[2], d_inner * ggml_element_size(zxBCdt));
+                                     zxBCdt->nb[2], x_offset * ggml_element_size(zxBCdt));
     ggml_tensor * dt  = ggml_view_3d(ctx0, zxBCdt, n_head, n_seq_tokens, n_seqs, zxBCdt->nb[1], zxBCdt->nb[2],
-                                     (2 * d_inner + 2 * n_group * d_state) * ggml_element_size(zxBCdt));
+                                     (x_offset + d_inner + 2 * n_group * d_state) * ggml_element_size(zxBCdt));
 
     // conv
     {

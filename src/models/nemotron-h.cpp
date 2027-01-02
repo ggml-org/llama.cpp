@@ -87,8 +87,13 @@ void llama_model_nemotron_h::load_arch_tensors(llama_model_loader & ml) {
         layer.attn_norm  = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, trunk_flags);
 
         if (hparams.is_recr(i)) {
-            // ssm layers
-            layer.ssm_in = create_tensor(tn(LLM_TENSOR_SSM_IN, "weight", i), {n_embd, d_in_proj}, trunk_flags);
+            // ssm layers, the input projection can be split into the z rows and the rest to store them in different types
+            layer.ssm_in_z = create_tensor(tn(LLM_TENSOR_SSM_IN_Z, "weight", i), {n_embd, d_inner}, trunk_flags | TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+            if (layer.ssm_in_z) {
+                layer.ssm_in_xbcdt = create_tensor(tn(LLM_TENSOR_SSM_IN_XBCDT, "weight", i), {n_embd, d_in_proj - d_inner}, trunk_flags);
+            } else {
+                layer.ssm_in = create_tensor(tn(LLM_TENSOR_SSM_IN, "weight", i), {n_embd, d_in_proj}, trunk_flags);
+            }
 
             layer.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", i), {d_conv, d_inner + 2*n_group*d_state}, trunk_flags);
             layer.ssm_conv1d_b = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "bias", i), {d_inner + 2*n_group*d_state}, TENSOR_NOT_REQUIRED);

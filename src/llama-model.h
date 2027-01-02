@@ -445,6 +445,10 @@ struct llama_layer {
     struct ggml_tensor * ssm_dt  = nullptr;
     struct ggml_tensor * ssm_out = nullptr;
 
+    // mamba proj split into the z rows and the rest
+    struct ggml_tensor * ssm_in_z     = nullptr;
+    struct ggml_tensor * ssm_in_xbcdt = nullptr;
+
     // mamba
     struct ggml_tensor * ssm_conv1d = nullptr;
     struct ggml_tensor * ssm_a      = nullptr;
