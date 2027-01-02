@@ -1,0 +1,9 @@
+# Instructions for src/lib/extensions
+
+These add to [the app's AGENTS.md](../../../AGENTS.md) for work on the extension registry and the extensions Llama Chat is composed with. How the registry works is in the [README](../../../README.md#extensions-srclibextensions).
+
+- **A point needs all three roles.** The core defines it, the core reads it, and an extension adds to it. One role alone is not a seam: do not add a point, or a method on one, for a single caller that could call the code directly, and do not add one ahead of an extension that needs it.
+- **Llama Chat's own features use the same points.** Its own tools (`built-in-tools/`: llama-server's, the browser's, Custom JSON's) come through the `tools` point like MCP's, so the tools store and the agentic loop know no tool source by name. A new tool source is a provider, not a branch in the core.
+- **Built-in extensions are on by default.** `builtin.ts` lists them, in the order their contributions come in. A feature that can be off says so itself (a provider's `enabled`, as MCP does with Enable MCP); the core asks generically (`toolsStore.isSourceEnabled`) and never reads an extension's settings.
+- **Keep the harness side apart from the UI.** The `tools` and `flow` points feed the agentic loop, Llama Harness (`ui/lib/harness`). Llama Chat is meant to let a user run another agent harness, such as Pi, with Llama Chat as the UI and llama-server for inference: keep tools, permissions and compaction on the harness side of these points, and keep the UI drawing what the harness reports.
+- **MCP's UI still lives partly in the core.** The + menu's MCP servers submenu, the MCP servers settings tab and the Enable MCP field are core components that ask whether the MCP source is on. Moving them behind the composer and settings points is the next step; do not add more MCP UI to the core meanwhile.
