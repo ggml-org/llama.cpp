@@ -1894,7 +1894,7 @@ struct mtmd_tokenizer {
         for (size_t i = 0; i < n_parts; i++) {
             const mtmd_input_part * p = input_parts[i];
             if (p->text != nullptr) {
-                parts.push_back({std::string(p->text->text, p->text->text_len), nullptr, p->text->parse_special});
+                parts.push_back({std::string(p->text->text, p->text->text_len), nullptr, p->text->parse_special, p->text->parse_special});
             } else {
                 parts.push_back({"", p->bitmap});
             }
@@ -1988,7 +1988,7 @@ struct mtmd_tokenizer {
                     return res;
                 }
             } else {
-                add_text(p.text, p.parse_special);
+                add_text(p.text, p.parse_special, p.parse_user_defined);
             }
         }
 
@@ -2042,12 +2042,12 @@ struct mtmd_tokenizer {
         return 0;
     }
 
-    void add_text(const std::string & txt, bool parse_special) {
+    void add_text(const std::string & txt, bool parse_special, bool parse_user_defined = true) {
         if (vocab == nullptr) {
             throw std::runtime_error("llama_vocab is not provided");
         }
         LOG_DBG("%s: %s\n", __func__, txt.c_str());
-        auto tokens = mtmd_tokenize_text_internal(vocab, txt, /* add_special */ false, parse_special);
+        auto tokens = mtmd_tokenize_text_internal(vocab, txt, /* add_special */ false, parse_special, parse_user_defined);
         add_text(tokens);
     }
 
@@ -2659,20 +2659,21 @@ struct mtmd_tokenizer {
         const struct llama_vocab * vocab,
                const std::string & text,
                             bool   add_special,
-                            bool   parse_special) {
+                            bool   parse_special,
+                            bool   parse_user_defined = true) {
         if (vocab == nullptr) {
             throw std::runtime_error("llama_vocab is not provided");
         }
         // upper limit for the number of tokens
         int n_tokens = text.length() + 2 * add_special;
         std::vector<llama_token> result(n_tokens);
-        n_tokens = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
+        n_tokens = llama_tokenize_ext(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special, parse_user_defined);
         if (n_tokens == std::numeric_limits<int32_t>::min()) {
             throw std::runtime_error("Tokenization failed: input text too large, tokenization result exceeds int32_t limit");
         }
         if (n_tokens < 0) {
             result.resize(-n_tokens);
-            int check = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
+            int check = llama_tokenize_ext(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special, parse_user_defined);
             GGML_ASSERT(check == -n_tokens);
         } else {
             result.resize(n_tokens);

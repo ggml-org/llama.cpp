@@ -278,3 +278,14 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// same as llama_tokenize(), with control over non-whitespace LLAMA_TOKEN_ATTR_USER_DEFINED tokens when parse_special is false
+LLAMA_API int32_t llama_tokenize_ext(
+    const struct llama_vocab * vocab,
+                  const char * text,
+                     int32_t   text_len,
+                 llama_token * tokens,
+                     int32_t   n_tokens_max,
+                        bool   add_special,
+                        bool   parse_special,
+                        bool   parse_user_defined);

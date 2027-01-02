@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "gguf.h"
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-model-loader.h"
 
@@ -2531,7 +2532,7 @@ struct llama_vocab::impl {
 
     void init_tokenizer(enum llama_vocab_type type);
 
-    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const;
+    void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special, bool parse_user_defined = true) const;
 
     std::string token_to_piece_for_cache(
                   llama_token   token,
@@ -2541,7 +2542,8 @@ struct llama_vocab::impl {
     std::vector<llama_token> tokenize(
             const std::string & raw_text,
                          bool   add_special,
-                         bool   parse_special = false) const;
+                         bool   parse_special = false,
+                         bool   parse_user_defined = true) const;
 
     int32_t tokenize(
                    const char * text,
@@ -2549,7 +2551,8 @@ struct llama_vocab::impl {
                   llama_token * tokens,
                       int32_t   n_tokens_max,
                          bool   add_special,
-                         bool   parse_special) const;
+                         bool   parse_special,
+                         bool   parse_user_defined = true) const;
 
     // does not write null-terminator to buf
     int32_t token_to_piece(
@@ -3959,18 +3962,35 @@ void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
 
 // #define PRETOKENIZERDEBUG
 
-void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const {
+static bool is_ascii_whitespace_only(const std::string & text) {
+    if (text.empty()) {
+        return false;
+    }
+    for (const unsigned char c : text) {
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\v' && c != '\f') {
+            return false;
+        }
+    }
+    return true;
+}
+
+void llama_vocab::impl::tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special, bool parse_user_defined) const {
     // for each special token
     for (const llama_token special_id : cache_special_tokens) {
         const auto & data = vocab.get_token_data(special_id);
         const auto & text = data.text;
 
-        if (!parse_special && (data.attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
-            // Ignore control and unknown tokens when parse_special == false
-            continue;
-            // User-defined tokens are still pre-tokenized before everything else
-            // ref: https://github.com/huggingface/tokenizers/blob/fdd26ba9a3f0c133427aab0423888cbde91362d7/tokenizers/src/tokenizer/mod.rs#L726
-            // This is mostly relevant for neox-style tokenizers (mpt, olmo, stablelm, etc.)
+        if (!parse_special) {
+            if (data.attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN)) {
+                // Ignore control and unknown tokens when parse_special == false
+                continue;
+                // User-defined tokens are still pre-tokenized before everything else
+                // ref: https://github.com/huggingface/tokenizers/blob/fdd26ba9a3f0c133427aab0423888cbde91362d7/tokenizers/src/tokenizer/mod.rs#L726
+                // This is mostly relevant for neox-style tokenizers (mpt, olmo, stablelm, etc.)
+            }
+            if (!parse_user_defined && (data.attr & LLAMA_TOKEN_ATTR_USER_DEFINED) && !is_ascii_whitespace_only(text)) {
+                continue;
+            }
         }
 
         // for each text fragment
@@ -4126,7 +4146,8 @@ static std::string llama_decode_text(const std::string & text) {
 std::vector<llama_token> llama_vocab::impl::tokenize(
         const std::string & raw_text,
         bool add_special,
-        bool parse_special) const {
+        bool parse_special,
+        bool parse_user_defined) const {
     GGML_ASSERT(tokenizer && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
 
     std::vector<llama_token> output;
@@ -4134,7 +4155,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 
     if (!raw_text.empty()) {
         fragment_buffer.emplace_front(raw_text, 0, raw_text.length());
-        tokenizer_st_partition(fragment_buffer, parse_special);
+        tokenizer_st_partition(fragment_buffer, parse_special, parse_user_defined);
     }
 
     switch (get_type()) {
@@ -4966,8 +4987,9 @@ int32_t llama_vocab::tokenize(
                  llama_token * tokens,
                      int32_t   n_tokens_max,
                         bool   add_special,
-                        bool   parse_special) const {
-    auto res = tokenize(std::string(text, text_len), add_special, parse_special);
+                        bool   parse_special,
+                        bool   parse_user_defined) const {
+    auto res = tokenize(std::string(text, text_len), add_special, parse_special, parse_user_defined);
     if (res.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
         LLAMA_LOG_ERROR("%s: tokenization result size %zu exceeds int32_t limit\n", __func__, res.size());
         return std::numeric_limits<int32_t>::min();
@@ -4988,8 +5010,9 @@ int32_t llama_vocab::tokenize(
 std::vector<llama_token> llama_vocab::tokenize(
         const std::string & raw_text,
         bool add_special,
-        bool parse_special) const {
-    return pimpl->tokenize(raw_text, add_special, parse_special);
+        bool parse_special,
+        bool parse_user_defined) const {
+    return pimpl->tokenize(raw_text, add_special, parse_special, parse_user_defined);
 }
 
 const std::string & llama_vocab::token_to_piece(llama_token token) const {
@@ -5150,6 +5173,18 @@ int32_t llama_tokenize(
                         bool   add_special,
                         bool   parse_special) {
     return vocab->tokenize(text, text_len, tokens, n_tokens_max, add_special, parse_special);
+}
+
+int32_t llama_tokenize_ext(
+    const struct llama_vocab * vocab,
+                  const char * text,
+                     int32_t   text_len,
+                 llama_token * tokens,
+                     int32_t   n_tokens_max,
+                        bool   add_special,
+                        bool   parse_special,
+                        bool   parse_user_defined) {
+    return vocab->tokenize(text, text_len, tokens, n_tokens_max, add_special, parse_special, parse_user_defined);
 }
 
 int32_t llama_token_to_piece(
