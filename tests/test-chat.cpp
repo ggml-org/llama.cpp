@@ -1816,6 +1816,24 @@ static void test_msgs_oaicompat_json_conversion() {
     assert_equals(true, res[0].content.empty());
     assert_equals(true, res[0].tool_calls.empty());
 
+    // null in an optional string field is the same as an absent field
+    res = common_chat_msgs_parse_oaicompat(json::parse(R"([{
+        "role": "assistant",
+        "content": null,
+        "reasoning_content": null,
+        "name": null,
+        "tool_call_id": null,
+        "tool_calls": [{"type": "function", "id": null, "function": {"name": "python", "arguments": "{}"}}]
+    }])"));
+    assert_equals<size_t>(1, res.size());
+    assert_equals(true, res[0].content.empty());
+    assert_equals(true, res[0].reasoning_content.empty());
+    assert_equals(true, res[0].tool_name.empty());
+    assert_equals(true, res[0].tool_call_id.empty());
+    assert_equals<size_t>(1, res[0].tool_calls.size());
+    assert_equals(true, res[0].tool_calls[0].id.empty());
+    assert_equals(true, res[0].extra_json.empty());
+
     try {
         common_chat_msgs_parse_oaicompat(json::parse("[{\"role\": \"assistant\"}]"));
         throw std::runtime_error("Expected exception");
