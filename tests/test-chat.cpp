@@ -9,6 +9,7 @@
 #include "../src/unicode.h"
 #include "../tools/server/server-chat.h"
 #include "chat-auto-parser.h"
+#include "chat-peg-parser.h"
 #include "chat.h"
 #include "json-schema-to-grammar.h"
 #include "json-schema.h"
@@ -3313,6 +3314,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ special_function_tool })
             .expect(message_assist_call_idx)
             .run();
+
+        tst.test(R"(<|START_THINKING|><|END_THINKING|>)"
+                 R"(<|START_ACTION|>[{"tool_name": "special_function", "parameters": {"arg1": 1}}]<|END_ACTION|>)")
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect_grammar()
+            .expect(message_assist_call)
+            .run();
     }
 
     {
@@ -3371,6 +3380,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
             .tools({ special_function_tool })
             .expect(message_assist_call_idx)
+            .run();
+
+        tst.test(R"(<|END_THINKING|>)"
+                 R"(<|START_ACTION|>[{"tool_name": "special_function", "parameters": {"arg1": 1}}]<|END_ACTION|>)")
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect_grammar()
+            .expect(message_assist_call)
             .run();
 
         // Tool call with an array argument (todo_list).
@@ -7485,6 +7502,12 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_rules({ "tool-0" })
             .run();
 
+        tst.test(R"([TOOL_CALLS][{"name": "special_function", "arguments": {"arg1": 1}}])")
+            .tools({ special_function_tool })
+            .expect_grammar()
+            .expect(message_assist_call)
+            .run();
+
         // Continuation tests
         tst.test("world!\nWhat's up?")
             .messages({ message_user, message_assist_prefill_content })
@@ -10055,6 +10078,44 @@ static void test_tool_choice_prompt_hints() {
     assert_equals(catalog + user + "\n\n" + required_hint + suffix, render(inputs));
 }
 
+static void test_flat_json_tool_separators() {
+    const auto tools = common_chat_tools_to_json_oaicompat({ special_function_tool });
+    for (int pos = 0; pos <= 2; ++pos) {
+        std::vector<std::string> order = { "name", "arguments" };
+        order.insert(order.begin() + pos, "id");
+        for (bool wrapper : { false, true }) {
+            auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+                return p.standard_json_tools("", "", tools, false, true, "name", "arguments", false, false, "id", "",
+                                             order, wrapper) +
+                       p.end();
+            });
+            auto gbnf   = build_grammar([&](const common_grammar_builder & builder) { parser.build_grammar(builder); });
+            auto check  = [&](const std::string & body, bool valid) {
+                const auto input   = "{" + body + "}";
+                auto       grammar = build_grammar(gbnf);
+                if (!grammar || match_string(input, grammar.get()) != valid) {
+                    throw std::runtime_error("Unexpected GBNF result for " + input);
+                }
+                common_peg_parse_context ctx(input);
+                if (parser.parse(ctx).success() != valid) {
+                    throw std::runtime_error("Unexpected PEG result for " + input);
+                }
+            };
+
+            std::vector<std::string> fields = { R"("name": "special_function")", R"("arguments": {"arg1": 1})" };
+            const std::string        type   = R"("type": "function", )";
+            check(string_join(fields, ", "), true);
+            check(type + string_join(fields, ", "), wrapper);
+            fields.insert(fields.begin() + pos, R"("id": "abc")");
+            check(string_join(fields, ", "), true);
+            check(type + string_join(fields, ", "), wrapper);
+            fields[pos].clear();
+            check(string_join(fields, ", "), false);
+            check(type + string_join(fields, ", "), false);
+        }
+    }
+}
+
 static void test_chat_session() {
     LOG_DBG("%s\n", __func__);
     auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
@@ -10542,6 +10603,7 @@ int main(int argc, char ** argv) {
         test_reasoning_effort_caps();
         test_prompt_parts();
         test_tool_choice_prompt_hints();
+        test_flat_json_tool_separators();
         test_chat_session();
         test_qwen4_chat_session();
         test_chat_json_depth();
