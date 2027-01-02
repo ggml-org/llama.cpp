@@ -118,11 +118,13 @@ export function expandTemplate(template: string, values: Record<string, string>)
 						.replace(VARIABLE_PREFIX_MODIFIER_REGEX, '')
 						.trim()
 				);
-			const expandedParts = varNames
-				.map((name: string) => values[name] ?? '')
-				.filter((v: string) => v !== '');
+			const expandedEntries = varNames
+				.map((name: string) => ({ name, value: values[name] ?? '' }))
+				.filter((entry) => entry.value !== '');
 
-			if (expandedParts.length === 0) return '';
+			if (expandedEntries.length === 0) return '';
+
+			const expandedParts = expandedEntries.map((entry) => entry.value);
 
 			switch (operator) {
 				case URI_TEMPLATE_SYMBOLS.RESERVED:
@@ -142,35 +144,23 @@ export function expandTemplate(template: string, values: Record<string, string>)
 					return URI_TEMPLATE_SYMBOLS.LABEL + expandedParts.join(URI_TEMPLATE_SYMBOLS.LABEL);
 				case URI_TEMPLATE_SYMBOLS.PATH_PARAM:
 					// Path-style parameters
-					return varNames
-						.filter((_: string, i: number) => expandedParts[i])
-						.map(
-							(name: string, i: number) =>
-								`${URI_TEMPLATE_SYMBOLS.PATH_PARAM}${name}=${expandedParts[i]}`
-						)
+					return expandedEntries
+						.map(({ name, value }) => `${URI_TEMPLATE_SYMBOLS.PATH_PARAM}${name}=${value}`)
 						.join('');
 				case URI_TEMPLATE_SYMBOLS.FORM_QUERY:
 					// Form-style query
 					return (
 						URI_TEMPLATE_SYMBOLS.FORM_QUERY +
-						varNames
-							.filter((_: string, i: number) => expandedParts[i])
-							.map(
-								(name: string, i: number) =>
-									`${encodeURIComponent(name)}=${encodeURIComponent(expandedParts[i])}`
-							)
+						expandedEntries
+							.map(({ name, value }) => `${encodeURIComponent(name)}=${encodeURIComponent(value)}`)
 							.join(URI_TEMPLATE_SYMBOLS.FORM_CONTINUATION)
 					);
 				case URI_TEMPLATE_SYMBOLS.FORM_CONTINUATION:
 					// Form-style query continuation
 					return (
 						URI_TEMPLATE_SYMBOLS.FORM_CONTINUATION +
-						varNames
-							.filter((_: string, i: number) => expandedParts[i])
-							.map(
-								(name: string, i: number) =>
-									`${encodeURIComponent(name)}=${encodeURIComponent(expandedParts[i])}`
-							)
+						expandedEntries
+							.map(({ name, value }) => `${encodeURIComponent(name)}=${encodeURIComponent(value)}`)
 							.join(URI_TEMPLATE_SYMBOLS.COMMA)
 					);
 				default:
