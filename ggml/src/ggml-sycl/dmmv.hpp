@@ -29,7 +29,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
 // vx is the up weight, vgate the gate weight. Only defined when GGML_SYCL_DMMV_HAS_ESIMD;
 // returns false if the type is unhandled.
 bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(
-    enum ggml_type src0_type, enum ggml_glu_op glu_op,
+    enum ggml_type src0_type, enum ggml_glu_op glu_op, float glu_limit,
     const void * vx, const void * vgate, const float * y,
     float * dst, int ncols, int nrows, dpct::queue_ptr stream);
 

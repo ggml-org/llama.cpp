@@ -1568,6 +1568,7 @@ struct esimd_dmmv_glu_policy {
     const void * vup;
     float *      dst;
     ggml_glu_op  glu_op;
+    float        limit = INFINITY; // clamp of SWIGLU_CLAMP
 
     ESIMD_INLINE const void * w_a() const { return vgate; }
     ESIMD_INLINE const void * w_b() const { return vup; }
@@ -1586,6 +1587,9 @@ struct esimd_dmmv_glu_policy {
         const float GELU_COEF_A    = 0.044715f;
         const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
         const float NEG_LOG2E      = -1.44269504088896341f;
+
+        gate = gate > limit ? limit : gate;
+        up   = up > limit ? limit : up < -limit ? -limit : up;
 
         const float arg = (glu_op == GGML_GLU_OP_GEGLU) ?
             2.0f * SQRT_2_OVER_PI * gate * (1.0f + GELU_COEF_A * gate * gate) :
@@ -1873,7 +1877,7 @@ template <ggml_type T>
 static void dequantize_mul_mat_vec_glu_reorder_esimd(const void * vx, const void * vgate,
                                                      const float * y, float * dst,
                                                      const int ncols, const int nrows,
-                                                     const ggml_glu_op glu_op,
+                                                     const ggml_glu_op glu_op, const float glu_limit,
                                                      dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_K == 0);
     const int workgroups = nrows; // one output row (gate+up) per work-group
@@ -1883,7 +1887,7 @@ static void dequantize_mul_mat_vec_glu_reorder_esimd(const void * vx, const void
             sycl::nd_range<1>(sycl::range<1>((size_t) workgroups * GGML_SYCL_DMMV_ESIMD_WG_SIZE), sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE)),
             [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
                 dequantize_mul_mat_vec_reorder_esimd<T>(
-                    esimd_dmmv_glu_policy{ vgate, vx, dst, glu_op }, y, ncols, nrows, lmem, it);
+                    esimd_dmmv_glu_policy{ vgate, vx, dst, glu_op, glu_limit }, y, ncols, nrows, lmem, it);
             });
     });
 }
@@ -1974,27 +1978,27 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder_esimd(enum ggml_type src0_type, const vo
     return true;
 }
 
-bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type, enum ggml_glu_op glu_op,
+bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type, enum ggml_glu_op glu_op, float glu_limit,
                                                         const void * vx, const void * vgate, const float * y,
                                                         float * dst, int ncols, int nrows, dpct::queue_ptr stream) {
     switch (src0_type) {
         case GGML_TYPE_Q2_K:
-            dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q2_K>(vx, vgate, y, dst, ncols, nrows, glu_op, stream);
+            dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q2_K>(vx, vgate, y, dst, ncols, nrows, glu_op, glu_limit, stream);
             return true;
         case GGML_TYPE_Q3_K:
-            dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q3_K>(vx, vgate, y, dst, ncols, nrows, glu_op, stream);
+            dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q3_K>(vx, vgate, y, dst, ncols, nrows, glu_op, glu_limit, stream);
             return true;
         case GGML_TYPE_Q4_K:
-            dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q4_K>(vx, vgate, y, dst, ncols, nrows, glu_op, stream);
+            dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q4_K>(vx, vgate, y, dst, ncols, nrows, glu_op, glu_limit, stream);
             return true;
         case GGML_TYPE_Q5_K:
-            dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q5_K>(vx, vgate, y, dst, ncols, nrows, glu_op, stream);
+            dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q5_K>(vx, vgate, y, dst, ncols, nrows, glu_op, glu_limit, stream);
             return true;
         case GGML_TYPE_Q6_K:
-            dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q6_K>(vx, vgate, y, dst, ncols, nrows, glu_op, stream);
+            dequantize_mul_mat_vec_glu_reorder_esimd<GGML_TYPE_Q6_K>(vx, vgate, y, dst, ncols, nrows, glu_op, glu_limit, stream);
             return true;
         case GGML_TYPE_Q8_0:
-            q8_0_esimd_launch_scaled(esimd_dmmv_glu_policy{ vgate, vx, dst, glu_op }, y, ncols, nrows, nrows, stream);
+            q8_0_esimd_launch_scaled(esimd_dmmv_glu_policy{ vgate, vx, dst, glu_op, glu_limit }, y, ncols, nrows, nrows, stream);
             return true;
         default:
             return false;
