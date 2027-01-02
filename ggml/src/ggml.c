@@ -7369,6 +7369,7 @@ static void ggml_compute_backward(
                 const int n_dims     = ((const int32_t *) tensor->op_params)[1];
                 const int mode       = ((const int32_t *) tensor->op_params)[2];
                 const int n_ctx_orig = ((const int32_t *) tensor->op_params)[4];
+                const int n_offs     = ((const int32_t *) tensor->op_params)[15];
                 float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
                 int sections[4] = {0, 0, 0, 0};
 
@@ -7386,6 +7387,9 @@ static void ggml_compute_backward(
                     ggml_rope_multi_back(ctx, grad, src1, src2, n_dims, sections,
                         mode, n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
                 ggml_rope_set_truncate(rope_back, ggml_rope_get_truncate(tensor));
+                if (n_offs != 0) {
+                    ggml_rope_set_offset(rope_back, n_offs);
+                }
                 ggml_add_or_set(ctx, cgraph, isrc0, rope_back);
             }
             GGML_ASSERT((!src2 || !src2_needs_grads) && "gradients for freq factors not implemented");
