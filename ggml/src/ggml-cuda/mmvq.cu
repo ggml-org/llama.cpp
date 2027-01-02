@@ -8,6 +8,9 @@
 #include "convert.cuh"
 #include "quantize.cuh"
 #include "fusion.cuh"
+#if !defined(GGML_USE_HIP)
+#include "mmvq-ptq1_0.cuh"
+#endif
 #include "unary.cuh"
 
 #include <cstdint>
@@ -28,6 +31,12 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     if (!ggml_is_quantized(type) || ne11 > MMVQ_MAX_BATCH_SIZE) {
         return false;
     }
+#if !defined(GGML_USE_HIP)
+    // PTQ1_0 has an MMQ path only with Turing+ MMA, which is faster from 8 columns up.
+    if (type == GGML_TYPE_PTQ1_0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING) {
+        return ne11 <= 7;
+    }
+#endif
     return ggml_cuda_mmvq_get_config(type, ne11, GGML_CUDA_MMVQ_K_DEFAULT, cc).type != GGML_TYPE_COUNT;
 }
 
@@ -290,16 +299,43 @@ static __global__ void ggml_cuda_mmvq_kernel(
         }
         (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 
-#pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+#if !defined(GGML_USE_HIP)
+        // PTQ1_0 decodes each weight block once for all columns instead of once per column.
+        if constexpr (type == GGML_TYPE_PTQ1_0 && ncols_dst > 1 && ncols_dst <= 3) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx, kqs);
+                float dots[ncols_dst];
+                vec_dot_ptq1_0_q8_1_multi<ncols_dst>(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs,
+                                                     stride_col_y, dots);
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    tmp[j][i] += dots[j];
+                }
                 if constexpr (has_fusion && !small_k) {
                     if (use_gate) {
-                        tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        vec_dot_ptq1_0_q8_1_multi<ncols_dst>(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs,
+                                                             stride_col_y, dots);
+#pragma unroll
+                        for (int j = 0; j < ncols_dst; ++j) {
+                            tmp_gate[j][i] += dots[j];
+                        }
+                    }
+                }
+            }
+        } else
+#endif // !defined(GGML_USE_HIP)
+        {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp[j][i] += vec_dot_q_cuda(
+                        vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx, kqs);
+                    if constexpr (has_fusion && !small_k) {
+                        if (use_gate) {
+                            tmp_gate[j][i] += vec_dot_q_cuda(
+                                vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        }
                     }
                 }
             }
@@ -837,6 +873,7 @@ static void ggml_cuda_mmvq_switch_type(
     switch (type_x) {
         CASE(GGML_TYPE_Q1_0);
         CASE(GGML_TYPE_Q2_0);
+        CASE(GGML_TYPE_PTQ1_0);
         CASE(GGML_TYPE_TQ1_0);
         CASE(GGML_TYPE_TQ2_0);
         CASE(GGML_TYPE_Q4_0);
@@ -1139,6 +1176,30 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+#if !defined(GGML_USE_HIP)
+    // PTQ1_0, plain 2D, up to 8 columns: dedicated kernel that decodes each weight block once for all columns
+    // and reads planar-transposed activations (mmvq-ptq1_0.cuh). Only the fusions it implements.
+    if (src0->type == GGML_TYPE_PTQ1_0 && dst->type == GGML_TYPE_F32 && !ids && ne12 == 1 && ne13 == 1 &&
+            ne11 >= 1 && ne11 <= PTQ1_0_PT_MAX_COLS && ne00 % QK_PTQ1_0 == 0 &&
+            fusion_local.x_scale == nullptr && fusion_local.gate_scale == nullptr &&
+            fusion_local.shared_up == nullptr && fusion_local.shared_gate == nullptr && fusion_local.shared_dst == nullptr &&
+            (fusion_local.gate == nullptr || fusion_local.glu_op == GGML_GLU_OP_SWIGLU || fusion_local.glu_op == GGML_GLU_OP_GEGLU) &&
+            (ne11 == 1 || (fusion_local.gate == nullptr && fusion_local.x_bias == nullptr && fusion_local.gate_bias == nullptr)) &&
+            ptq1_0_pt_smem_bytes(ne00 / QK_PTQ1_0, ne11, ne01, fusion_local.gate != nullptr) <=
+                ggml_cuda_info().devices[ggml_cuda_get_device()].smpb &&
+            ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1) == nullptr) {
+        src1_q8_1.alloc(ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+        quantize_row_q8_1_ptq1_0_pt_cuda(src1->data, src1->type, src1_q8_1.get(), ne10,
+            src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1, ne10_padded, ne11, ne12, ne13, stream);
+
+        const bool done = mul_mat_vec_ptq1_0_pt_switch(
+            src0->data, src1_q8_1.get(), fusion_local, static_cast<float *>(dst_d), ne00, ne01, ne11,
+            src0->nb[1] / ts_src0, ne10_padded / QK8_1, dst->nb[1] / ts_dst, 1, 1, stream);
+        GGML_ASSERT(done);
+        return;
+    }
+#endif // !defined(GGML_USE_HIP)
+
     const void * src1_q8_1_d = ggml_cuda_mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
 
     const int64_t s01 = src0->nb[1] / ts_src0;

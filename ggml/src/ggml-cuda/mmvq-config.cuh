@@ -42,6 +42,7 @@ struct ggml_cuda_mmvq_config {
                 case 1:  return vec_dot_q2_0_q8_1<1>;
                 default: return nullptr;
             }
+            case GGML_TYPE_PTQ1_0: return vdr == 4 ? vec_dot_ptq1_0_q8_1 : nullptr;
             case GGML_TYPE_TQ1_0: switch (vdr) {
                 case 1:  return vec_dot_tq1_0_q8_1<1>;
                 default: return nullptr;
@@ -205,8 +206,18 @@ struct ggml_cuda_mmvq_config {
 
 #undef CASE
 
+// One thread decodes all 128 trits of a PTQ1_0 block. The same layout serves MMVQ and MoE.
+static constexpr __host__ __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_config_ptq1_0(int J, ggml_cuda_mmvq_k_mode mode) {
+    return mode == GGML_CUDA_MMVQ_K_DEFAULT && J >= 1 && J <= MMVQ_MAX_BATCH_SIZE
+        ? ggml_cuda_mmvq_config(GGML_TYPE_PTQ1_0, 128, 1, 1, J, 4, 0, mode)
+        : ggml_cuda_mmvq_config();
+}
+
 static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config(
         const ggml_type type, const int J, const ggml_cuda_mmvq_k_mode k_mode, const int cc) {
+    if (type == GGML_TYPE_PTQ1_0) {
+        return ggml_cuda_mmvq_config_ptq1_0(J, k_mode);
+    }
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_AMD(cc)) {
         if (GGML_CUDA_CC_IS_CDNA1(cc)) {
@@ -274,6 +285,9 @@ static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config(
 
 static constexpr __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config(
         ggml_type type, int J, ggml_cuda_mmvq_k_mode k_mode) {
+    if (type == GGML_TYPE_PTQ1_0) {
+        return ggml_cuda_mmvq_config_ptq1_0(J, k_mode);
+    }
 #ifdef GGML_USE_HIP
 #if defined(CDNA1)
     return ggml_cuda_mmvq_get_config_cdna1(type, J, k_mode);
@@ -343,6 +357,9 @@ static constexpr __device__ int ggml_cuda_mmvq_get_prefetch_dist(ggml_type type,
 
 static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config_moe(
         const ggml_type type, const int J, const ggml_cuda_mmvq_k_mode k_mode, const int cc) {
+    if (type == GGML_TYPE_PTQ1_0) {
+        return ggml_cuda_mmvq_config_ptq1_0(J, k_mode);
+    }
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_AMD(cc)) {
         if (GGML_CUDA_CC_IS_CDNA1(cc)) {
@@ -416,6 +433,9 @@ static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config_moe(
 
 static constexpr __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config_moe(
         ggml_type type, int J, ggml_cuda_mmvq_k_mode k_mode) {
+    if (type == GGML_TYPE_PTQ1_0) {
+        return ggml_cuda_mmvq_config_ptq1_0(J, k_mode);
+    }
 #ifdef GGML_USE_HIP
 #if defined(CDNA1)
     return ggml_cuda_mmvq_get_config_moe_cdna1(type, J, k_mode);
