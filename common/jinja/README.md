@@ -27,6 +27,7 @@ The implementation can be found in the `common/jinja` directory.
 **For maintainers and contributors:**
 - See `tests/test-chat-template.cpp` for usage examples
 - To add new built-ins, modify `jinja/value.cpp` and add corresponding tests in `tests/test-jinja.cpp`
+- The `format` filter supports the printf-style subset `%s`, `%[0][width]d`, `%[0][width][.precision]f` and `%%`; the `%` string-formatting operator is not supported yet (see the TODO in `runtime.cpp`)
 
 ## Input Marking
 

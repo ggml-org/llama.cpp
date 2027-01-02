@@ -217,6 +217,7 @@ static value exec_binary_op(context & ctx, const token & op, value left_val, val
             }
             return mk_val<value_float>(std::floor(a / b));
         } else if (op.value == "%") {
+            // TODO: support printf-style string formatting with the "%" operator, e.g. "%s, %s!" % (a, b)
             // python semantics: result has the sign of the divisor
             if (is_val<value_int>(left_val) && is_val<value_int>(right_val)) {
                 const int64_t x = left_val->as_int();

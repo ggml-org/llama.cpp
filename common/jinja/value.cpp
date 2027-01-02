@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
+#include <locale>
 #include <vector>
 #include <optional>
 #include <algorithm>
@@ -804,6 +806,8 @@ value apply_filter_by_name(context & ctx, std::string filter_id, value input, co
         filter_id = "default";
     } else if (filter_id == "e") {
         filter_id = "escape";
+    } else if (filter_id == "format") {
+        filter_id = "format_printf"; // "%s" fields, unlike the "{}" fields of the str.format() method
     } else if (filter_id == "trim") {
         filter_id = "strip";
     }
@@ -811,6 +815,7 @@ value apply_filter_by_name(context & ctx, std::string filter_id, value input, co
     // TODO: Refactor filters so this coercion can be done automatically
     if (!input->is_undefined() && !is_val<value_string>(input) && (
         filter_id == "capitalize" ||
+        filter_id == "format_printf" ||
         filter_id == "lower" ||
         filter_id == "replace" ||
         filter_id == "strip" ||
@@ -1114,6 +1119,115 @@ const func_builtins & value_string_t::get_builtins() const {
                 result.parts.insert(result.parts.end(), arg_str.parts.begin(), arg_str.parts.end());
             }
             flush_literal();
+            return mk_val<value_string>(result);
+        }},
+        {"format_printf", [](const func_args & args) -> value {
+            args.ensure_kwargs(); // "%(name)s" fields are not supported
+            const jinja::string fmt = args.get_pos(0)->as_string();
+            const uint32_t fmt_mark = fmt.common_mark();
+
+            const std::string str = fmt.str();
+            jinja::string result;
+            std::string literal;
+            auto flush_literal = [&]() {
+                if (!literal.empty()) {
+                    result.parts.push_back({fmt_mark, literal});
+                    literal.clear();
+                }
+            };
+
+            size_t i = 0;
+            auto read_number = [&]() {
+                int res = 0;
+                for (; i < str.size() && str[i] >= '0' && str[i] <= '9'; ++i) {
+                    res = res * 10 + (str[i] - '0');
+                    if (res > 999) {
+                        throw raised_exception("format() width or precision is above 999");
+                    }
+                }
+                return res;
+            };
+
+            size_t arg_idx = 1; // positional args follow the format string
+            while (i < str.size()) {
+                if (str[i] != '%') {
+                    literal += str[i++];
+                    continue;
+                }
+                ++i;
+                if (i < str.size() && str[i] == '%') {
+                    literal += '%';
+                    ++i;
+                    continue;
+                }
+                const bool zero_pad = i < str.size() && str[i] == '0';
+                const int width = read_number();
+                const bool has_precision = i < str.size() && str[i] == '.';
+                if (has_precision) {
+                    ++i;
+                }
+                const int precision = has_precision ? read_number() : 6;
+                if (i >= str.size()) {
+                    throw raised_exception("incomplete format");
+                }
+                const char type = str[i++];
+                if (type == '%') {
+                    if (arg_idx >= args.count()) {
+                        throw raised_exception("not enough arguments for format string");
+                    }
+                    throw not_implemented_exception("format() only supports %s, %[0][width]d and %[0][width][.precision]f");
+                }
+                if (arg_idx >= args.count()) {
+                    throw raised_exception("not enough arguments for format string");
+                }
+                const value arg = args.get_pos(arg_idx++);
+
+                char buf[1536]; // fits DBL_MAX with the highest precision
+                if (type == 's' && width == 0 && !has_precision) {
+                    flush_literal();
+                    if (!arg->is_undefined()) {
+                        result.append(arg->as_string());
+                    }
+                } else if (type == 'd' && !has_precision) {
+                    if (is_val<value_float>(arg)) {
+                        const double val = arg->as_float();
+                        if (std::isnan(val)) {
+                            throw raised_exception("cannot convert float NaN to integer");
+                        }
+                        if (std::isinf(val)) {
+                            throw raised_exception("cannot convert float infinity to integer");
+                        }
+                        const double truncated = std::trunc(val);
+                        std::ostringstream oss;
+                        oss.imbue(std::locale::classic());
+                        oss << std::fixed << std::setprecision(0);
+                        if (zero_pad) {
+                            oss << std::setfill('0') << std::internal;
+                        }
+                        oss << std::setw(width) << (truncated == 0.0 ? 0.0 : truncated);
+                        literal += oss.str();
+                    } else {
+                        snprintf(buf, sizeof(buf), zero_pad ? "%0*lld" : "%*lld", width, (long long) arg->as_int());
+                        literal += buf;
+                    }
+                } else if (type == 'f') {
+                    const double val = is_val<value_int>(arg) ? static_cast<double>(arg->as_int()) : arg->as_float();
+                    std::ostringstream oss;
+                    oss.imbue(std::locale::classic());
+                    oss << std::fixed << std::setprecision(precision);
+                    if (zero_pad && std::isfinite(val)) {
+                        oss << std::setfill('0') << std::internal;
+                    }
+                    oss << std::setw(width) << val;
+                    literal += oss.str();
+                } else {
+                    throw not_implemented_exception("format() only supports %s, %[0][width]d and %[0][width][.precision]f");
+                }
+            }
+            flush_literal();
+            if (arg_idx < args.count()) {
+                throw raised_exception("not all arguments converted during string formatting");
+            }
             return mk_val<value_string>(result);
         }},
         {"int", [](const func_args & args) -> value {
