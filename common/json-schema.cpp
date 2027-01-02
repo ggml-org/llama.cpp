@@ -221,6 +221,47 @@ class common_chat_schema_builder {
         return node;
     }
 
+    static double get_number_bound(const common_json & schema, const std::string & key, const std::string & path) {
+        const common_json & value = schema.at(key);
+        if (!value.is_number()) {
+            fail(path, key + " must be a number");
+        }
+        double d = value.get<double>();
+        if (!std::isfinite(d)) {
+            fail(path, key + " must be finite");
+        }
+        return d == 0.0 ? 0.0 : d;
+    }
+
+    common_chat_schema_ptr build_number(const common_json & schema, const std::string & path) {
+        auto node = std::make_unique<common_chat_schema_number>();
+        if (schema.contains("minimum")) {
+            node->has_minimum = true;
+            node->minimum     = get_number_bound(schema, "minimum", path);
+        }
+        if (schema.contains("exclusiveMinimum")) {
+            double v = get_number_bound(schema, "exclusiveMinimum", path);
+            if (!node->has_minimum || v > node->minimum || (v == node->minimum && !node->exclusive_minimum)) {
+                node->has_minimum       = true;
+                node->minimum           = v;
+                node->exclusive_minimum = true;
+            }
+        }
+        if (schema.contains("maximum")) {
+            node->has_maximum = true;
+            node->maximum     = get_number_bound(schema, "maximum", path);
+        }
+        if (schema.contains("exclusiveMaximum")) {
+            double v = get_number_bound(schema, "exclusiveMaximum", path);
+            if (!node->has_maximum || v < node->maximum || (v == node->maximum && !node->exclusive_maximum)) {
+                node->has_maximum       = true;
+                node->maximum           = v;
+                node->exclusive_maximum = true;
+            }
+        }
+        return node;
+    }
+
     common_chat_schema_ptr build_integer(const common_json & schema, const std::string & path) {
         auto node = std::make_unique<common_chat_schema_integer>();
         if (schema.contains("minimum")) {
@@ -336,7 +377,7 @@ class common_chat_schema_builder {
             return build_integer(schema, path);
         }
         if (type_name == "number") {
-            return std::make_unique<common_chat_schema_number>();
+            return build_number(schema, path);
         }
         if (type_name == "boolean") {
             return std::make_unique<common_chat_schema_boolean>();

@@ -163,6 +163,13 @@ struct common_chat_schema_boolean : common_chat_schema {
 struct common_chat_schema_number : common_chat_schema {
     static constexpr node_kind KIND = KIND_NUMBER;
 
+    bool   has_minimum       = false;
+    bool   has_maximum       = false;
+    bool   exclusive_minimum = false;
+    bool   exclusive_maximum = false;
+    double minimum           = 0.0;
+    double maximum           = 0.0;
+
     node_kind kind() const override { return KIND; }
 };
 

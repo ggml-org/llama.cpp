@@ -1337,8 +1337,6 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         ""
     });
 
-    // NOTE: The number child has a minimum and maximum but the parser does not store bounds for number.
-    // NOTE: So the grammar is an unbounded integer, so the issue's 0-100 isn't enforced. This is an existing limitation of the parser.
     test({
         SUCCESS,
         "allOf with plain integer and number schemas",
@@ -1349,10 +1347,77 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             ]
         })""",
         R"""(
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
-            root ::= ("-"? integral-part)
+            root ::= ([0-9] | ([1-8] [0-9] | [9] [0-9]) | "100")
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
+    });
+
+    test({
+        SUCCESS,
+        "number min 0 max 10",
+        R"""({
+            "type": "number",
+            "minimum": 0,
+            "maximum": 10
+        })""",
+        R"""(
+            decimal-part ::= [0-9]{1,16}
+            root ::= (([0-9]) ("." decimal-part)? | "10" ("." "0"{1,16})?)
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "number exclusive min 0 max 10",
+        R"""({
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 10
+        })""",
+        R"""(
+            decimal-part ::= [0-9]{1,16}
+            root ::= ("0" "." ("0"{0,15} [1-9] [0-9]{0,15}) | ([1-9]) ("." decimal-part)?)
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "allOf with two bounded number schemas",
+        R"""({
+            "allOf": [
+                {"type": "number", "minimum": 0},
+                {"type": "number", "maximum": 10}
+            ]
+        })""",
+        R"""(
+            decimal-part ::= [0-9]{1,16}
+            root ::= (([0-9]) ("." decimal-part)? | "10" ("." "0"{1,16})?)
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        FAILURE,
+        "number with empty range",
+        R"""({
+            "type": "number",
+            "minimum": 5,
+            "maximum": 2
+        })""",
+        ""
+    });
+
+    test({
+        FAILURE,
+        "number with empty exclusive range",
+        R"""({
+            "type": "number",
+            "minimum": 5,
+            "exclusiveMaximum": 5
+        })""",
+        ""
     });
 
     test({
