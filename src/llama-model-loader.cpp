@@ -1366,30 +1366,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        if (is_lazy) {
-            if (is_matmul_weight) {
-                matmul_weight_bufts[tn.str()] = lazy_read::buft();
-            }
-            return lazy_read::buft();
-        }
-
-        // select the buffer type for this tensor
-        const buft_list_t * buft_list;
-        switch (info.layer) {
-            case LLM_TENSOR_LAYER_INPUT:
-                buft_list = buft_list_input;
-                break;
-            case LLM_TENSOR_LAYER_OUTPUT:
-                buft_list = buft_list_output;
-                break;
-            case LLM_TENSOR_LAYER_REPEATING:
-                GGML_ASSERT(buft_list_layer != nullptr);
-                buft_list = buft_list_layer;
-                break;
-            default:
-                GGML_ABORT("invalid layer %d for tensor %s", info.layer, tn.str().c_str());
-        }
-
+        // resolve the overrides before the lazy-read check: an explicit -ot must win over the
+        // lazy-read optimization, which returns early and silently ignores it
         ggml_backend_buffer_type_t buft = nullptr;
 
         // check overrides
@@ -1418,6 +1396,30 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     break;
                 }
             }
+        }
+
+        if (is_lazy && !buft) {
+            if (is_matmul_weight) {
+                matmul_weight_bufts[tn.str()] = lazy_read::buft();
+            }
+            return lazy_read::buft();
+        }
+
+        // select the buffer type for this tensor
+        const buft_list_t * buft_list;
+        switch (info.layer) {
+            case LLM_TENSOR_LAYER_INPUT:
+                buft_list = buft_list_input;
+                break;
+            case LLM_TENSOR_LAYER_OUTPUT:
+                buft_list = buft_list_output;
+                break;
+            case LLM_TENSOR_LAYER_REPEATING:
+                GGML_ASSERT(buft_list_layer != nullptr);
+                buft_list = buft_list_layer;
+                break;
+            default:
+                GGML_ABORT("invalid layer %d for tensor %s", info.layer, tn.str().c_str());
         }
 
         if (!buft) {
