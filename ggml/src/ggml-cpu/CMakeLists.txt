@@ -618,7 +618,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         endif()
 
         ggml_add_cpu_backend_features(${GGML_CPU_NAME} s390 ${ARCH_DEFINITIONS})
-    elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "wasm")
+    elseif (GGML_SYSTEM_ARCH STREQUAL "wasm")
         message(STATUS "Wasm detected")
         list (APPEND GGML_CPU_SOURCES ggml-cpu/arch/wasm/quants.c)
     else()
