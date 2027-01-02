@@ -2109,6 +2109,24 @@ static webgpu_encoded_op ggml_webgpu_mul_mat_id_vec(webgpu_context & ctx,
     shader_lib_ctx.dst                            = dst;
     shader_lib_ctx.supports_subgroups             = ctx->global_ctx->capabilities.supports_subgroups;
     shader_lib_ctx.max_wg_size = ctx->global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+    shader_lib_ctx.supports_dot_product = ctx->global_ctx->capabilities.supports_dot_product;
+    shader_lib_ctx.vendor               = ctx->global_ctx->vendor;
+
+    std::vector<webgpu_dispatch_desc> dispatches;
+
+    const bool use_mmvq =
+        ggml_webgpu_can_use_mmvq(src0, src1, 1, shader_lib_ctx.supports_dot_product, shader_lib_ctx.vendor);
+    wgpu::BindGroupEntry src1_entry;
+
+    if (use_mmvq) {
+        ggml_webgpu_quantize_q8_dispatch(ctx, src0, src1, dst, dispatches);
+        const wgpu::BindGroupEntry & q8_entry = dispatches[0].bind_group_entries[1];
+        src1_entry = ggml_webgpu_make_bind_group_entry(1, ggml_webgpu_tensor_buf(dst), q8_entry.offset, q8_entry.size);
+    } else {
+        src1_entry = ggml_webgpu_make_bind_group_entry(1, ggml_webgpu_tensor_buf(src1),
+                                                       ggml_webgpu_tensor_align_offset(ctx, src1),
+                                                       ggml_webgpu_tensor_binding_size(ctx, src1));
+    }
 
     webgpu_pipeline pipeline = ctx->shader_lib->get_mul_mat_id_vec_pipeline(shader_lib_ctx);
 
@@ -2131,8 +2149,7 @@ static webgpu_encoded_op ggml_webgpu_mul_mat_id_vec(webgpu_context & ctx,
     std::vector<wgpu::BindGroupEntry> entries = {
         ggml_webgpu_make_bind_group_entry(0, ggml_webgpu_tensor_buf(src0), ggml_webgpu_tensor_align_offset(ctx, src0),
                                           ggml_webgpu_tensor_binding_size(ctx, src0)),
-        ggml_webgpu_make_bind_group_entry(1, ggml_webgpu_tensor_buf(src1), ggml_webgpu_tensor_align_offset(ctx, src1),
-                                          ggml_webgpu_tensor_binding_size(ctx, src1)),
+        src1_entry,
         ggml_webgpu_make_bind_group_entry(2, ggml_webgpu_tensor_buf(src2), ggml_webgpu_tensor_align_offset(ctx, src2),
                                           ggml_webgpu_tensor_binding_size(ctx, src2)),
         ggml_webgpu_make_bind_group_entry(3, ggml_webgpu_tensor_buf(dst), ggml_webgpu_tensor_align_offset(ctx, dst),
@@ -2149,7 +2166,10 @@ static webgpu_encoded_op ggml_webgpu_mul_mat_id_vec(webgpu_context & ctx,
     uint32_t       total_wg       = output_groups * param_n_expert_used;
     compute_2d_workgroups(total_wg, max_wg_per_dim, wg_x, wg_y);
 
-    return ggml_backend_webgpu_build(ctx, pipeline, params, entries, wg_x, wg_y);
+    dispatches.push_back({
+        pipeline, std::move(params), std::move(entries), { wg_x, wg_y }
+    });
+    return ggml_backend_webgpu_build_multi(ctx, dispatches);
 }
 
 // upper bound on the number of slot tiles emitted by mul_mat_id_gather.wgsl
@@ -4984,8 +5004,18 @@ static size_t ggml_backend_webgpu_buffer_type_get_alloc_size(ggml_backend_buffer
                 if (src0 && src1) {
                     const size_t ids_cache_size = sizeof(uint32_t) * tensor->ne[1] * tensor->ne[2];
                     const size_t ids_tiles_size = ggml_webgpu_mul_mat_id_tiles_nbytes(tensor);
-                    res                         = ROUNDUP_POW2(
-                        res + ids_cache_size + ids_tiles_size +
+                    // the single-token mmvq path writes the q8 copy of one token's src1 rows after dst
+                    size_t       q8_src1_size   = 0;
+                    if (ggml_webgpu_can_use_mmvq(src0, src1, 1,
+                                                 ctx->webgpu_global_ctx->capabilities.supports_dot_product,
+                                                 ctx->webgpu_global_ctx->vendor)) {
+                        q8_src1_size =
+                            ROUNDUP_POW2(src1->ne[1] * (36 /* sizeof(q8_1) */ * (src1->ne[0] / /* block_size */ 32)),
+                                         WEBGPU_STORAGE_BUF_BINDING_MULT) +
+                            ctx->webgpu_global_ctx->capabilities.limits.minStorageBufferOffsetAlignment;
+                    }
+                    res = ROUNDUP_POW2(
+                        res + ids_cache_size + ids_tiles_size + q8_src1_size +
                             ctx->webgpu_global_ctx->capabilities.limits.minStorageBufferOffsetAlignment * 2,
                         WEBGPU_STORAGE_BUF_BINDING_MULT);
                 }

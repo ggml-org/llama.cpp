@@ -1205,10 +1205,11 @@ struct ggml_webgpu_mul_mat_id_pipeline_key {
     uint32_t  n_experts;
     uint32_t  num_cols;
     int       vectorized;
+    bool      use_mmvq;
 
     bool operator==(const ggml_webgpu_mul_mat_id_pipeline_key & other) const {
         return src0_type == other.src0_type && src1_type == other.src1_type && n_experts == other.n_experts &&
-               num_cols == other.num_cols && vectorized == other.vectorized;
+               num_cols == other.num_cols && vectorized == other.vectorized && use_mmvq == other.use_mmvq;
     }
 };
 
@@ -1220,6 +1221,7 @@ struct ggml_webgpu_mul_mat_id_pipeline_key_hash {
         ggml_webgpu_hash_combine(seed, key.n_experts);
         ggml_webgpu_hash_combine(seed, key.num_cols);
         ggml_webgpu_hash_combine(seed, key.vectorized);
+        ggml_webgpu_hash_combine(seed, key.use_mmvq);
         return seed;
     }
 };
@@ -2988,6 +2990,8 @@ class ggml_webgpu_shader_lib {
                           (context.src0->type == GGML_TYPE_F32 || context.src0->type == GGML_TYPE_F16)) ?
                              1 :
                              0;
+        key.use_mmvq =
+            ggml_webgpu_can_use_mmvq(context.src0, context.src1, 1, context.supports_dot_product, context.vendor);
 
         auto it = mul_mat_id_vec_pipelines.find(key);
         if (it != mul_mat_id_vec_pipelines.end()) {
@@ -3043,6 +3047,15 @@ class ggml_webgpu_shader_lib {
                     defines.push_back("MUL_ACC_" + type_upper);
                     defines.push_back("U32_DEQUANT_HELPERS");
                     defines.push_back("SRC0_INNER_TYPE=u32");
+                    if (key.use_mmvq) {
+                        const bool k_layout =
+                            context.src0->type == GGML_TYPE_Q1_0 ||
+                            (context.src0->type >= GGML_TYPE_Q2_K && context.src0->type <= GGML_TYPE_Q6_K);
+                        defines.push_back(k_layout ? "K_QUANTS_HANDLING" : "LEGACY_QUANTS_HANDLING");
+                        defines.push_back("MMVQ");
+                        defines.push_back("Q8_1_T");
+                        variant += "_mmvq";
+                    }
                     switch (context.src0->type) {
                         case GGML_TYPE_IQ1_S:
                         case GGML_TYPE_IQ1_M:

@@ -143,17 +143,20 @@ fn get_dm(block_byte_base: u32) -> vec2<f32> {
 #ifdef MUL_ACC_MXFP4
 #define BLOCK_SIZE_BYTES 17
 #define B_DS_TYPE f32
+// kvalues_mxfp4 as packed i8; select instead of an indexed array keeps the lookup in registers.
+fn mxfp4_lut(x: u32) -> u32 {
+    var r = 0u;
+    for (var b = 0u; b < 4u; b++) {
+        let n = (x >> (8u * b)) & 0xFu;
+        let upper = (n & 4u) != 0u;
+        let w = select(select(0x03020100u, 0x0C080604u, upper), select(0xFDFEFF00u, 0xF4F8FAFCu, upper), n >= 8u);
+        r |= ((w >> (8u * (n & 3u))) & 0xFFu) << (8u * b);
+    }
+    return r;
+}
 fn repack_a(block_byte_base: u32, inner_id: u32) -> vec2<u32> {
     let qs_packed = load_u32_at_src0(block_byte_base + 1u + 4u * inner_id);
-
-    var lo = 0u;
-    var hi = 0u;
-    for (var b = 0u; b < 4u; b++) {
-        let q_byte = byte_of(qs_packed, b);
-        lo |= (bitcast<u32>(kvalues_mxfp4[q_byte & 0xFu]) & 0xFFu) << (8u * b);
-        hi |= (bitcast<u32>(kvalues_mxfp4[q_byte >> 4u]) & 0xFFu) << (8u * b);
-    }
-    return vec2<u32>(lo, hi);
+    return vec2<u32>(mxfp4_lut(qs_packed & 0x0F0F0F0Fu), mxfp4_lut((qs_packed >> 4u) & 0x0F0F0F0Fu));
 }
 fn repack_b_dm(block: u32) -> B_DS_TYPE {
     return B_DS_TYPE(src1q[block].d);
