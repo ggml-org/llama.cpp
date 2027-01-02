@@ -861,6 +861,9 @@ struct ggml_gallocr;
 // true if another allocator uses the compute buffers of galloc, see ggml_gallocr_new_child
 bool ggml_gallocr_buf_pool_shared(struct ggml_gallocr * galloc);
 
+// allocator whose tensors ggml_gallocr_alloc_graph initializes, NULL outside of it
+struct ggml_gallocr * ggml_gallocr_get_cur(void);
+
 #ifdef __cplusplus
 }
 #endif
