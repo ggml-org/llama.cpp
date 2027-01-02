@@ -341,7 +341,7 @@ struct mtmd_image_tokens {
         return { (uint32_t) e.nx() * nx / ref.nx(), (uint32_t) e.ny() * ny / ref.ny() };
     }
 
-    bool can_batch_with(const mtmd_image_tokens & other) {
+    bool can_batch_with(const mtmd_image_tokens & other) const {
         // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
         if (nx != other.nx || ny != other.ny || pos != other.pos || pos == MTMD_POS_TYPE_CANVAS) {
             return false;
@@ -351,7 +351,7 @@ struct mtmd_image_tokens {
             batch_f32.entries[0].get_size() == other.batch_f32.entries[0].get_size();
     }
 
-    mtmd_image_tokens clone() {
+    mtmd_image_tokens clone() const {
         return mtmd_image_tokens{
             nx,
             ny,
@@ -430,7 +430,7 @@ struct mtmd_audio_tokens {
         return false;
     }
 
-    mtmd_audio_tokens clone() {
+    mtmd_audio_tokens clone() const {
         return mtmd_audio_tokens{
             n_tokens,
             batch_f32.clone(),
@@ -474,8 +474,9 @@ using mtmd_audio_tokens_ptr = std::unique_ptr<mtmd_audio_tokens>;
 struct mtmd_input_chunk {
     mtmd_input_chunk_type type;
     std::vector<llama_token> tokens_text;
-    mtmd_image_tokens_ptr tokens_image;
-    mtmd_audio_tokens_ptr tokens_audio;
+    // shared between copies of the chunk, so it must stay read-only
+    std::shared_ptr<const mtmd_image_tokens> tokens_image;
+    std::shared_ptr<const mtmd_audio_tokens> tokens_audio;
 
     bool can_batch_with(const mtmd_input_chunk & other) const {
         if (type != other.type) {
@@ -537,15 +538,17 @@ struct mtmd_input_chunk {
         }
 
         if (ser.read<bool>()) {
-            tokens_image = std::make_unique<mtmd_image_tokens>();
-            tokens_image->deserialize(ser);
+            auto loaded = std::make_unique<mtmd_image_tokens>();
+            loaded->deserialize(ser);
+            tokens_image = std::move(loaded);
         } else {
             tokens_image.reset();
         }
 
         if (ser.read<bool>()) {
-            tokens_audio = std::make_unique<mtmd_audio_tokens>();
-            tokens_audio->deserialize(ser);
+            auto loaded = std::make_unique<mtmd_audio_tokens>();
+            loaded->deserialize(ser);
+            tokens_audio = std::move(loaded);
         } else {
             tokens_audio.reset();
         }
@@ -5029,7 +5032,8 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     // represent the whole batch as one single chunk
     mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(batch->entries[0]));
     if (batch_chunk->tokens_image) {
-        auto & b0_f32 = batch_chunk->tokens_image->batch_f32;
+        auto merged = std::make_unique<mtmd_image_tokens>(batch_chunk->tokens_image->clone());
+        auto & b0_f32 = merged->batch_f32;
         // copy all entries from other chunks into the first chunk's batch_f32
         // note: skip first entry because it's already in batch_chunk
         for (size_t ic = 1; ic < batch->entries.size(); ic++) {
@@ -5040,8 +5044,10 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
                 b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
             }
         }
+        batch_chunk->tokens_image = std::move(merged);
     } else if (batch_chunk->tokens_audio) {
-        auto & b0_f32 = batch_chunk->tokens_audio->batch_f32;
+        auto merged = std::make_unique<mtmd_audio_tokens>(batch_chunk->tokens_audio->clone());
+        auto & b0_f32 = merged->batch_f32;
         // copy all entries from other chunks into the first chunk's batch_f32
         // note: skip first entry because it's already in batch_chunk
         for (size_t ic = 1; ic < batch->entries.size(); ic++) {
@@ -5052,6 +5058,7 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
                 b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
             }
         }
+        batch_chunk->tokens_audio = std::move(merged);
     } else {
         LOG_ERR("%s: unsupported chunk type\n", __func__);
         return 1;
@@ -5378,23 +5385,8 @@ const char * mtmd_input_chunk_get_id(const mtmd_input_chunk * chunk) {
 }
 
 mtmd_input_chunk * mtmd_input_chunk_copy(const mtmd_input_chunk * chunk) {
-    mtmd_input_chunk * copy = new mtmd_input_chunk{
-        chunk->type,
-        chunk->tokens_text,
-        nullptr,
-        nullptr,
-    };
-    if (chunk->tokens_image) {
-        // copy the image tokens
-        copy->tokens_image = mtmd_image_tokens_ptr(new mtmd_image_tokens());
-        *copy->tokens_image = chunk->tokens_image->clone();
-    }
-    if (chunk->tokens_audio) {
-        // copy the audio tokens
-        copy->tokens_audio = mtmd_audio_tokens_ptr(new mtmd_audio_tokens());
-        *copy->tokens_audio = chunk->tokens_audio->clone();
-    }
-    return copy;
+    // the image/audio data is shared, not copied
+    return new mtmd_input_chunk(*chunk);
 }
 
 void mtmd_input_chunk_free(mtmd_input_chunk * chunk) {

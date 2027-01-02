@@ -579,6 +579,25 @@ MAKE_TEST(test_decoder_pos_minicpmv4_7) {
 }
 
 //
+// mtmd_input_chunk
+//
+
+MAKE_TEST(test_input_chunk_copy) {
+    mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+    const mtmd_input_chunk * chunk = chunks[1];
+    t.assert_true("is an image", mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE);
+    const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
+
+    mtmd::input_chunk_ptr copy(mtmd_input_chunk_copy(chunk));
+    t.assert_true("the image data is shared", mtmd_input_chunk_get_tokens_image(copy.get()) == mtmd_input_chunk_get_tokens_image(chunk));
+
+    // the copy outlives the original
+    chunks.ptr.reset();
+    t.assert_equal("token count", n_tokens, mtmd_input_chunk_get_n_tokens(copy.get()));
+    t.assert_equal("id", std::string("image_1"), std::string(mtmd_input_chunk_get_id(copy.get())));
+}
+
+//
 // mtmd_helper video
 //
 
