@@ -52,6 +52,11 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    if (ctx == nullptr) {
+        LOG_ERR("%s: failed to create context\n", __func__);
+        return 1;
+    }
+
     // print system information
     {
         LOG_INF("\n");
