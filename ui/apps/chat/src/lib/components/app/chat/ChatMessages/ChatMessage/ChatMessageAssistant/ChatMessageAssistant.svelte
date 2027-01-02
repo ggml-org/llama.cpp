@@ -208,7 +208,12 @@
 	{/if}
 
 	{#if displayedModel}
-		<div class={['info my-4 grid gap-4 tabular-nums', hidesStatsUntilHover && 'message-meta']}>
+		<div
+			class={[
+				'info my-4 grid grid-cols-1 gap-4 tabular-nums',
+				hidesStatsUntilHover && 'message-meta'
+			]}
+		>
 			<div class="inline-flex flex-wrap items-start gap-2 text-caption text-muted-foreground">
 				<ChatMessageAssistantModel
 					{displayedModel}

@@ -88,7 +88,7 @@
 			<!-- Reading stats sourced from the assistant message that followed this turn -->
 			<div
 				class={[
-					'info grid w-full justify-items-end gap-4 tabular-nums',
+					'info grid w-full grid-cols-1 justify-items-end gap-4 tabular-nums',
 					hidesStatsUntilHover && 'message-meta'
 				]}
 			>
@@ -106,7 +106,7 @@
 			{@const liveStats = processingState.getLiveProcessingStats()}
 			<!-- The row's room is there from the moment the prompt is sent, so the
 			     reply below does not get pushed down when the first numbers arrive. -->
-			<div class="info grid min-h-5.5 w-full justify-items-end gap-4 tabular-nums">
+			<div class="info grid min-h-5.5 w-full grid-cols-1 justify-items-end gap-4 tabular-nums">
 				{#if liveStats}
 					<div
 						class="inline-flex flex-wrap items-start justify-end gap-2 text-caption text-muted-foreground"
