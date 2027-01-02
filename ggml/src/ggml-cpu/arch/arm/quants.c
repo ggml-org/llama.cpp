@@ -4631,6 +4631,7 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     UNUSED(by);
     UNUSED(bs);
     assert(n % QK_K == 0);
+    static_assert(QK_K == 256, "QK_K must be 256");
 
     const block_iq4_xs * GGML_RESTRICT x = vx;
     const block_q8_K   * GGML_RESTRICT y = vy;
@@ -4638,45 +4639,95 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     const int nb = n / QK_K;
 
 #if defined __ARM_NEON
-    const int8x16_t values = vld1q_s8(kvalues_iq4nl);
-    const uint8x16_t m4b = vdupq_n_u8(0x0f);
-    ggml_uint8x16x2_t q4bits;
-    ggml_int8x16x4_t q4b;
-    ggml_int8x16x4_t q8b;
-    int32x4_t prod_1, prod_2;
+    const int8x16_t  values = vld1q_s8(kvalues_iq4nl);
+    const uint8x16_t m4b    = vdupq_n_u8(0x0f);
+    const int32x4_t  vzero  = vdupq_n_s32(0);
 
     float sumf = 0;
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+    static const int32_t k_sh_shift[4] = { 4, 0, -4, -8 };
+    const int32x4_t  sh_shift = vld1q_s32(k_sh_shift);
+    const uint32x4_t m4_32    = vdupq_n_u32(0x0f);
+    const uint32x4_t m30_32   = vdupq_n_u32(0x30);
+    const int32x4_t  v32_32   = vdupq_n_s32(32);
+
+    for (int ibl = 0; ibl < nb; ++ibl) {
+
+        const int8_t  * q8 = y[ibl].qs;
+        const uint8_t * q4 = x[ibl].qs;
+
+        uint32_t sl;
+        memcpy(&sl, x[ibl].scales_l, sizeof(sl));
+        const uint32x4_t sl_u32     = vmovl_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(sl)))));
+        const uint32x4_t sh_shifted = vshlq_u32(vdupq_n_u32(x[ibl].scales_h), sh_shift);
+        const int32x4_t  ls1        = vsubq_s32(vreinterpretq_s32_u32(vorrq_u32(vandq_u32(sl_u32, m4_32), vandq_u32(sh_shifted, m30_32))), v32_32);
+        const int32x4_t  ls2        = vsubq_s32(vreinterpretq_s32_u32(vorrq_u32(vshrq_n_u32(sl_u32, 4),   vandq_u32(vshrq_n_u32(sh_shifted, 2), m30_32))), v32_32);
+
+        int32x4_t sumi1 = vzero;
+        int32x4_t sumi2 = vzero;
+
+        #define IQ4_XS_ACCUM(lane)                                                                          \
+            do {                                                                                            \
+                const uint8x16_t q4b0 = vld1q_u8(q4 +  0);                                                  \
+                const uint8x16_t q4b1 = vld1q_u8(q4 + 16);                                                  \
+                q4 += 32;                                                                                   \
+                const int8x16_t  q8_0 = vld1q_s8(q8 +  0);                                                  \
+                const int8x16_t  q8_1 = vld1q_s8(q8 + 16);                                                  \
+                const int8x16_t  q8_2 = vld1q_s8(q8 + 32);                                                  \
+                const int8x16_t  q8_3 = vld1q_s8(q8 + 48);                                                  \
+                q8 += 64;                                                                                   \
+                const int8x16_t q4_0 = ggml_vqtbl1q_s8(values, vandq_u8  (q4b0, m4b));                      \
+                const int8x16_t q4_1 = ggml_vqtbl1q_s8(values, vshrq_n_u8(q4b0, 4));                        \
+                const int8x16_t q4_2 = ggml_vqtbl1q_s8(values, vandq_u8  (q4b1, m4b));                      \
+                const int8x16_t q4_3 = ggml_vqtbl1q_s8(values, vshrq_n_u8(q4b1, 4));                        \
+                const int32x4_t prod_1 = ggml_vdotq_s32(ggml_vdotq_s32(vzero, q4_0, q8_0), q4_1, q8_1);     \
+                const int32x4_t prod_2 = ggml_vdotq_s32(ggml_vdotq_s32(vzero, q4_2, q8_2), q4_3, q8_3);     \
+                sumi1 = vmlaq_laneq_s32(sumi1, prod_1, ls1, lane);                                          \
+                sumi2 = vmlaq_laneq_s32(sumi2, prod_2, ls2, lane);                                          \
+            } while (0)
+
+        IQ4_XS_ACCUM(0);
+        IQ4_XS_ACCUM(1);
+        IQ4_XS_ACCUM(2);
+        IQ4_XS_ACCUM(3);
+
+        #undef IQ4_XS_ACCUM
+
+        sumf += GGML_CPU_FP16_TO_FP32(x[ibl].d) * y[ibl].d * vaddvq_s32(vaddq_s32(sumi1, sumi2));
+    }
+#else
     for (int ibl = 0; ibl < nb; ++ibl) {
 
         const int8_t  * q8 = y[ibl].qs;
         const uint8_t * q4 = x[ibl].qs;
         uint16_t h = x[ibl].scales_h;
 
-        int sumi1 = 0, sumi2 = 0;
+        int32x4_t sumi1 = vzero;
+        int32x4_t sumi2 = vzero;
         for (int ib = 0; ib < QK_K/64; ++ib) {
 
-            q4bits = ggml_vld1q_u8_x2(q4); q4 += 32;
-            q8b    = ggml_vld1q_s8_x4(q8); q8 += 64;
+            const ggml_uint8x16x2_t q4bits = ggml_vld1q_u8_x2(q4); q4 += 32;
+            const ggml_int8x16x4_t  q8b    = ggml_vld1q_s8_x4(q8); q8 += 64;
 
-            q4b.val[0] = ggml_vqtbl1q_s8(values, vandq_u8  (q4bits.val[0], m4b));
-            q4b.val[1] = ggml_vqtbl1q_s8(values, vshrq_n_u8(q4bits.val[0], 4));
-            q4b.val[2] = ggml_vqtbl1q_s8(values, vandq_u8  (q4bits.val[1], m4b));
-            q4b.val[3] = ggml_vqtbl1q_s8(values, vshrq_n_u8(q4bits.val[1], 4));
+            const int8x16_t q4_0 = ggml_vqtbl1q_s8(values, vandq_u8  (q4bits.val[0], m4b));
+            const int8x16_t q4_1 = ggml_vqtbl1q_s8(values, vshrq_n_u8(q4bits.val[0], 4));
+            const int8x16_t q4_2 = ggml_vqtbl1q_s8(values, vandq_u8  (q4bits.val[1], m4b));
+            const int8x16_t q4_3 = ggml_vqtbl1q_s8(values, vshrq_n_u8(q4bits.val[1], 4));
 
-            prod_1 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), q4b.val[0], q8b.val[0]), q4b.val[1], q8b.val[1]);
-            prod_2 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), q4b.val[2], q8b.val[2]), q4b.val[3], q8b.val[3]);
+            const int32x4_t prod_1 = ggml_vdotq_s32(ggml_vdotq_s32(vzero, q4_0, q8b.val[0]), q4_1, q8b.val[1]);
+            const int32x4_t prod_2 = ggml_vdotq_s32(ggml_vdotq_s32(vzero, q4_2, q8b.val[2]), q4_3, q8b.val[3]);
 
-            int ls1 = ((x[ibl].scales_l[ib] & 0xf) | ((h << 4) & 0x30)) - 32;
-            int ls2 = ((x[ibl].scales_l[ib] >>  4) | ((h << 2) & 0x30)) - 32;
+            const int32_t ls1 = ((x[ibl].scales_l[ib] & 0xf) | ((h << 4) & 0x30)) - 32;
+            const int32_t ls2 = ((x[ibl].scales_l[ib] >>  4) | ((h << 2) & 0x30)) - 32;
             h >>= 4;
-            sumi1 += vaddvq_s32(prod_1) * ls1;
-            sumi2 += vaddvq_s32(prod_2) * ls2;
-
+            sumi1 = vmlaq_n_s32(sumi1, prod_1, ls1);
+            sumi2 = vmlaq_n_s32(sumi2, prod_2, ls2);
         }
 
-        sumf += GGML_CPU_FP16_TO_FP32(x[ibl].d) * y[ibl].d * (sumi1 + sumi2);
+        sumf += GGML_CPU_FP16_TO_FP32(x[ibl].d) * y[ibl].d * vaddvq_s32(vaddq_s32(sumi1, sumi2));
     }
+#endif // defined(__aarch64__) || defined(_M_ARM64)
 
     *s = sumf;
 
