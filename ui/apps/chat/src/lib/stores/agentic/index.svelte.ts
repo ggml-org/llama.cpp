@@ -501,6 +501,8 @@ class AgenticStore {
 		let totalToolCallCount = 0;
 		let lastStreamingToolCallName = '';
 		let lastStreamingToolCallArgsLength = 0;
+		// event.turn starts at 1 again after a continue at the turn limit, so it cannot tell the first turn
+		let isFirstTurn = true;
 
 		for await (const event of events) {
 			switch (event.type) {
@@ -510,7 +512,9 @@ class AgenticStore {
 					lastStreamingToolCallArgsLength = 0;
 
 					// the caller created the first turn's assistant message
-					if (event.turn > 1 && createAssistantMessage) await createAssistantMessage();
+					if (!isFirstTurn && createAssistantMessage) await createAssistantMessage();
+
+					isFirstTurn = false;
 
 					break;
 
