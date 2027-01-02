@@ -496,7 +496,7 @@ static __global__ void ggml_cuda_mmvq_moe_kernel(
     }
 
     const uint32_t token_idx   = threadIdx.y;
-    const int      row0        = c_rows_per_block*blockIdx.x;
+    const int      row0        = c_rows_per_block*(blockIdx.x + blockIdx.z*gridDim.x);
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 
@@ -618,11 +618,17 @@ static void ggml_cuda_mmvq_moe_launch(
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride,
-        const int warp_size, const int nchannels_dst, cudaStream_t stream) {
+        const int warp_size, const int nchannels_dst, const int cc, cudaStream_t stream) {
 
     constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
+    dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
+
+    const int stripe = ggml_cuda_mmvq_get_moe_row_stripe(cc);
+    if (stripe > 0 && nchannels_dst > 1 && nblocks_rows > stripe && nblocks_rows % stripe == 0) {
+        block_nums.x = stripe;
+        block_nums.z = nblocks_rows / stripe;
+    }
     const dim3 block_dims(warp_size, ncols_dst);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
@@ -736,7 +742,7 @@ static void ggml_cuda_mmvq_switch_ncols_dst(
             vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+            ncols_dst, ids_stride, warp_size, nchannels_dst, cc, stream);
         return;
     }
 

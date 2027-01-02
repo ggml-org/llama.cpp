@@ -414,6 +414,12 @@ static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config_moe(
     return ggml_cuda_mmvq_get_config_moe_pascal_older(type, J, k_mode);
 }
 
+// Number of row blocks that the MoE kernel runs for all expert slots before it moves on to the next rows (0: all rows of one slot first).
+// Tokens that share an expert then read its rows shortly after each other. Should not affect results, only speed.
+static constexpr __host__ int ggml_cuda_mmvq_get_moe_row_stripe(const int cc) {
+    return GGML_CUDA_CC_IS_RDNA3_5(cc) ? 8 : 0;
+}
+
 static constexpr __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config_moe(
         ggml_type type, int J, ggml_cuda_mmvq_k_mode k_mode) {
 #ifdef GGML_USE_HIP
