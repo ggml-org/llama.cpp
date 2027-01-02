@@ -81,6 +81,8 @@ struct rpc_server_params {
     bool                     use_cache   = false;
     int                      n_threads   = std::max(1U, std::thread::hardware_concurrency()/2);
     std::vector<std::string> devices;
+    size_t                   expert_cache_mib = 0;
+    std::string              expert_cache_dev;
 };
 
 static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
@@ -92,6 +94,8 @@ static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
     fprintf(stderr, "  -H, --host HOST                  host to bind to (default: %s)\n", params.host.c_str());
     fprintf(stderr, "  -p, --port PORT                  port to bind to (default: %d)\n", params.port);
     fprintf(stderr, "  -c, --cache                      enable local file cache\n");
+    fprintf(stderr, "  --expert-cache N                 keep up to N MiB of hot MoE experts that are in the CPU memory on a GPU (default: 0, disabled)\n");
+    fprintf(stderr, "  --expert-cache-device DEV        device for the expert cache (default: the GPU with the most free memory)\n");
     fprintf(stderr, "\n");
 }
 
@@ -139,6 +143,16 @@ static bool rpc_server_params_parse(int argc, char ** argv, rpc_server_params & 
             }
         } else if (arg == "-c" || arg == "--cache") {
             params.use_cache = true;
+        } else if (arg == "--expert-cache") {
+            if (++i >= argc) {
+                return false;
+            }
+            params.expert_cache_mib = std::stoul(argv[i]);
+        } else if (arg == "--expert-cache-device") {
+            if (++i >= argc) {
+                return false;
+            }
+            params.expert_cache_dev = argv[i];
         } else if (arg == "-h" || arg == "--help") {
             print_usage(argc, argv, params);
             exit(0);
@@ -247,6 +261,16 @@ int main(int argc, char * argv[]) {
         return 1;
     }
 
-    start_server_fn(endpoint.c_str(), cache_dir, params.n_threads, devices.size(), devices.data());
+    ggml_backend_dev_t expert_cache_dev = nullptr;
+    if (!params.expert_cache_dev.empty()) {
+        expert_cache_dev = ggml_backend_dev_by_name(params.expert_cache_dev.c_str());
+        if (std::find(devices.begin(), devices.end(), expert_cache_dev) == devices.end()) {
+            fprintf(stderr, "error: the expert cache device %s is not one of the served devices\n", params.expert_cache_dev.c_str());
+            return 1;
+        }
+    }
+
+    start_server_fn(endpoint.c_str(), cache_dir, params.n_threads, devices.size(), devices.data(),
+                    expert_cache_dev, params.expert_cache_mib * 1024 * 1024);
     return 0;
 }
