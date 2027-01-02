@@ -92,6 +92,7 @@ struct server_model_meta {
     bool hidden = false; // hidden from GET /models, but still accept if requested
     json architecture = server_model_architecture_json(false, false, false, {"text"});
     uint32_t n_ctx_train = 0; // trained context, read from the GGUF metadata; 0 when unknown
+    json chat_caps; // chat template capabilities, same shape as /props chat_template_caps, from the GGUF metadata; null when unknown
 
     // only populated with --models-memory-margin, see server_models_sched
     server_model_memory_info memory = {};
