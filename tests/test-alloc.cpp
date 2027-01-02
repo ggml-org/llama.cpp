@@ -1299,6 +1299,62 @@ static void test_sched_grow_graph_size() {
     GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), assigned) == backends[0]);
 }
 
+static void test_sched_realloc_after_backend_switch() {
+    dummy_backend backend_0 = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_1 = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
+
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
+
+    auto make_graph = [&](ggml_context * ctx, size_t n_elems, ggml_backend_t backend) {
+        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_elems);
+        ggml_set_input(a);
+        ggml_tensor * out = ggml_scale(ctx, a, 2.0f);
+        ggml_set_output(out);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_tensor_backend(sched.get(), out, backend);
+        return gf;
+    };
+
+    // reserve buffers for the worst-case size on backend 0
+    size_t reserved_size = 0;
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        (void) graph;
+        ggml_cgraph * gf = make_graph(ctx, 512, backends[0]);
+        GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), gf));
+        reserved_size = ggml_backend_sched_get_buffer_size(sched.get(), backends[0]);
+    }
+
+    // switch to backend 1 (e.g. warmup/decode batch on CPU), overwriting the reserved plan
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        (void) graph;
+        ggml_cgraph * gf = make_graph(ctx, 128, backends[1]);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), gf));
+    }
+
+    // switch back to backend 0 with a smaller tensor than what was reserved
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        (void) graph;
+        ggml_cgraph * gf = make_graph(ctx, 128, backends[0]);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), gf));
+    }
+
+    // same backends and graph size, growing tensor still within the reserved buffer size
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        (void) graph;
+        ggml_cgraph * gf = make_graph(ctx, 256, backends[0]);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), gf));
+        GGML_ASSERT(ggml_backend_sched_get_buffer_size(sched.get(), backends[0]) == reserved_size);
+    }
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1473,6 +1529,7 @@ int main() {
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
+    run("test_sched_realloc_after_backend_switch", test_sched_realloc_after_backend_switch);
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
