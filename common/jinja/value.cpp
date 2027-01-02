@@ -919,6 +919,27 @@ static value string_strip_impl(const func_args & args, bool left, bool right) {
     return mk_val<value_string>(val_input->as_string().strip(left, right, val_chars->as_string().str()));
 }
 
+// Python allows a single underscore between digits and just after a base prefix.
+static void strip_digit_separators(std::string & s, int base = 10, size_t prefix_end = 0) {
+    auto is_digit = [base](char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0' < base;
+        }
+        const int lower = std::tolower(static_cast<unsigned char>(c));
+        return lower >= 'a' && lower - 'a' + 10 < base;
+    };
+    const size_t first = s.find('_');
+    if (first == std::string::npos) {
+        return;
+    }
+    for (size_t i = first; i != std::string::npos; i = s.find('_', i + 1)) {
+        if (i == 0 || i + 1 == s.size() || (i != prefix_end && !is_digit(s[i - 1])) || !is_digit(s[i + 1])) {
+            return;
+        }
+    }
+    s.erase(std::remove(s.begin() + first, s.end(), '_'), s.end());
+}
+
 const func_builtins & value_string_t::get_builtins() const {
     static const func_builtins builtins = {
         {"default", default_value},
@@ -1133,6 +1154,7 @@ const func_builtins & value_string_t::get_builtins() const {
             // a matching prefix is also allowed when the base is 16, 8 or 2
             std::string int_str = str;
             int parse_base = base == 0 ? 10 : base;
+            size_t prefix_end = 0;
             size_t prefix_pos = !str.empty() && (str[0] == '+' || str[0] == '-') ? 1 : 0;
             if (prefix_pos + 2 < str.size() && str[prefix_pos] == '0') {
                 const char c = str[prefix_pos + 1];
@@ -1146,12 +1168,13 @@ const func_builtins & value_string_t::get_builtins() const {
                 }
                 if (prefix_base != 0 && (base == 0 || base == prefix_base)) {
                     parse_base = prefix_base;
-                    // stoll does not know the 0o prefix, drop "0o" or "0b" and keep the sign
-                    // only if a digit or letter follows, else "0o-17" would turn into "-17"
-                    if (prefix_base != 16 && std::isalnum(static_cast<unsigned char>(str[prefix_pos + 2]))) {
-                        int_str.erase(prefix_pos, 2);
-                    }
+                    prefix_end = prefix_pos + 2;
                 }
+            }
+            strip_digit_separators(int_str, parse_base, prefix_end);
+            // Drop 0o or 0b only before a digit, so "0o-17" does not become "-17".
+            if (prefix_end && parse_base != 16 && std::isdigit(static_cast<unsigned char>(int_str[prefix_end]))) {
+                int_str.erase(prefix_pos, 2);
             }
             try {
                 size_t pos = 0;
@@ -1163,6 +1186,7 @@ const func_builtins & value_string_t::get_builtins() const {
                 // try the float parse below
             }
             // like jinja2, fall back to int(float(str)), so "1e3"|int is 1000
+            strip_digit_separators(str);
             // std::stod accepts hex floats like "0x10", but python does not
             if (str.find_first_of("xX") == std::string::npos) {
                 try {
@@ -1182,7 +1206,8 @@ const func_builtins & value_string_t::get_builtins() const {
             args.ensure_vals<value_string>();
             value val_default = args.get_kwarg_or_pos("default", 1);
             // remove leading and trailing whitespace so the parser must use the whole string
-            const std::string str = args.get_pos(0)->as_string().strip(true, true).str();
+            std::string str = args.get_pos(0)->as_string().strip(true, true).str();
+            strip_digit_separators(str);
             // std::strtod accepts hex floats like "0x10", but python does not
             if (str.find_first_of("xX") == std::string::npos) {
                 // strtod is used instead of stod, because stod throws on overflow and underflow
