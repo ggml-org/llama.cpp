@@ -8,11 +8,21 @@
 // Opaque pipeline context -- owns all pinned buffers, streams, and events.
 struct ggml_cuda_ar_pipeline;
 
-// Allocate a pipeline for n_devices GPUs.
-// devices[] holds the GPU device IDs in rank order.
+// Other AllReduce implementation (NCCL/RCCL) that the pipeline can use for some tensor sizes.
+// Same contract as ggml_cuda_ar_allreduce.  If it returns false it must not have queued any work,
+// the pipeline then reduces the tensors itself.
+typedef bool (*ggml_cuda_ar_ext_fn)(void * ctx, ggml_tensor ** tensors);
+
+// Allocate a pipeline for n_devices GPUs and autotune it.
+// backends[] and devices[] hold the backends and their GPU device IDs in rank order.
+// peer_access tells whether peer access between the GPUs is enabled (GGML_CUDA_P2P),
+// which the P2P mailbox needs.
+// ext_fn (may be nullptr) is measured by the autotuning as well and is called with ext_ctx
+// for the tensor sizes where it is the fastest.
 // Returns nullptr on allocation failure.
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(
-    const int * devices, size_t n_devices);
+    ggml_backend_t * backends, const int * devices, size_t n_devices, bool peer_access,
+    ggml_cuda_ar_ext_fn ext_fn, void * ext_ctx);
 
 // Release all resources owned by the pipeline.
 void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * pipeline);
