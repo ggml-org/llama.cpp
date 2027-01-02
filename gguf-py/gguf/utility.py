@@ -230,9 +230,12 @@ class SafetensorRemote:
         if not parsed_url.scheme or not parsed_url.netloc:
             raise ValueError(f"Invalid URL: {url}")
 
+        if size == 0:
+            return b""
+
         headers = cls._get_request_headers()
         if size > -1:
-            headers["Range"] = f"bytes={start}-{start + size}"
+            headers["Range"] = f"bytes={start}-{start + size - 1}"
 
         retries = 0
         max_retries = 2
