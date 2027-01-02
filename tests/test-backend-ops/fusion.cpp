@@ -3757,6 +3757,11 @@ struct test_out_prod_epilogue : public test_case {
 
     bool run_whole_graph() override { return true; }
 
+    double max_nmse_err() override {
+        // same as test_out_prod: the OUT_PROD may use TF32 in cuBLAS
+        return 5e-4;
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n = 64, k = 6, Q = 3, T = 5;
         ggml_tensor * states = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, k, T);
