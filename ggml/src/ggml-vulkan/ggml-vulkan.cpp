@@ -4797,9 +4797,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     if (device->multi_add) {
         for (uint32_t i = 0; i < MAX_FUSED_ADDS; ++i) {
-            ggml_vk_create_pipeline2(device, device->pipeline_multi_add[0][i],     "multi_add_f32_"     + std::to_string(i+1), multi_add_f32_len,     multi_add_f32_data,     "main", MAX_PARAMETER_COUNT, sizeof(vk_op_multi_add_push_constants), {512, 1, 1}, {i+2}, 1);
-            ggml_vk_create_pipeline2(device, device->pipeline_multi_add[2][i],     "multi_add_bf16_"    + std::to_string(i+1), multi_add_bf16_len,    multi_add_bf16_data,    "main", MAX_PARAMETER_COUNT, sizeof(vk_op_multi_add_push_constants), {512, 1, 1}, {i+2}, 1);
-            ggml_vk_create_pipeline2(device, device->pipeline_multi_add_rms[i], "multi_add_rms_f32_" + std::to_string(i+1), multi_add_rms_f32_len, multi_add_rms_f32_data, "main", MAX_PARAMETER_COUNT, sizeof(vk_op_multi_add_push_constants), {512, 1, 1}, {i+2}, 1);
+            ggml_vk_create_pipeline2(device, device->pipeline_multi_add[0][i],     "multi_add_f32_"     + std::to_string(i+1), multi_add_f32_len,     multi_add_f32_data,     "main", MAX_MULTI_ADD_PARAMETERS, sizeof(vk_op_multi_add_push_constants), {512, 1, 1}, {i+2}, 1);
+            ggml_vk_create_pipeline2(device, device->pipeline_multi_add[2][i],     "multi_add_bf16_"    + std::to_string(i+1), multi_add_bf16_len,    multi_add_bf16_data,    "main", MAX_MULTI_ADD_PARAMETERS, sizeof(vk_op_multi_add_push_constants), {512, 1, 1}, {i+2}, 1);
+            ggml_vk_create_pipeline2(device, device->pipeline_multi_add_rms[i], "multi_add_rms_f32_" + std::to_string(i+1), multi_add_rms_f32_len, multi_add_rms_f32_data, "main", MAX_MULTI_ADD_PARAMETERS, sizeof(vk_op_multi_add_push_constants), {512, 1, 1}, {i+2}, 1);
         }
     }
 
@@ -14238,10 +14238,10 @@ void ggml_vk_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_c
 
     // Make a list of all the tensors used by the op.
     // Last element of the list is the dest tensor.
-    const ggml_tensor *tensors[MAX_PARAMETER_COUNT];
+    const ggml_tensor *tensors[MAX_MULTI_ADD_PARAMETERS];
     uint32_t num_srcs = ctx->num_additional_fused_ops + 2;
     uint32_t num_tensors = num_srcs + 1;
-    GGML_ASSERT(num_tensors + ctx->do_add_rms_partials <= MAX_PARAMETER_COUNT);
+    GGML_ASSERT(num_tensors + ctx->do_add_rms_partials <= MAX_MULTI_ADD_PARAMETERS);
 
     tensors[0] = first_node->src[0];
     tensors[1] = first_node->src[1];
@@ -14280,10 +14280,10 @@ void ggml_vk_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_c
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-    ggml_backend_vk_buffer_context * buf_ctx[MAX_PARAMETER_COUNT];
-    vk_buffer buf[MAX_PARAMETER_COUNT];
-    size_t offset[MAX_PARAMETER_COUNT];
-    bool uma[MAX_PARAMETER_COUNT];
+    ggml_backend_vk_buffer_context * buf_ctx[MAX_MULTI_ADD_PARAMETERS];
+    vk_buffer buf[MAX_MULTI_ADD_PARAMETERS];
+    size_t offset[MAX_MULTI_ADD_PARAMETERS];
+    bool uma[MAX_MULTI_ADD_PARAMETERS];
 
     for (uint32_t i = 0; i < num_tensors; ++i) {
         buf_ctx[i] = (ggml_backend_vk_buffer_context *)tensors[i]->buffer->context;
@@ -14302,7 +14302,7 @@ void ggml_vk_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_c
         GGML_ASSERT(buf[i] != nullptr);
     }
     // If any remaining descriptors are unused, just point them at src[0]
-    for (uint32_t i = num_tensors; i < MAX_PARAMETER_COUNT; ++i) {
+    for (uint32_t i = num_tensors; i < MAX_MULTI_ADD_PARAMETERS; ++i) {
         buf[i] = buf[0];
         offset[i] = 0;
     }
@@ -14322,7 +14322,7 @@ void ggml_vk_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_c
         elements = { ne, 1, 1 };
     }
 
-    static_assert(MAX_PARAMETER_COUNT == 12);
+    static_assert(MAX_MULTI_ADD_PARAMETERS == 12);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {
             ggml_vk_subbuffer(ctx, buf[0], offset[0]),
@@ -14699,6 +14699,11 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
                    : ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op));
     GGML_ASSERT(pipeline != nullptr);
 
+    if (ctx->epilogue) {
+        GGML_ASSERT(ctx->epilogue->anchor_pipeline == pipeline.get());
+        pipeline = ctx->epilogue->pipeline;
+    }
+
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
@@ -14848,6 +14853,11 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
         }
     }
     GGML_ASSERT(pipeline != nullptr);
+
+    if (ctx->epilogue) {
+        GGML_ASSERT(ctx->epilogue->anchor_pipeline == pipeline.get());
+        pipeline = ctx->epilogue->pipeline;
+    }
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 

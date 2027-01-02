@@ -397,6 +397,10 @@ static bool view_of(const ggml_tensor * v, const ggml_tensor * x, vk_epilogue_vi
         return false;
     }
     view.offset = (int64_t) ((v->view_offs - base_offs) / esize);
+    view.contiguous_size = ggml_is_contiguous(v) ? ggml_nelements(v) : 0;
+    if (view.contiguous_size) {
+        return view.contiguous_size <= ggml_nelements(x) - view.offset;
+    }
     int order[GGML_MAX_DIMS];
     int n = 0;
     for (int d = 0; d < GGML_MAX_DIMS; ++d) {
@@ -601,27 +605,38 @@ static bool finish_branches(epilogue_search & s, int x_idx, const std::vector<br
         return reads;
     };
     // Go backwards, so that a view of a view is decided before the view it reads.
-    bool x_needed = (x->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+    int outside_views = 0; // direct views of x used outside the fusion
+    size_t view_end = 0;   // end of the last byte range read through those views
     for (auto v = values.rbegin(); v != values.rend(); ++v) {
         if (v->t != x && v->branch < 0) {
             if (reads_by_fused(v->t) == s.use_count(v->idx)) {
                 idxs.push_back(v->idx);
             } else {
-                x_needed = true; // a node outside the fusion reads the trunk's result through this view
+                outside_views += v->t->src[0] == x;
+                view_end = std::max(view_end, v->t->view_offs + ggml_nbytes(v->t));
             }
         }
     }
-    x_needed = x_needed || reads_by_fused(x) != s.use_count(x_idx);
 
+    bool has_view_branch = false;
     std::vector<int> outputs;
     for (vk_epilogue_branch & branch : s.ep.branches) {
+        has_view_branch |= branch.has_view;
         const int last = s.ep.steps[branch.last_step].node;
         branch.out      = s.ep.add_tensor(s.node(s.anchor_idx + last), -1);
         branch.out_node = last;
         outputs.push_back(s.anchor_idx + last);
     }
-    if (x_needed) {
+    const bool full_store = (x->flags & GGML_TENSOR_FLAG_OUTPUT) || reads_by_fused(x) + outside_views != s.use_count(x_idx);
+    if (full_store || outside_views) {
         add_store_branch(s, x_idx, outputs);
+        // Store only the prefix read by other nodes when a branch writes the state elsewhere.
+        // An in-place result can also be read through the original tensor.
+        if (!full_store && has_view_branch && !x->view_src && !s.rules.plan && view_end < ggml_nbytes(x)) {
+            vk_epilogue_branch & store = s.ep.branches.back();
+            store.has_view = true;
+            store.view.contiguous_size = view_end / ggml_type_size(x->type);
+        }
     }
     std::sort(idxs.begin(), idxs.end()); // can_fuse needs them in graph order
     return s.ep.tensors.size() <= s.rules.max_tensors && s.ep.buffers.size() <= s.rules.max_buffers &&
@@ -1022,14 +1037,8 @@ static void emit_store(std::ostringstream & c, const vk_epilogue & ep, const vk_
 // block, idx is its flat index within the view. E.g. for the slice [8, 12) of a row, element 10
 // of the anchor's result is element 2 of the view.
 static void emit_view_select(std::ostringstream & c, const vk_epilogue_view & v, const std::string & in) {
-    int64_t n = 1;
-    bool contiguous = true; // whether v is a contiguous slice of the trunk's result
-    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-        contiguous = contiguous && (v.ne[d] == 1 || v.stride[d] == n);
-        n *= v.ne[d];
-    }
-    if (contiguous) {
-        c << in << "if (anchor_element - " << u32(v.offset) << " < " << u32(n) << ") {\n" <<
+    if (v.contiguous_size) {
+        c << in << "if (anchor_element - " << u32(v.offset) << " < " << u32(v.contiguous_size) << ") {\n" <<
              in << "    const uint idx = anchor_element - " << u32(v.offset) << ";\n";
         return;
     }
@@ -1373,7 +1382,8 @@ struct vk_epilogue_anchor_info {
 };
 static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
     const ggml_tensor * node = cgraph->nodes[i];
-    const bool f32_or_bf16 = node->src[0] && (node->src[0]->type == GGML_TYPE_F32 || node->src[0]->type == GGML_TYPE_BF16);
+    const bool f32 = node->src[0] && node->src[0]->type == GGML_TYPE_F32;
+    const bool f32_or_bf16 = f32 || (node->src[0] && node->src[0]->type == GGML_TYPE_BF16);
     // A weight scale that the mat-vec doesn't fold is applied after the epilogue, which is too late.
     auto const scale_folded = [](const ggml_tensor * scale) { return !scale || ggml_vk_mat_vec_folds_weight_scale(scale); };
     // When planning, only src0's type is checked, because the mat-vec path depends on the shapes.
@@ -1417,6 +1427,15 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             return { f32_or_bf16 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
         case GGML_OP_OUT_PROD:
             return { sizeof(vk_op_binary_push_constants), 3 };
+        case GGML_OP_GATED_DELTA_NET: {
+            // The state is written once per batch, so storing it directly only matters for a few tokens. Longer batches
+            // may use the coopmat shaders, which don't have the hook.
+            const bool ok = f32 && ggml_get_op_params_i32(node, 0) == 1 && (plan || node->src[2]->ne[2] <= 8);
+            return { ok ? sizeof(vk_op_gated_delta_net_push_constants) : 0, 11 };
+        }
+        case GGML_OP_SSM_SCAN:
+            // From 8 tokens on, the prefill shaders may be used. They don't have the hook.
+            return { f32 && (plan || node->src[1]->ne[2] < 8) ? sizeof(vk_op_ssm_scan_push_constants) : 0, 8 };
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
@@ -1518,10 +1537,42 @@ static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue
         return !ggml_vk_tensors_overlap(in, out, true) && in->type == out->type &&
                ggml_are_same_shape(in, out) && ggml_are_same_stride(in, out);
     };
+    // The recurrent ops usually write the new state over the old one. Each invocation reads its part of the old state first
+    // and later writes the same elements, so that is safe if the states match.
+    auto stores_state_in_place = [&](int s, const vk_epilogue_branch & b, const ggml_tensor * out) {
+        const ggml_tensor * state = anchor->src[s];
+        if (out->op != GGML_OP_CPY || !b.view.contiguous_size ||
+            state->type != out->type || !ggml_is_contiguous(state)) {
+            return false;
+        }
+        if (anchor->op == GGML_OP_GATED_DELTA_NET && s == 5) {
+            return b.view.offset == ggml_nelements(anchor) - ggml_nelements(state) &&
+                   !ggml_vk_tensors_overlap(state, out, true) && ggml_is_contiguous(out);
+        }
+        if (anchor->op == GGML_OP_SSM_SCAN && s == 0) {
+            // The op reads one cell of the cache per sequence and writes one or more cells. Only the ids know which cell is
+            // read, but with one sequence an invocation accesses the same elements of any cell.
+            const int64_t cell_elements = state->ne[0] * state->ne[1] * state->ne[2];
+            const size_t cell = ggml_row_size(state->type, cell_elements);
+            if (anchor->src[6]->ne[0] != 1 || b.view.offset != ggml_nelements(anchor->src[1]) ||
+                state->nb[3] != cell || out->ne[0] != cell_elements || !ggml_is_contiguous_rows(out)) {
+                return false;
+            }
+            for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                if (out->ne[d] > 1 && out->nb[d] % cell != 0) {
+                    return false;
+                }
+            }
+            // Subtracting the offsets can wrap when the output precedes the input.
+            return (vk_tensor_offset(out) + out->view_offs) % cell == (vk_tensor_offset(state) + state->view_offs) % cell;
+        }
+        return false;
+    };
     for (size_t bi = 0; bi < ep.branches.size(); ++bi) {
         const vk_epilogue_branch & b = ep.branches[bi];
         const ggml_tensor * out = ep.tensors[b.out].tensor;
-        const bool elementwise_store = !b.has_view && out->op != GGML_OP_SET_ROWS && out->op != GGML_OP_CONCAT;
+        // A branch without steps stores the trunk at the original indices, even for a prefix.
+        const bool elementwise_store = (!b.has_view || b.last_step < 0) && out->op != GGML_OP_SET_ROWS && out->op != GGML_OP_CONCAT;
         for (size_t i = 0; i < ep.tensors.size(); ++i) {
             const vk_epilogue_tensor & t = ep.tensors[i];
             if ((int) i != b.out && ggml_vk_tensors_overlap(t.tensor, out, false)) {
@@ -1533,7 +1584,8 @@ static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue
         }
         for (int s = 0; s < GGML_MAX_SRC && anchor->src[s]; ++s) {
             if (ggml_vk_tensors_overlap(anchor->src[s], out, false)) {
-                if (!anchor_reads_elementwise(s) || !elementwise_store || !in_place(anchor->src[s], out)) {
+                if (!stores_state_in_place(s, b, out) &&
+                    (!anchor_reads_elementwise(s) || !elementwise_store || !in_place(anchor->src[s], out))) {
                     return false;
                 }
                 ep.aliased = true;
@@ -1738,6 +1790,17 @@ bool vk_epilogue_planner::search(int anchor, const placement & p, vk_epilogue_ru
         const int hazard = first_hazard(anchor, p, fused, dep);
         if (hazard < 0) {
             return true;
+        }
+        // A recurrent state is written to the cache after the cells of other sequences have been copied. Place those copies
+        // with the fused nodes. They have no rows if there are no such cells, and then graph_compute can fuse across them.
+        if (graph->nodes[hazard]->op == GGML_OP_CPY) {
+            int copy = dep;
+            while (copy > anchor && (graph->nodes[copy]->op == GGML_OP_GET_ROWS || graph->nodes[copy]->op == GGML_OP_CPY)) {
+                fused.insert(std::upper_bound(fused.begin(), fused.end(), copy), copy);
+                if (first_hazard(anchor, p, fused, copy) < 0) {
+                    return true;
+                }
+            }
         }
         if (dep < anchor && anchor != p.first_unused) {
             return false;

@@ -53,6 +53,9 @@ layout(push_constant) uniform Parameters {
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
     uint misalign_offsets;
+#ifdef EPILOGUE
+    uint epilogue_offs[EPILOGUE_NUM_SLOTS];
+#endif
 };
 
 uint get_q_offset() { return misalign_offsets >> 16; }
@@ -88,6 +91,10 @@ FLOAT_TYPE load_q(uint i) { return data_q[i]; }
 FLOAT_TYPE load_k(uint i) { return data_k[i]; }
 FLOAT_TYPE load_v(uint i) { return data_v[i]; }
 #endif
+
+#define STORE_DEFAULT(idx, value) data_dst[idx] = FLOAT_TYPE(value)
+#define EPILOGUE_OFFS(i) epilogue_offs[i]
+#include "store_hook.glsl"
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
 shared vec3 temp[SUBGROUP_SIZE];
@@ -236,7 +243,7 @@ void main() {
         if (keep != 0) {
             [[unroll]] for (uint c = 0; c < COLS_PER_LANE; c++) {
                 [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                    data_dst[s_off + state_out_base + (col0 + c) * S_V + row_index(r, lane)] = s_shard[c][r];
+                    store_result(s_off + state_out_base + (col0 + c) * S_V + row_index(r, lane), s_shard[c][r]);
                 }
             }
         }
@@ -319,11 +326,12 @@ void main() {
         }
 
         if (lane < COLS_PER_LANE) {
-            data_dst[attn_off + col0 + lane] = attn_out * scale;
+            store_result(attn_off + col0 + lane, attn_out * scale);
         }
 
         attn_off += S_V * H;
 
+        // Epilogues are only used with K == 1, so these stores do not need the hook.
         if (K > 1u) {
             const int target_slot = int(n_tokens) - 1 - int(t);
             if (target_slot >= 0 && target_slot < int(K)) {
@@ -341,7 +349,7 @@ void main() {
     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
         [[unroll]] for (uint c = 0; c < COLS_PER_LANE; c++) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                data_dst[s_off + state_out_base + (col0 + c) * S_V + row_index(r, lane)] = s_shard[c][r];
+                store_result(s_off + state_out_base + (col0 + c) * S_V + row_index(r, lane), s_shard[c][r]);
             }
         }
     }

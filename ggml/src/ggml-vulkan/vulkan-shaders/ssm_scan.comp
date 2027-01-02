@@ -39,7 +39,14 @@ layout(push_constant) uniform PushConstants {
     uint n_tok;
     uint n_seq;
     uint K;
+#ifdef EPILOGUE
+    uint epilogue_offs[EPILOGUE_NUM_SLOTS];
+#endif
 };
+
+#define STORE_DEFAULT(idx, value) d[idx] = value
+#define EPILOGUE_OFFS(i) epilogue_offs[i]
+#include "store_hook.glsl"
 
 float softplus(float x) {
     if (x <= 20.0) {
@@ -120,7 +127,7 @@ void main() {
 #endif
 
         if (lane == 0) {
-            d[y_base_idx + i * stride_y] = state_sum;
+            store_result(y_base_idx + i * stride_y, state_sum);
         }
 
         const uint slot = n_tok - 1u - i;
@@ -128,7 +135,7 @@ void main() {
             const uint snapshot_base_idx = s_base_idx + slot * n_seq * (nb03 / 4u);
             [[unroll]] for (uint j = 0; j < c_factor; j++) {
                 if (D_STATE % SUBGROUP_SIZE == 0 || SUBGROUP_SIZE * j + lane < D_STATE) {
-                    d[snapshot_base_idx + SUBGROUP_SIZE * j + lane] = state[j];
+                    store_result(snapshot_base_idx + SUBGROUP_SIZE * j + lane, state[j]);
                 }
             }
         }
@@ -138,7 +145,7 @@ void main() {
     [[unroll]]
     for (int j = 0; j < c_factor; j++) {
         if (D_STATE % SUBGROUP_SIZE == 0 || SUBGROUP_SIZE * j + lane < D_STATE) {
-            d[s_base_idx + SUBGROUP_SIZE * j + lane] = state[j];
+            store_result(s_base_idx + SUBGROUP_SIZE * j + lane, state[j]);
         }
     }
 }
