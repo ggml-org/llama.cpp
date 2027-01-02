@@ -2661,4 +2661,12 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+
+    // MoE decode projections with skipped slots (id == -1) across mat-vec shader families
+    for (int n : {1, 2, 4}) {
+        for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 8, false, 512, n, 2048, 0, false, true));
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 8, false, 2048, n, 512, 0, false, true));
+        }
+    }
 }
