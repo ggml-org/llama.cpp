@@ -34,7 +34,7 @@
 
 // single-block fused radix select width limits (0 disables; not yet tuned on HIP/MUSA/HGGC)
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_RADIX_FUSED
-#    if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
+#    if defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
 #        define GGML_CUDA_TOP_K_NCOLS_THRESHOLD_RADIX_FUSED 0
 #    else
 #        define GGML_CUDA_TOP_K_NCOLS_THRESHOLD_RADIX_FUSED 9216
@@ -42,7 +42,7 @@
 #endif // GGML_CUDA_TOP_K_NCOLS_THRESHOLD_RADIX_FUSED
 
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_RADIX_FUSED_MANY_ROWS
-#    if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
+#    if defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
 #        define GGML_CUDA_TOP_K_NCOLS_THRESHOLD_RADIX_FUSED_MANY_ROWS 0
 #    else
 #        define GGML_CUDA_TOP_K_NCOLS_THRESHOLD_RADIX_FUSED_MANY_ROWS 65536
