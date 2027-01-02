@@ -2003,10 +2003,15 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         const float adapter_scale = lora.second;
         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
 
-        ggml_tensor * ab_cur = ggml_mul_mat(
-                ctx0, lw->b,
-                ggml_mul_mat(ctx0, lw->a, cur)
-                );
+        ggml_tensor * ab_cur;
+        if (strcmp(w->name, "token_embd.weight") == 0) {
+            // the tied output needs the transpose of the embedding update. A is already transposed for get_rows
+            ggml_tensor * b  = ggml_is_quantized(lw->b->type) ? ggml_cast(ctx0, lw->b, GGML_TYPE_F32) : lw->b;
+            ggml_tensor * bt = ggml_cont(ctx0, ggml_transpose(ctx0, b));
+            ab_cur = ggml_mul_mat(ctx0, lw->a, ggml_mul_mat(ctx0, bt, cur));
+        } else {
+            ab_cur = ggml_mul_mat(ctx0, lw->b, ggml_mul_mat(ctx0, lw->a, cur));
+        }
 
         ab_cur = ggml_scale(ctx0, ab_cur, scale);
         res = ggml_add(ctx0, res, ab_cur);

@@ -83,7 +83,9 @@ struct llama_adapter_lora {
     llama_adapter_lora_weight * get_weight(ggml_tensor * w);
 
     uint32_t get_n_nodes() const {
-        return ab_map.size() * 6u; // a, b, scale, add, 2 x mul_mat
+        // a tied output can reuse the embedding adapter: cast, transpose, cont, 2 x mul_mat, scale, add
+        const uint32_t extra = ab_map.count("token_embd.weight") ? 7u : 0u;
+        return ab_map.size() * 6u + extra; // a, b, scale, add, 2 x mul_mat
     }
 };
 
