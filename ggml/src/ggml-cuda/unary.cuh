@@ -99,15 +99,15 @@ __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
     return x / (1.0f + expf(-x));
 }
 
-// 1.0f + tanhf(u) cancels below about -5.16 and the result collapses to 0.
-// The sigmoid form has no subtraction, so it is taken there.
+// 1.0f + tanhf(u) loses digits for x < 0: 30% off at x = -5, 0 below about -5.16.
+// The sigmoid form has no subtraction, so it is taken below -3.
 __device__ __forceinline__ float ggml_cuda_op_gelu_single(float x) {
     const float GELU_COEF_A    = 0.044715f;
     const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
 
     const float u = SQRT_2_OVER_PI * x * (1.0f + GELU_COEF_A * x * x);
 
-    if (x < -5.0f) {
+    if (x < -3.0f) {
         const float e = expf(2.0f * u);
         return x * e / (1.0f + e);
     }
