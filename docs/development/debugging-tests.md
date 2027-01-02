@@ -59,13 +59,15 @@ make -j
 
 The output of this command will give you the command & arguments needed to run GDB.
 
-* `-R test-tokenizer` : looks for all the test files named `test-tokenizer*` (R=Regex)
+* `-R test-tokenizer` selects all registered test names that match the regular expression `test-tokenizer`.
 * `-N` : "show-only" disables test execution & shows test commands that you can feed to GDB.
 * `-V` : Verbose Mode
 
 ```bash
 ctest -R "test-tokenizer" -V -N
 ```
+
+Use `^test-tokenizer-0-llama-spm$` to select a single test by its exact name.
 
 This may return output similar to below (focusing on key lines to pay attention to):
 
