@@ -3,6 +3,16 @@
 #include <cstring>
 
 // The limits follow from the kernel layouts.
+static constexpr bool ggml_hrx_wg_valid(int64_t size) {
+    return size >= 64 && size <= 1024 && size % 64 == 0;
+}
+
+static constexpr bool ggml_hrx_norm_tune_valid(const ggml_hrx_norm_tune & t) {
+    // Each lane holds at most eight vectors of four elements.
+    return ggml_hrx_wg_valid(t.wg_size) && (t.lanes_max == 16 || t.lanes_max == 32 || t.lanes_max == 64) &&
+           t.rows_max >= 0 && t.rows_max <= 32 * t.lanes_max;
+}
+
 static constexpr bool ggml_hrx_tune_valid(const ggml_hrx_tune & t) {
     for (int i = 0; i < GGML_TYPE_COUNT; ++i) {
         const ggml_hrx_mul_mat_vec_tune & mv = t.mul_mat_vec[i];
@@ -15,14 +25,10 @@ static constexpr bool ggml_hrx_tune_valid(const ggml_hrx_tune & t) {
     if (t.soft_max_values_per_lane < 1) {
         return false;
     }
-    const bool wg_size = t.elementwise_wg_size >= 64 && t.elementwise_wg_size <= 1024 && t.elementwise_wg_size % 64 == 0 &&
-                         t.norm_wg_size >= 64 && t.norm_wg_size <= 1024 && t.norm_wg_size % 64 == 0;
+    const bool wg_size = ggml_hrx_wg_valid(t.elementwise_wg_size) && ggml_hrx_wg_valid(t.l2_norm_wg_size);
     const bool stream  = t.stream_wg_per_cu >= 0 && t.stream_wg_per_cu <= 16;
     const bool concat  = t.concat_tile == 16 || t.concat_tile == 32 || t.concat_tile == 64;
-    const bool rms_lanes = t.rms_norm_lanes_max == 16 || t.rms_norm_lanes_max == 32 || t.rms_norm_lanes_max == 64;
-    // The rows kernel has at most 8 vectors of 4 values for each lane.
-    const bool rms_rows  = t.rms_norm_rows_max <= 2048 && t.rms_norm_rows_max <= 32 * t.rms_norm_lanes_max;
-    return wg_size && concat && stream && rms_rows && rms_lanes;
+    return wg_size && concat && stream && ggml_hrx_norm_tune_valid(t.norm) && ggml_hrx_norm_tune_valid(t.rms_norm);
 }
 
 // Tuned on gfx1151.
@@ -43,13 +49,13 @@ static constexpr ggml_hrx_tune ggml_hrx_tune_rdna3_5 = [] {
         };
     }
     t.elementwise_wg_size    = 256;
-    t.norm_wg_size           = 256;
+    t.l2_norm_wg_size        = 256;
     t.concat_tile            = 32;
     t.stream_wg_per_cu       = 0;
     t.mul_mat_wmma_wide_min_cols = 128;
     t.mul_mat_wmma_c256          = 1;
-    t.rms_norm_rows_max      = 2048;
-    t.rms_norm_lanes_max     = 64;
+    t.norm                   = { 256, 256, 64 };
+    t.rms_norm               = { 256, 512, 64 };
     t.soft_max_values_per_lane = 8;
     return t;
 }();
@@ -61,6 +67,7 @@ static constexpr ggml_hrx_tune ggml_hrx_tune_rdna4 = ggml_hrx_tune_rdna3_5;
 // Tuned on gfx1201.
 static constexpr ggml_hrx_tune ggml_hrx_tune_gfx1201 = [] {
     ggml_hrx_tune t = ggml_hrx_tune_rdna4;
+    t.rms_norm.rows_max = 2048;
     t.nodes_per_submit = 256;
     // hrx_stream_copy_d2h over the host link is slow. A device copy to mapped host memory is faster.
     t.mapped_readback  = true;

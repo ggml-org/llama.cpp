@@ -1,0 +1,47 @@
+// LayerNorm centers each row before computing its sum of squares.
+config.decl @ggml.norm.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+config.decl @ggml.norm.lanes : %value: index where [range(%value, 16, 64)]
+config.decl @ggml.norm.vecs : %value: index where [range(%value, 1, 8)]
+
+target.decl @ggml_wave64
+
+func.decl @ggml_hrx_norm_generic(%center: i1, %wg: index, %rows_in: index, %ne0_in: index, %ne1: index, %ne2: index, %s1: index, %s2: index, %s3: index, %src_span_in: index, %d1: index, %d2: index, %d3: index, %dst_span_in: index, %eps_bits: index, %s0: index, %d0: index, %src: buffer, %dst: buffer)
+func.decl @ggml_hrx_norm_vector(%center: i1, %packed: i1, %wg: index, %lanes: index, %vecs: index, %rows_in: index, %ne0_in: index, %ne1: index, %ne2: index, %s1: index, %s2: index, %s3: index, %src_span_in: index, %d1: index, %d2: index, %d3: index, %dst_span_in: index, %eps_bits: index, %src: buffer, %dst: buffer)
+
+kernel.def target(@ggml_wave64) export("ggml_norm_f32") @ggml_norm_f32(%rows: index) {
+  %one = index.constant 1 : index
+  %wg = config.get @ggml.norm.wg_size : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%rows_in: index, %ne0_in: index, %ne1: index, %ne2: index, %s1: index, %s2: index, %s3: index, %src_span_in: index, %d1: index, %d2: index, %d3: index, %dst_span_in: index, %eps_bits: index, %s0: index, %d0: index, %src: buffer, %dst: buffer) {
+  %center = scalar.constant true : i1
+  %wg = config.get @ggml.norm.wg_size : index
+  func.call @ggml_hrx_norm_generic(%center, %wg, %rows_in, %ne0_in, %ne1, %ne2, %s1, %s2, %s3, %src_span_in, %d1, %d2, %d3, %dst_span_in, %eps_bits, %s0, %d0, %src, %dst) : (i1, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@ggml_wave64) export("ggml_norm_f32_rows") @ggml_norm_f32_rows(%groups: index) {
+  %one = index.constant 1 : index
+  %wg = config.get @ggml.norm.wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%rows_in: index, %ne0_in: index, %ne1: index, %ne2: index, %s1: index, %s2: index, %s3: index, %src_span_in: index, %d1: index, %d2: index, %d3: index, %dst_span_in: index, %eps_bits: index, %src: buffer, %dst: buffer) {
+  %center = scalar.constant true : i1
+  %wg = config.get @ggml.norm.wg_size : index
+  %packed = scalar.constant true : i1
+  %lanes = config.get @ggml.norm.lanes : index
+  %vecs = config.get @ggml.norm.vecs : index
+  func.call @ggml_hrx_norm_vector(%center, %packed, %wg, %lanes, %vecs, %rows_in, %ne0_in, %ne1, %ne2, %s1, %s2, %s3, %src_span_in, %d1, %d2, %d3, %dst_span_in, %eps_bits, %src, %dst) : (i1, i1, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@ggml_wave64) export("ggml_norm_f32_wg") @ggml_norm_f32_wg(%rows: index) {
+  %one = index.constant 1 : index
+  %wg = config.get @ggml.norm.wg_size : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%wg, %one, %one) : index
+} launch(%rows_in: index, %ne0_in: index, %ne1: index, %ne2: index, %s1: index, %s2: index, %s3: index, %src_span_in: index, %d1: index, %d2: index, %d3: index, %dst_span_in: index, %eps_bits: index, %src: buffer, %dst: buffer) {
+  %center = scalar.constant true : i1
+  %wg = config.get @ggml.norm.wg_size : index
+  %packed = scalar.constant false : i1
+  %vecs = config.get @ggml.norm.vecs : index
+  func.call @ggml_hrx_norm_vector(%center, %packed, %wg, %wg, %vecs, %rows_in, %ne0_in, %ne1, %ne2, %s1, %s2, %s3, %src_span_in, %d1, %d2, %d3, %dst_span_in, %eps_bits, %src, %dst) : (i1, i1, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, buffer, buffer)
+  kernel.return
+}

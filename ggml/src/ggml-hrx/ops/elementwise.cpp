@@ -15,6 +15,7 @@ enum ggml_hrx_unary_code {
     GGML_HRX_UNARY_SIGMOID  = 5,
     GGML_HRX_UNARY_SILU     = 6,
     GGML_HRX_UNARY_SOFTPLUS = 7,
+    GGML_HRX_UNARY_GELU     = 8,
 };
 
 static int ggml_hrx_unary_code(ggml_unary_op op) {
@@ -26,6 +27,7 @@ static int ggml_hrx_unary_code(ggml_unary_op op) {
         case GGML_UNARY_OP_SIGMOID:  return GGML_HRX_UNARY_SIGMOID;
         case GGML_UNARY_OP_SILU:     return GGML_HRX_UNARY_SILU;
         case GGML_UNARY_OP_SOFTPLUS: return GGML_HRX_UNARY_SOFTPLUS;
+        case GGML_UNARY_OP_GELU:     return GGML_HRX_UNARY_GELU;
         default:                     return -1;
     }
 }

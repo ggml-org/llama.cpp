@@ -1,0 +1,237 @@
+// The entry points pass constants for centering and row packing.
+// Each lane only writes values it read, so src and dst may alias.
+
+func.def inline @ggml_hrx_norm_base(%row: index, %ne1_in: index, %ne2_in: index, %s1_in: index, %s2_in: index, %s3_in: index) -> (index) {
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 0, 2147483647)] : index
+  %s2 = index.assume %s2_in [range(%s2_in, 0, 2147483647)] : index
+  %s3 = index.assume %s3_in [range(%s3_in, 0, 2147483647)] : index
+  %i1 = index.rem %row, %ne1 : index
+  %t0 = index.div %row, %ne1 : index
+  %i2 = index.rem %t0, %ne2 : index
+  %i3 = index.div %t0, %ne2 : index
+  %b1 = index.mul %i1, %s1 : index
+  %b2 = index.madd %i2, %s2, %b1 : index
+  %b3 = index.madd %i3, %s3, %b2 : index
+  func.return %b3 : index
+}
+
+func.def inline @ggml_hrx_norm_scale(%center: i1, %sum_sq: f32, %n: f32, %eps_bits: index) -> (f32) {
+  %eps_i32 = index.cast %eps_bits : index to i32
+  %eps_vec = vector.from_elements %eps_i32 : vector<1xi32>
+  %eps_fvec = vector.bitcast %eps_vec : vector<1xi32> to vector<1xf32>
+  %eps = vector.extract %eps_fvec[0] : vector<1xf32> -> f32
+  %var = scalar.divf %sum_sq, %n : f32
+  %biased = scalar.addf %var, %eps : f32
+  // Preserve the RMSNorm square root and division.
+  %scale = scf.if %center -> (f32) {
+    %inv = scalar.rsqrtf %biased : f32
+    scf.yield %inv : f32
+  } else {
+    %one = scalar.constant 1.0 : f32
+    %root = scalar.sqrtf %biased : f32
+    %inv_rms = scalar.divf %one, %root : f32
+    scf.yield %inv_rms : f32
+  }
+  func.return %scale : f32
+}
+
+// RMSNorm passes unit element strides. LayerNorm also accepts strided views.
+func.def inline @ggml_hrx_norm_generic(%center: i1, %wg: index, %rows_in: index, %ne0_in: index, %ne1: index, %ne2: index, %s1: index, %s2: index, %s3: index, %src_span_in: index, %d1: index, %d2: index, %d3: index, %dst_span_in: index, %eps_bits: index, %s0: index, %d0: index, %src: buffer, %dst: buffer) {
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %src_span = index.assume %src_span_in [range(%src_span_in, 1, 2147483647)] : index
+  %dst_span = index.assume %dst_span_in [range(%dst_span_in, 1, 2147483647)] : index
+  %row = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %src_base = func.call @ggml_hrx_norm_base(%row, %ne1, %ne2, %s1, %s2, %s3) : (index, index, index, index, index, index) -> (index)
+  %dst_base = func.call @ggml_hrx_norm_base(%row, %ne1, %ne2, %d1, %d2, %d3) : (index, index, index, index, index, index) -> (index)
+  %origin = index.constant 0 : offset
+  %src_view = buffer.view %src[%origin] : buffer -> view<[%src_span]xf32>
+  %dst_view = buffer.view %dst[%origin] : buffer -> view<[%dst_span]xf32>
+  %zero = scalar.constant 0.0 : f32
+  %n32 = index.cast %ne0 : index to i32
+  %n = scalar.sitofp %n32 : i32 to f32
+  %mean = scf.if %center -> (f32) {
+    %partial = scf.for %col = [%item to %ne0 step %wg](%acc = %zero : f32) -> (f32) {
+      %off = index.madd %col, %s0, %src_base : index
+      %valid = index.cmp ult, %off, %src_span : index
+      %next = scf.if %valid -> (f32) {
+        %v = view.load %src_view[%off] : view<[%src_span]xf32> -> f32
+        %s = scalar.addf %acc, %v : f32
+        scf.yield %s : f32
+      } else {
+        scf.yield %acc : f32
+      }
+      scf.yield %next : f32
+    }
+    %sum = kernel.workgroup.reduce<addf> %partial : f32
+    %avg = scalar.divf %sum, %n : f32
+    scf.yield %avg : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %partial_sq = scf.for %col = [%item to %ne0 step %wg](%acc = %zero : f32) -> (f32) {
+    %off = index.madd %col, %s0, %src_base : index
+    %valid = index.cmp ult, %off, %src_span : index
+    %next = scf.if %valid -> (f32) {
+      %v = view.load %src_view[%off] : view<[%src_span]xf32> -> f32
+      %s = scf.if %center -> (f32) {
+        %diff = scalar.subf %v, %mean : f32
+        %fma = scalar.fmaf %diff, %diff, %acc : f32
+        scf.yield %fma : f32
+      } else {
+        %sq = scalar.mulf %v, %v : f32
+        %add = scalar.addf %acc, %sq : f32
+        scf.yield %add : f32
+      }
+      scf.yield %s : f32
+    } else {
+      scf.yield %acc : f32
+    }
+    scf.yield %next : f32
+  }
+  %sum_sq = kernel.workgroup.reduce<addf> %partial_sq : f32
+  %scale = func.call @ggml_hrx_norm_scale(%center, %sum_sq, %n, %eps_bits) : (i1, f32, f32, index) -> (f32)
+  scf.for %col = [%item to %ne0 step %wg] {
+    %a = index.madd %col, %s0, %src_base : index
+    %b = index.madd %col, %d0, %dst_base : index
+    %src_ok = index.cmp ult, %a, %src_span : index
+    %dst_ok = index.cmp ult, %b, %dst_span : index
+    %valid = scalar.andi %src_ok, %dst_ok : i1
+    scf.if %valid {
+      %v = view.load %src_view[%a] : view<[%src_span]xf32> -> f32
+      %centered = scalar.subf %v, %mean : f32
+      %diff = scf.select %center, %centered, %v : f32
+      %y = scalar.mulf %diff, %scale : f32
+      view.store %y, %dst_view[%b] : f32, view<[%dst_span]xf32>
+    }
+  }
+  func.return
+}
+
+// All lanes participate. Each packed row occupies one 16, 32 or 64 lane cluster.
+func.def inline @ggml_hrx_norm_reduce(%packed: i1, %lanes: index, %partial: f32) -> (f32) {
+  %sum = scf.if %packed -> (f32) {
+    %c16 = index.constant 16 : index
+    %c32 = index.constant 32 : index
+    %small = index.cmp eq, %lanes, %c16 : index
+    %medium = index.cmp eq, %lanes, %c32 : index
+    %cluster = scf.if %small -> (f32) {
+      %s16 = kernel.subgroup.reduce<addf> %partial {cluster_size = 16} : f32
+      scf.yield %s16 : f32
+    } else {
+      %wide = scf.if %medium -> (f32) {
+        %s32 = kernel.subgroup.reduce<addf> %partial {cluster_size = 32} : f32
+        scf.yield %s32 : f32
+      } else {
+        %s64 = kernel.subgroup.reduce<addf> %partial : f32
+        scf.yield %s64 : f32
+      }
+      scf.yield %wide : f32
+    }
+    scf.yield %cluster : f32
+  } else {
+    %whole = kernel.workgroup.reduce<addf> %partial : f32
+    scf.yield %whole : f32
+  }
+  func.return %sum : f32
+}
+
+// Cache up to eight vec4 values per lane. Packed rows share a workgroup.
+func.def inline @ggml_hrx_norm_vector(%center: i1, %packed: i1, %wg: index, %lanes: index, %vecs: index, %rows_in: index, %ne0_in: index, %ne1: index, %ne2: index, %s1: index, %s2: index, %s3: index, %src_span_in: index, %d1: index, %d2: index, %d3: index, %dst_span_in: index, %eps_bits: index, %src: buffer, %dst: buffer) {
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 4, 32768)] : index
+  %src_span = index.assume %src_span_in [range(%src_span_in, 4, 2147483644)] : index
+  %dst_span = index.assume %dst_span_in [range(%dst_span_in, 4, 2147483644)] : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %row, %lane, %active = scf.if %packed -> (index, index, i1) {
+    %count = index.div %wg, %lanes : index
+    %local = index.div %item, %lanes : index
+    %id = index.madd %group, %count, %local : index
+    %within = index.rem %item, %lanes : index
+    %ok = index.cmp ult, %id, %rows_in : index
+    %first = index.constant 0 : index
+    %safe_row = scf.select %ok, %id, %first : index
+    scf.yield %safe_row, %within, %ok : index, index, i1
+  } else {
+    %all = scalar.constant true : i1
+    scf.yield %group, %item, %all : index, index, i1
+  }
+  %src_base = func.call @ggml_hrx_norm_base(%row, %ne1, %ne2, %s1, %s2, %s3) : (index, index, index, index, index, index) -> (index)
+  %dst_base = func.call @ggml_hrx_norm_base(%row, %ne1, %ne2, %d1, %d2, %d3) : (index, index, index, index, index, index) -> (index)
+  %origin = index.constant 0 : offset
+  %src_view = buffer.view %src[%origin] : buffer -> view<[%src_span]xf32>
+  %dst_view = buffer.view %dst[%origin] : buffer -> view<[%dst_span]xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %last = index.sub %ne0, %c4 : index
+  %src_limit = index.sub %src_span, %c4 : index
+  %dst_limit = index.sub %dst_span, %c4 : index
+  %lane_col = index.mul %lane, %c4 : index
+  %step = index.mul %lanes, %c4 : index
+  %zero = scalar.constant 0.0 : f32
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %bank0 = vector.splatf 0.0 : vector<8x4xf32>
+  %partial, %bank = scf.for %k = [%c0 to %vecs step %c1](%acc = %zero : f32, %in = %bank0 : vector<8x4xf32>) -> (f32, vector<8x4xf32>) unroll {
+    %col = index.madd %k, %step, %lane_col : index
+    %in_row = index.cmp ult, %col, %ne0 : index
+    %v = scf.if %active -> (vector<4xf32>) {
+      %safe = index.min %col, %last : index
+      %off = index.add %src_base, %safe : index
+      %a0 = index.min %off, %src_limit : index
+      %a = index.assume %a0 [range(%a0, 0, 2147483640)] : index
+      %x = vector.load %src_view[%a] : view<[%src_span]xf32> -> vector<4xf32>
+      %masked = scf.select %in_row, %x, %zero4 : vector<4xf32>
+      scf.yield %masked : vector<4xf32>
+    } else {
+      scf.yield %zero4 : vector<4xf32>
+    }
+    // LayerNorm accumulates the mean first. RMSNorm can square the values on load.
+    %sq = vector.mulf %v, %v : vector<4xf32>
+    %term = scf.select %center, %v, %sq : vector<4xf32>
+    %s = vector.reduce<addf> %term, %acc : vector<4xf32>, f32
+    %out = vector.insert %v into %in[%k] : vector<4xf32>, vector<8x4xf32>
+    scf.yield %s, %out : f32, vector<8x4xf32>
+  }
+  %sum = func.call @ggml_hrx_norm_reduce(%packed, %lanes, %partial) : (i1, index, f32) -> (f32)
+  %n32 = index.cast %ne0 : index to i32
+  %n = scalar.sitofp %n32 : i32 to f32
+  %sum_sq, %values = scf.if %center -> (f32, vector<8x4xf32>) {
+    %mean = scalar.divf %sum, %n : f32
+    %mean4 = vector.splat %mean : vector<4xf32>
+    %partial_sq, %centered = scf.for %k = [%c0 to %vecs step %c1](%acc = %zero : f32, %in = %bank0 : vector<8x4xf32>) -> (f32, vector<8x4xf32>) unroll {
+      %col = index.madd %k, %step, %lane_col : index
+      %in_row = index.cmp ult, %col, %ne0 : index
+      %x = vector.extract %bank[%k] : vector<8x4xf32> -> vector<4xf32>
+      %diff = vector.subf %x, %mean4 : vector<4xf32>
+      // Restore zeros in the tail after subtracting the mean.
+      %v = scf.select %in_row, %diff, %zero4 : vector<4xf32>
+      %sq = vector.mulf %v, %v : vector<4xf32>
+      %s = vector.reduce<addf> %sq, %acc : vector<4xf32>, f32
+      %out = vector.insert %v into %in[%k] : vector<4xf32>, vector<8x4xf32>
+      scf.yield %s, %out : f32, vector<8x4xf32>
+    }
+    %variance_sum = func.call @ggml_hrx_norm_reduce(%packed, %lanes, %partial_sq) : (i1, index, f32) -> (f32)
+    scf.yield %variance_sum, %centered : f32, vector<8x4xf32>
+  } else {
+    scf.yield %sum, %bank : f32, vector<8x4xf32>
+  }
+  %scale = func.call @ggml_hrx_norm_scale(%center, %sum_sq, %n, %eps_bits) : (i1, f32, f32, index) -> (f32)
+  %scale4 = vector.splat %scale : vector<4xf32>
+  scf.for %k = [%c0 to %vecs step %c1] unroll {
+    %col = index.madd %k, %step, %lane_col : index
+    %in_row = index.cmp ult, %col, %ne0 : index
+    %v = vector.extract %values[%k] : vector<8x4xf32> -> vector<4xf32>
+    %y = vector.mulf %v, %scale4 : vector<4xf32>
+    %off = index.add %dst_base, %col : index
+    %b0 = index.min %off, %dst_limit : index
+    %b = index.assume %b0 [range(%b0, 0, 2147483640)] : index
+    %write = scalar.andi %active, %in_row : i1
+    scf.if %write {
+      vector.store %y, %dst_view[%b] : vector<4xf32>, view<[%dst_span]xf32>
+    }
+  }
+  func.return
+}

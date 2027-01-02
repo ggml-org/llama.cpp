@@ -48,31 +48,35 @@ static bool ggml_hrx_row_norm(ggml_backend_hrx_context * ctx,
     uint32_t eps_bits;
     memcpy(&eps_bits, node->op_params, sizeof(uint32_t));
 
+    const auto & tune = *ctx->device->tune;
+    const auto & norm = node->op == GGML_OP_RMS_NORM ? tune.rms_norm : tune.norm;
+    const int64_t wg_size = node->op == GGML_OP_L2_NORM ? tune.l2_norm_wg_size : norm.wg_size;
+
     const int64_t rows = ggml_nrows(node);
     const int64_t ne0  = src->ne[0];
     std::vector<int64_t> workload = { rows };
     ggml_hrx_kernel_desc desc;
     desc.symbol = symbol;
-    desc.config = { { "ggml.norm.wg_size", std::to_string(ctx->device->tune->norm_wg_size) } };
-    // The rows kernel needs all offsets below 2^31 - 8.
-    const int64_t max_elems = INT_MAX - 1024;
-    if (!elem_strided && ne0 % 4 == 0 && ne0 <= ctx->device->tune->rms_norm_rows_max && rows <= max_elems &&
-        (int64_t) (ggml_nbytes(src) / 4) <= max_elems && (int64_t) (ggml_nbytes(node) / 4) <= max_elems) {
+    desc.config = { { "ggml.norm.wg_size", std::to_string(wg_size) } };
+    // The vector kernels require adjacent elements and spare range for tail offsets.
+    const int64_t max_elems = INT_MAX - 4 * wg_size;
+    const bool vec = wg_kernel != nullptr && ne0 <= 32 * wg_size && ne0 % 4 == 0 && ss[0] == 1 && ds[0] == 1 && rows <= max_elems &&
+                     (int64_t) (ggml_nbytes(src) / 4) <= max_elems && (int64_t) (ggml_nbytes(node) / 4) <= max_elems;
+    if (vec && ne0 <= norm.rows_max) {
         int64_t lanes = 16;
-        while (lanes < ctx->device->tune->rms_norm_lanes_max && 4 * lanes < ne0) {
+        while (lanes < norm.lanes_max && 4 * lanes < ne0) {
             lanes *= 2;
         }
         const int64_t vecs  = (ne0 + 4 * lanes - 1) / (4 * lanes);
-        const int64_t rows_per_group = ctx->device->tune->norm_wg_size / lanes;
+        const int64_t rows_per_group = wg_size / lanes;
         desc.symbol = rows_kernel;
-        desc.config.push_back({ "ggml.rms_norm.lanes", std::to_string(lanes) });
-        desc.config.push_back({ "ggml.rms_norm.vecs", std::to_string(vecs) });
+        desc.config.push_back({ "ggml.norm.lanes", std::to_string(lanes) });
+        desc.config.push_back({ "ggml.norm.vecs", std::to_string(vecs) });
         workload    = { (rows + rows_per_group - 1) / rows_per_group };
-    } else if (!elem_strided && wg_kernel != nullptr && ne0 % 4 == 0 && ne0 > ctx->device->tune->rms_norm_rows_max &&
-               ne0 <= 32 * ctx->device->tune->norm_wg_size && rows <= max_elems &&
-               (int64_t) (ggml_nbytes(src) / 4) <= max_elems && (int64_t) (ggml_nbytes(node) / 4) <= max_elems) {
+    } else if (vec) {
+        const int64_t step = 4 * wg_size;
         desc.symbol = wg_kernel;
-        desc.config.push_back({ "ggml.rms_norm.vecs", std::to_string((ne0 + 4 * ctx->device->tune->norm_wg_size - 1) / (4 * ctx->device->tune->norm_wg_size)) });
+        desc.config.push_back({ "ggml.norm.vecs", std::to_string((ne0 + step - 1) / step) });
     }
     ggml_hrx_kernel * kernel = ggml_hrx_get_kernel(ctx->device, desc);
 
@@ -82,11 +86,24 @@ static bool ggml_hrx_row_norm(ggml_backend_hrx_context * ctx,
         ds[1], ds[2], ds[3], (int64_t) (ggml_nbytes(node) / 4),
         (int64_t) eps_bits,
     };
-    if (elem_strided) {
+    if (elem_strided && !vec) {
         scalars.push_back(ss[0]);
         scalars.push_back(ds[0]);
     }
     return ggml_hrx_dispatch(ctx, kernel, workload, scalars, { src, node });
+}
+
+bool ggml_hrx_supports_norm(const ggml_hrx_device_context * dev, const ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    return op->src[0] != nullptr && ggml_are_same_shape(op->src[0], op) && ggml_hrx_supports_row_norm(op, true);
+}
+
+bool ggml_hrx_op_norm(ggml_backend_hrx_context * ctx,
+                      const ggml_tensor *        node,
+                      const char *               norm_kernel,
+                      const char *               rows_kernel,
+                      const char *               wg_kernel) {
+    return ggml_hrx_row_norm(ctx, node, norm_kernel, rows_kernel, wg_kernel, true);
 }
 
 bool ggml_hrx_supports_rms_norm(const ggml_hrx_device_context * dev, const ggml_tensor * op) {

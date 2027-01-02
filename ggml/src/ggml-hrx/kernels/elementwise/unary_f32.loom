@@ -44,6 +44,7 @@ func.def inline @ggml_hrx_unary_op(%op: index, %x: f32, %pa: f32, %pb: f32) -> (
   %sp_log1p = scf.select %sp_tiny, %exp, %sp_scaled : f32
   %sp_large = scalar.cmpf ogt, %x, %c20 : f32
   %softplus = scf.select %sp_large, %x, %sp_log1p : f32
+  %gelu = scalar.geluf<tanh, afn> %x : f32
 
   %op_neg = index.constant 1 : index
   %op_abs = index.constant 2 : index
@@ -52,6 +53,7 @@ func.def inline @ggml_hrx_unary_op(%op: index, %x: f32, %pa: f32, %pb: f32) -> (
   %op_sigmoid = index.constant 5 : index
   %op_silu = index.constant 6 : index
   %op_softplus = index.constant 7 : index
+  %op_gelu = index.constant 8 : index
   %is_neg = index.cmp eq, %op, %op_neg : index
   %is_abs = index.cmp eq, %op, %op_abs : index
   %is_relu = index.cmp eq, %op, %op_relu : index
@@ -59,13 +61,15 @@ func.def inline @ggml_hrx_unary_op(%op: index, %x: f32, %pa: f32, %pb: f32) -> (
   %is_sigmoid = index.cmp eq, %op, %op_sigmoid : index
   %is_silu = index.cmp eq, %op, %op_silu : index
   %is_softplus = index.cmp eq, %op, %op_softplus : index
+  %is_gelu = index.cmp eq, %op, %op_gelu : index
   %r1 = scf.select %is_neg, %neg, %scale : f32
   %r2 = scf.select %is_abs, %abs, %r1 : f32
   %r3 = scf.select %is_relu, %relu, %r2 : f32
   %r4 = scf.select %is_exp, %exp, %r3 : f32
   %r5 = scf.select %is_sigmoid, %sigmoid, %r4 : f32
   %r6 = scf.select %is_silu, %silu, %r5 : f32
-  %r = scf.select %is_softplus, %softplus, %r6 : f32
+  %r7 = scf.select %is_softplus, %softplus, %r6 : f32
+  %r = scf.select %is_gelu, %gelu, %r7 : f32
   func.return %r : f32
 }
 
