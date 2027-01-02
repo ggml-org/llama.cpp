@@ -487,6 +487,33 @@ static bool htp_kparams_solve_flash_attn(
             }
             lp.n_hvx                      = kparams->n_hvx;
             lp.pipeline                   = pipeline;
+            if (!use_w8a8 && pipeline && !has_bias && max_bias == 0.0f && neq1 == 1 &&
+                k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+                DK == DK_pad && DV == DV_pad) {
+                uint32_t n_kv_local = n_kv_heads;
+                if (mdev_count > 1) {
+                    if (kparams->flags & HTP_FA_FLAG_TEAM_SPLIT) {
+                        n_kv_local = n_kv_heads / fa_teams;
+                    } else if ((kparams->flags & HTP_FA_FLAG_HEAD_SPLIT) &&
+                               n_kv_heads >= mdev_count && n_kv_heads % mdev_count == 0) {
+                        n_kv_local = n_kv_heads / mdev_count;
+                    }
+                }
+                const size_t size_k_row = (size_t) DK * sizeof(uint16_t);
+                const size_t size_v_row = (size_t) DV * sizeof(uint16_t);
+                if (n_kv_local >= 2 && n_kv_local <= FA_MAX_SLAB_HEADS &&
+                    k->nb[2] == size_k_row && v->nb[2] == size_v_row &&
+                    (size_t) n_kv_local * size_k_row <= k->nb[1] &&
+                    (size_t) n_kv_local * size_v_row <= v->nb[1]) {
+                    struct hmx_fa_layout_params lp_slab = lp;
+                    lp_slab.slab_heads = n_kv_local;
+                    const size_t vtcm_slab = hmx_fa_compute_vtcm_usage(&lp_slab);
+                    if (vtcm_slab <= vtcm_size) {
+                        lp = lp_slab;
+                        kparams->flags |= HTP_FA_FLAG_KV_SLAB;
+                    }
+                }
+            }
             kparams->vtcm_size            = hmx_fa_compute_vtcm_usage(&lp);
             kparams->u.hmx.div_G          = init_fastdiv_values(G);
             if (mask) {
