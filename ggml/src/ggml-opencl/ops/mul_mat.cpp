@@ -6822,7 +6822,7 @@ void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggm
     if (src1t == GGML_TYPE_F32 && !ggml_is_contiguous(src1) &&
         (src0t == GGML_TYPE_Q4_1 || src0t == GGML_TYPE_Q5_0 || src0t == GGML_TYPE_Q5_1 ||
          src0t == GGML_TYPE_MXFP4 || src0t == GGML_TYPE_IQ4_NL || src0t == GGML_TYPE_Q4_K ||
-         src0t == GGML_TYPE_Q5_K || src0t == GGML_TYPE_Q6_K)) {
+         src0t == GGML_TYPE_Q5_K || src0t == GGML_TYPE_Q6_K || src0t == GGML_TYPE_Q4_0)) {
         ggml_tensor          fake_src1 = *src1;
         ggml_tensor_extra_cl fake_extra = {};
         cl_ulong nb[4];
