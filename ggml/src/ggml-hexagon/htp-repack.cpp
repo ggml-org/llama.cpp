@@ -6,6 +6,7 @@
 #include "ggml-quants.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -1516,6 +1517,254 @@ static void repack_tiled_iq4_xs(void * data, const ggml_tensor * t, size_t offse
         });
 }
 
+// --- IQ3_S (576 B 4-bit LUT tile: nibbles q = (w + 15) >> 1 for odd w in [-15, 15], per-row FP16 scale d * (1 + 2 * ls)) ---
+
+#define IQ3_S_SCALE_OFF 512
+
+static inline int iq3_s_get_scale(const block_iq3_s * b, int ib) {
+    return 1 + 2 * ((b->scales[ib / 2] >> (4 * (ib % 2))) & 0xF);
+}
+
+static inline uint16_t iq3_s_grid_key(const uint8_t m[4]) {
+    const uint32_t c0 = ((uint32_t) m[0] - 1u) >> 1;
+    const uint32_t c1 = ((uint32_t) m[1] - 1u) >> 1;
+    const uint32_t c2 = ((uint32_t) m[2] - 1u) >> 1;
+    const uint32_t c3 = ((uint32_t) m[3] - 1u) >> 1;
+    return (uint16_t) ((c0 & 7u) | ((c1 & 7u) << 3) | ((c2 & 7u) << 6) | ((c3 & 7u) << 9));
+}
+
+static inline uint16_t iq3_s_find_grid_idx(const uint8_t m[4]) {
+    static const std::array<uint16_t, 4096> lut = []() {
+        std::array<uint16_t, 4096> t{};
+        for (uint16_t idx = 0; idx < 512; ++idx) {
+            t[iq3_s_grid_key((const uint8_t *) (iq3s_grid + idx))] = idx;
+        }
+        return t;
+    }();
+    return lut[iq3_s_grid_key(m)];
+}
+
+static void iq3_recover_odd_scales(const ggml_half * prod, float mult, ggml_half * d_out, int * q_out) {
+    int jmax = 0;
+    for (int j = 1; j < QK_K / 32; j++) {
+        if (fabsf(GGML_FP16_TO_FP32(prod[j])) > fabsf(GGML_FP16_TO_FP32(prod[jmax]))) {
+            jmax = j;
+        }
+    }
+    const float pmax = GGML_FP16_TO_FP32(prod[jmax]);
+    if (!std::isfinite(pmax) || pmax == 0.0f) {
+        *d_out = GGML_FP32_TO_FP16(pmax == 0.0f ? 0.0f : pmax);
+        for (int j = 0; j < QK_K / 32; j++) {
+            q_out[j] = 0;
+        }
+        return;
+    }
+
+    for (int qmax = 15; qmax >= 0; qmax--) {
+        const ggml_half d0 = GGML_FP32_TO_FP16(pmax / (mult * (float) (1 + 2 * qmax)));
+        for (int ulp : { 0, -1, 1 }) {
+            ggml_half d = d0;
+            uint16_t bits;
+            memcpy(&bits, &d, sizeof(bits));
+            bits = (uint16_t) (bits + ulp);
+            memcpy(&d, &bits, sizeof(bits));
+
+            const float df = GGML_FP16_TO_FP32(d);
+            const float dm = df * mult;
+            if (!std::isfinite(dm) || dm == 0.0f) {
+                continue;
+            }
+            bool ok = true;
+            for (int j = 0; j < QK_K / 32 && ok; j++) {
+                const float qf = roundf((GGML_FP16_TO_FP32(prod[j]) / dm - 1.0f) * 0.5f);
+                if (!std::isfinite(qf) || qf < 0.0f || qf > 15.0f) {
+                    ok = false;
+                    break;
+                }
+                const int       q = (int) qf;
+                const ggml_half p = GGML_FP32_TO_FP16(dm * (float) (1 + 2 * q));
+                ok = memcmp(&p, &prod[j], sizeof(p)) == 0;
+                q_out[j] = q;
+            }
+            if (ok) {
+                *d_out = d;
+                return;
+            }
+        }
+    }
+
+    *d_out = GGML_FP32_TO_FP16(pmax / (mult * 31.0f));
+    const float dm    = GGML_FP16_TO_FP32(*d_out) * mult;
+    const float inv_d = (std::isfinite(dm) && dm != 0.0f) ? (1.0f / dm) : 0.0f;
+    for (int j = 0; j < QK_K / 32; j++) {
+        const float qf = roundf((GGML_FP16_TO_FP32(prod[j]) * inv_d - 1.0f) * 0.5f);
+        q_out[j] = std::isfinite(qf) ? (int) (std::max)(0.0f, (std::min)(15.0f, qf)) : 0;
+    }
+}
+
+static void repack_iq3_s_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    repack_kquant_to_tiled_grid<block_iq3_s>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ3_S,
+        [](uint8_t * tile, const block_iq3_s * b, int row, int kt_local) {
+            const uint8_t * qs    = b->qs + kt_local * 8;
+            const uint8_t   qh    = b->qh[kt_local];
+            const uint8_t * signs = b->signs + kt_local * 4;
+            for (int p = 0; p < 4; ++p) {
+                const uint8_t * g0 = (const uint8_t *) (iq3s_grid + (qs[2 * p + 0] | (((qh >> (2 * p + 0)) & 1u) << 8)));
+                const uint8_t * g1 = (const uint8_t *) (iq3s_grid + (qs[2 * p + 1] | (((qh >> (2 * p + 1)) & 1u) << 8)));
+                const uint8_t   s  = signs[p];
+                for (int j = 0; j < 4; ++j) {
+                    const int     w0 = (s & (1u << j))       ? -(int) g0[j] : (int) g0[j];
+                    const int     w1 = (s & (1u << (j + 4))) ? -(int) g1[j] : (int) g1[j];
+                    const uint8_t q0 = (uint8_t) ((w0 + 15) >> 1);
+                    const uint8_t q1 = (uint8_t) ((w1 + 15) >> 1);
+                    tile[p * 128 + row * 4 + j] = (uint8_t) (q0 | (q1 << 4));
+                }
+            }
+            ggml_half * scale_dst = (ggml_half *) (tile + IQ3_S_SCALE_OFF);
+            scale_dst[row] = GGML_FP32_TO_FP16(GGML_FP16_TO_FP32(b->d) * (float) iq3_s_get_scale(b, kt_local));
+        });
+}
+
+static void repack_tiled_iq3_s(void * data, const ggml_tensor * t, size_t offset, size_t size) {
+    unpack_kquant_from_tiled_grid<block_iq3_s>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_IQ3_S,
+        [](block_iq3_s * b, const uint8_t * sb_tiles, size_t tile_size, int row) {
+            ggml_half sub_scales[QK_K / 32];
+            for (int kt_local = 0; kt_local < QK_K / 32; kt_local++) {
+                const uint8_t *   tile      = sb_tiles + kt_local * tile_size;
+                const ggml_half * scale_src = (const ggml_half *) (tile + IQ3_S_SCALE_OFF);
+                sub_scales[kt_local]        = scale_src[row];
+                uint8_t qh_byte = 0;
+                for (int p = 0; p < 4; ++p) {
+                    uint8_t m0[4], m1[4];
+                    uint8_t s = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        const uint8_t byte = tile[p * 128 + row * 4 + j];
+                        const int     w0   = 2 * (int) (byte & 0x0F) - 15;
+                        const int     w1   = 2 * (int) (byte >> 4)   - 15;
+                        if (w0 < 0) {
+                            s |= (uint8_t) (1u << j);
+                            m0[j] = (uint8_t) (-w0);
+                        } else {
+                            m0[j] = (uint8_t) w0;
+                        }
+                        if (w1 < 0) {
+                            s |= (uint8_t) (1u << (j + 4));
+                            m1[j] = (uint8_t) (-w1);
+                        } else {
+                            m1[j] = (uint8_t) w1;
+                        }
+                    }
+                    const uint16_t idx0 = iq3_s_find_grid_idx(m0);
+                    const uint16_t idx1 = iq3_s_find_grid_idx(m1);
+                    b->qs[kt_local * 8 + 2 * p + 0] = (uint8_t) (idx0 & 0xFFu);
+                    b->qs[kt_local * 8 + 2 * p + 1] = (uint8_t) (idx1 & 0xFFu);
+                    qh_byte |= (uint8_t) (((idx0 >> 8) & 1u) << (2 * p + 0));
+                    qh_byte |= (uint8_t) (((idx1 >> 8) & 1u) << (2 * p + 1));
+                    b->signs[kt_local * 4 + p] = s;
+                }
+                b->qh[kt_local] = qh_byte;
+            }
+
+            int qs_idx[QK_K / 32];
+            iq3_recover_odd_scales(sub_scales, 1.0f, &b->d, qs_idx);
+            for (int s = 0; s < QK_K / 32; s++) {
+                b->scales[s / 2] |= (uint8_t) ((qs_idx[s] & 0xF) << (4 * (s % 2)));
+            }
+        });
+}
+
+// --- IQ3_XXS (576 B 4-bit LUT tile: nibbles for signed magnitudes in {4,12,20,28,36,44,52,62}, per-row FP16 scale d * (0.5 + ls) * 0.5) ---
+
+#define IQ3_XXS_SCALE_OFF 512
+
+static inline uint16_t iq3_xxs_grid_key_codes(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3) {
+    return (uint16_t) ((c0 & 7u) | ((c1 & 7u) << 3) | ((c2 & 7u) << 6) | ((c3 & 7u) << 9));
+}
+
+static inline uint8_t iq3_xxs_find_grid_idx(const uint8_t c[4]) {
+    static const std::array<uint8_t, 4096> lut = []() {
+        std::array<uint8_t, 4096> t{};
+        for (uint16_t idx = 0; idx < 256; ++idx) {
+            const uint8_t * g = (const uint8_t *) (iq3xxs_grid + idx);
+            const uint16_t  k = iq3_xxs_grid_key_codes(
+                ((uint32_t) g[0] - 4u) >> 3, ((uint32_t) g[1] - 4u) >> 3,
+                ((uint32_t) g[2] - 4u) >> 3, ((uint32_t) g[3] - 4u) >> 3);
+            t[k] = (uint8_t) idx;
+        }
+        return t;
+    }();
+    return lut[iq3_xxs_grid_key_codes(c[0], c[1], c[2], c[3])];
+}
+
+static void repack_iq3_xxs_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    repack_kquant_to_tiled_grid<block_iq3_xxs>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ3_XXS,
+        [](uint8_t * tile, const block_iq3_xxs * b, int row, int kt_local) {
+            const uint8_t * qs = b->qs + kt_local * 8;
+            uint32_t aux32;
+            memcpy(&aux32, b->qs + QK_K / 4 + kt_local * 4, sizeof(aux32));
+            for (int p = 0; p < 4; ++p) {
+                const uint8_t * g0 = (const uint8_t *) (iq3xxs_grid + qs[2 * p + 0]);
+                const uint8_t * g1 = (const uint8_t *) (iq3xxs_grid + qs[2 * p + 1]);
+                const uint8_t   s  = ksigns_iq2xs[(aux32 >> (7 * p)) & 127u];
+                for (int j = 0; j < 4; ++j) {
+                    const uint8_t k0 = (uint8_t) (((uint32_t) g0[j] - 4u) >> 3);
+                    const uint8_t k1 = (uint8_t) (((uint32_t) g1[j] - 4u) >> 3);
+                    const uint8_t q0 = (s & (1u << j))       ? (uint8_t) (7u - k0) : (uint8_t) (8u + k0);
+                    const uint8_t q1 = (s & (1u << (j + 4))) ? (uint8_t) (7u - k1) : (uint8_t) (8u + k1);
+                    tile[p * 128 + row * 4 + j] = (uint8_t) (q0 | (q1 << 4));
+                }
+            }
+            ggml_half * scale_dst = (ggml_half *) (tile + IQ3_XXS_SCALE_OFF);
+            scale_dst[row] = GGML_FP32_TO_FP16(GGML_FP16_TO_FP32(b->d) * (0.5f + (float) (aux32 >> 28)) * 0.5f);
+        });
+}
+
+static void repack_tiled_iq3_xxs(void * data, const ggml_tensor * t, size_t offset, size_t size) {
+    unpack_kquant_from_tiled_grid<block_iq3_xxs>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_IQ3_XXS,
+        [](block_iq3_xxs * b, const uint8_t * sb_tiles, size_t tile_size, int row) {
+            ggml_half sub_scales[QK_K / 32];
+            uint32_t  aux_signs[QK_K / 32];
+            for (int kt_local = 0; kt_local < QK_K / 32; kt_local++) {
+                const uint8_t *   tile      = sb_tiles + kt_local * tile_size;
+                const ggml_half * scale_src = (const ggml_half *) (tile + IQ3_XXS_SCALE_OFF);
+                sub_scales[kt_local]        = scale_src[row];
+                uint32_t aux32 = 0;
+                for (int p = 0; p < 4; ++p) {
+                    uint8_t c0[4], c1[4];
+                    uint8_t s = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        const uint8_t byte = tile[p * 128 + row * 4 + j];
+                        const uint8_t q0   = byte & 0x0Fu;
+                        const uint8_t q1   = byte >> 4;
+                        if (q0 < 8u) {
+                            s |= (uint8_t) (1u << j);
+                            c0[j] = (uint8_t) (7u - q0);
+                        } else {
+                            c0[j] = (uint8_t) (q0 - 8u);
+                        }
+                        if (q1 < 8u) {
+                            s |= (uint8_t) (1u << (j + 4));
+                            c1[j] = (uint8_t) (7u - q1);
+                        } else {
+                            c1[j] = (uint8_t) (q1 - 8u);
+                        }
+                    }
+                    b->qs[kt_local * 8 + 2 * p + 0] = iq3_xxs_find_grid_idx(c0);
+                    b->qs[kt_local * 8 + 2 * p + 1] = iq3_xxs_find_grid_idx(c1);
+                    aux32 |= ((uint32_t) (s & 127u)) << (7 * p);
+                }
+                aux_signs[kt_local] = aux32;
+            }
+
+            int qs_idx[QK_K / 32];
+            iq3_recover_odd_scales(sub_scales, 0.25f, &b->d, qs_idx);
+            for (int kt_local = 0; kt_local < QK_K / 32; kt_local++) {
+                const uint32_t aux32 = aux_signs[kt_local] | (((uint32_t) (qs_idx[kt_local] & 0xFu)) << 28);
+                memcpy(b->qs + QK_K / 4 + kt_local * 4, &aux32, sizeof(aux32));
+            }
+        });
+}
+
 // --- IQ2_XXS (lossless 264 B tile: 32 rows x 8 B of qs + 4 FP16 d for rows 4*kt_local..4*kt_local+3) ---
 
 #define IQ2_XXS_QS_PER_KT   4
@@ -1741,6 +1990,12 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
         case GGML_TYPE_IQ4_XS:
             repack_iq4_xs_tiled(tensor, data, 0, size);
             break;
+        case GGML_TYPE_IQ3_S:
+            repack_iq3_s_tiled(tensor, data, 0, size);
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            repack_iq3_xxs_tiled(tensor, data, 0, size);
+            break;
         case GGML_TYPE_Q2_0:
             repack_q2_0_tiled(tensor, data, 0, size);
             break;
@@ -1813,6 +2068,12 @@ void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t off
             break;
         case GGML_TYPE_IQ4_XS:
             repack_tiled_iq4_xs(data, tensor, offset, size);
+            break;
+        case GGML_TYPE_IQ3_S:
+            repack_tiled_iq3_s(data, tensor, offset, size);
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            repack_tiled_iq3_xxs(data, tensor, offset, size);
             break;
         case GGML_TYPE_Q2_0:
             repack_tiled_q2_0(data, tensor, offset, size);

@@ -67,6 +67,8 @@
 
 extern const uint8_t expand_x32_e8m0[128];
 extern const uint8_t kvalues_iq4nl_lut[];
+extern const uint8_t kvalues_iq3s_lut[128];
+extern const uint8_t kvalues_iq3xxs_lut[128];
 extern const uint8_t kvalues_mxfp4_lut[];
 extern const uint8_t * iq2xxs_vtcm_lut;
 

@@ -1989,13 +1989,13 @@ static void tiled_vec_dot_q2_0_32x2(const uint32_t n, void * restrict s0, void *
     store_row(s1, valid_rows, v_sum_float_c1, sz1);
 }
 
-static void tiled_vec_dot_iq4nl_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+static __attribute__((always_inline)) inline void tiled_vec_dot_4bit_lut_32x1_impl(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row, const uint8_t * restrict lut_ptr) {
     const uint8_t * restrict tile_ptr = vx;
     const uint8_t * restrict y_q = vy;
 
     HVX_Vector v_sum_float = Q6_V_vzero();
     HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
-    HVX_Vector lut = *(const HVX_Vector *) kvalues_iq4nl_lut;
+    HVX_Vector lut = *(const HVX_Vector *) lut_ptr;
 
     uint32_t n_k_tiles = n / 32;
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
@@ -2016,7 +2016,7 @@ static void tiled_vec_dot_iq4nl_32x1(const uint32_t n, void * restrict s, const 
     store_row(s, valid_rows, v_sum_float, sz);
 }
 
-static void tiled_vec_dot_iq4nl_32x2(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
+static __attribute__((always_inline)) inline void tiled_vec_dot_4bit_lut_32x2_impl(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row, const uint8_t * restrict lut_ptr) {
     const uint8_t * restrict tile_ptr = vx;
     const uint8_t * restrict y0_q = vy0;
     const uint8_t * restrict y1_q = vy1;
@@ -2024,7 +2024,7 @@ static void tiled_vec_dot_iq4nl_32x2(const uint32_t n, void * restrict s0, void 
     HVX_Vector v_sum_float_c0 = Q6_V_vzero();
     HVX_Vector v_sum_float_c1 = Q6_V_vzero();
     HVX_Vector mask_h4 = Q6_Vb_vsplat_R(0x0F);
-    HVX_Vector lut = *(const HVX_Vector *) kvalues_iq4nl_lut;
+    HVX_Vector lut = *(const HVX_Vector *) lut_ptr;
 
     uint32_t n_k_tiles = n / 32;
     for (uint32_t kt = 0; kt < n_k_tiles; kt++) {
@@ -2057,15 +2057,15 @@ static void tiled_vec_dot_iq4nl_32x2(const uint32_t n, void * restrict s0, void 
     store_row(s1, valid_rows, v_sum_float_c1, sz1);
 }
 
-static void tiled_vec_dot_iq4nl_32x1_packed(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+static __attribute__((always_inline)) inline void tiled_vec_dot_4bit_lut_32x1_packed_impl(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row, const uint8_t * restrict lut_ptr) {
     const uint8_t * restrict tile_ptr = vx;
     const uint8_t * restrict y_q      = vy;
 
     HVX_Vector       v_sum_qf = Q6_V_vzero();
     const HVX_Vector mask_h4  = Q6_Vb_vsplat_R(0x0F);
-    const HVX_Vector lut      = *(const HVX_Vector *) kvalues_iq4nl_lut;
+    const HVX_Vector lut      = *(const HVX_Vector *) lut_ptr;
 
-    // 2 packed IQ4_NL k-tiles = 2 * 576 = 1152 B = 9 aligned HVX vectors
+    // 2 packed 576 B k-tiles = 2 * 576 = 1152 B = 9 aligned HVX vectors
     const uint32_t n_pairs = n / 64;
     for (uint32_t p = 0; p < n_pairs; p++) {
         const HVX_Vector * restrict vp  = (const HVX_Vector *) (tile_ptr + p * 1152u);
@@ -2099,7 +2099,7 @@ static void tiled_vec_dot_iq4nl_32x1_packed(const uint32_t n, void * restrict s,
     store_row(s, valid_rows, Q6_Vsf_equals_Vqf32(v_sum_qf), sz);
 }
 
-static void tiled_vec_dot_iq4nl_32x2_packed(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
+static __attribute__((always_inline)) inline void tiled_vec_dot_4bit_lut_32x2_packed_impl(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row, const uint8_t * restrict lut_ptr) {
     const uint8_t * restrict tile_ptr = vx;
     const uint8_t * restrict y0_q     = vy0;
     const uint8_t * restrict y1_q     = vy1;
@@ -2107,7 +2107,7 @@ static void tiled_vec_dot_iq4nl_32x2_packed(const uint32_t n, void * restrict s0
     HVX_Vector       v_sum_qf_c0 = Q6_V_vzero();
     HVX_Vector       v_sum_qf_c1 = Q6_V_vzero();
     const HVX_Vector mask_h4     = Q6_Vb_vsplat_R(0x0F);
-    const HVX_Vector lut         = *(const HVX_Vector *) kvalues_iq4nl_lut;
+    const HVX_Vector lut         = *(const HVX_Vector *) lut_ptr;
 
     const uint32_t n_pairs = n / 64;
     for (uint32_t p = 0; p < n_pairs; p++) {
@@ -2150,6 +2150,54 @@ static void tiled_vec_dot_iq4nl_32x2_packed(const uint32_t n, void * restrict s0
     const HVX_Vector v_sum_float_c1 = Q6_Vsf_equals_Vqf32(v_sum_qf_c1);
     store_row(s0, valid_rows, v_sum_float_c0, sz0);
     store_row(s1, valid_rows, v_sum_float_c1, sz1);
+}
+
+static void tiled_vec_dot_iq4nl_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x1_impl(n, s, vx, vy, valid_rows, sz, store_row, kvalues_iq4nl_lut);
+}
+
+static void tiled_vec_dot_iq4nl_32x2(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x2_impl(n, s0, s1, vx, vy0, vy1, valid_rows, sz0, sz1, store_row, kvalues_iq4nl_lut);
+}
+
+static void tiled_vec_dot_iq4nl_32x1_packed(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x1_packed_impl(n, s, vx, vy, valid_rows, sz, store_row, kvalues_iq4nl_lut);
+}
+
+static void tiled_vec_dot_iq4nl_32x2_packed(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x2_packed_impl(n, s0, s1, vx, vy0, vy1, valid_rows, sz0, sz1, store_row, kvalues_iq4nl_lut);
+}
+
+static void tiled_vec_dot_iq3s_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x1_impl(n, s, vx, vy, valid_rows, sz, store_row, kvalues_iq3s_lut);
+}
+
+static void tiled_vec_dot_iq3s_32x2(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x2_impl(n, s0, s1, vx, vy0, vy1, valid_rows, sz0, sz1, store_row, kvalues_iq3s_lut);
+}
+
+static void tiled_vec_dot_iq3s_32x1_packed(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x1_packed_impl(n, s, vx, vy, valid_rows, sz, store_row, kvalues_iq3s_lut);
+}
+
+static void tiled_vec_dot_iq3s_32x2_packed(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x2_packed_impl(n, s0, s1, vx, vy0, vy1, valid_rows, sz0, sz1, store_row, kvalues_iq3s_lut);
+}
+
+static void tiled_vec_dot_iq3xxs_32x1(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x1_impl(n, s, vx, vy, valid_rows, sz, store_row, kvalues_iq3xxs_lut);
+}
+
+static void tiled_vec_dot_iq3xxs_32x2(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x2_impl(n, s0, s1, vx, vy0, vy1, valid_rows, sz0, sz1, store_row, kvalues_iq3xxs_lut);
+}
+
+static void tiled_vec_dot_iq3xxs_32x1_packed(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy, uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x1_packed_impl(n, s, vx, vy, valid_rows, sz, store_row, kvalues_iq3xxs_lut);
+}
+
+static void tiled_vec_dot_iq3xxs_32x2_packed(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx, const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows, const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row) {
+    tiled_vec_dot_4bit_lut_32x2_packed_impl(n, s0, s1, vx, vy0, vy1, valid_rows, sz0, sz1, store_row, kvalues_iq3xxs_lut);
 }
 
 // IQ2_XXS: fp32 d / 8 of the 32 rows of a super-block (8 tiles) in lanes 0..31
