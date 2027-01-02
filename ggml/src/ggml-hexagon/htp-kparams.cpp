@@ -1038,7 +1038,7 @@ static void htp_kparams_solve_hvx_mm(
             kparams->act_row_size = htp_mm_tiled_act_row_size(wtype, ne10);
 
             struct htp_mm_hvx_vtcm_layout L;
-            uint32_t max_prefetch    = (src1_nrows > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
+            uint32_t max_prefetch    = (ne12 * ne13 > HTP_MM_HMX_MIN_NROWS) ? 2 : 16;
             uint32_t best_n_prefetch = 2;
             for (uint32_t d = max_prefetch; d >= 2; d /= 2) {
                 htp_mm_hvx_vtcm_layout_build_ex(

@@ -1456,7 +1456,8 @@ static void hvx_mv_id_tiled(const htp_thread_t * th, unsigned int nth, unsigned 
 
         const dma_addr_t src0_row = src0->data + (dma_addr_t) eid * nb02;
         const float * exp_scale = mmctx->vtcm_scale ? (mmctx->vtcm_scale + (size_t) eid * mmctx->scale_exp_stride) : NULL;
-        const uint8_t * restrict act_col = (const uint8_t *) act_data;
+        const uint32_t ir1 = fastmodulo(ie1, ne11, &mmctx->mm_div_ne11);
+        const uint8_t * restrict act_col = (const uint8_t *) (act_data + (size_t) ir1 * mmctx->vtcm_act_stride);
         const dma_addr_t dst_row = dst->data + (dma_addr_t) ie1 * nb1;
 
         const uint32_t tile_size = kparams->tile_size;
@@ -2238,7 +2239,7 @@ int hvx_mm_matmul_id(struct htp_ops_context * octx, const struct htp_mmid_mappin
         : resolve_hvx_tiled_store_row_fn(dst_elem_size, false, sizeof(float));
 
     if (hvx_mm_init_tiled_vec_dot(mmctx, src0->type, ne00) == 0) {
-        return hvx_mm_matmul_id_impl(octx, mmctx, act_nrows > 1 ? hvx_mm_id_tiled : hvx_mv_id_tiled);
+        return hvx_mm_matmul_id_impl(octx, mmctx, (ne12 > 1 || ne13 > 1) ? hvx_mm_id_tiled : hvx_mv_id_tiled);
     }
     return HTP_STATUS_NO_SUPPORT;
 }
