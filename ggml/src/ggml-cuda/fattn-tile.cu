@@ -83,8 +83,14 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
     const ggml_tensor * V = dst->src[2];
 
     const bool compiled = (GGML_CUDA_FA_Q4_0_Q4_0 && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) ||
-                          (GGML_CUDA_FA_Q8_0_Q8_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0);
-    if (!compiled || K->ne[0] % ggml_blck_size(K->type) != 0 || V->ne[0] % ggml_blck_size(V->type) != 0) {
+                          (GGML_CUDA_FA_Q8_0_Q8_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) ||
+                          (GGML_CUDA_FA_Q8_0_Q4_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0) ||
+                          (GGML_CUDA_FA_Q4_0_Q8_0 && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q8_0) ||
+                          (GGML_CUDA_FA_F16_Q4_0  && K->type == GGML_TYPE_F16  && V->type == GGML_TYPE_Q4_0) ||
+                          (GGML_CUDA_FA_Q4_0_F16  && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_F16)  ||
+                          (GGML_CUDA_FA_F16_Q8_0  && K->type == GGML_TYPE_F16  && V->type == GGML_TYPE_Q8_0) ||
+                          (GGML_CUDA_FA_Q8_0_F16  && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_F16);
+    if (!compiled || K->ne[0] % 32 != 0 || V->ne[0] % 32 != 0) {
         return false;
     }
 
@@ -151,6 +157,42 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
                 return;
             }
         }
+        if constexpr (GGML_CUDA_FA_Q8_0_Q4_0) {
+            if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0) {
+                ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (GGML_CUDA_FA_Q4_0_Q8_0) {
+            if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q8_0) {
+                ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q4_0, GGML_TYPE_Q8_0>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (GGML_CUDA_FA_F16_Q4_0) {
+            if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_Q4_0) {
+                ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_F16, GGML_TYPE_Q4_0>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (GGML_CUDA_FA_Q4_0_F16) {
+            if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_F16) {
+                ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q4_0, GGML_TYPE_F16>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (GGML_CUDA_FA_F16_Q8_0) {
+            if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_Q8_0) {
+                ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_F16, GGML_TYPE_Q8_0>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (GGML_CUDA_FA_Q8_0_F16) {
+            if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_F16) {
+                ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q8_0, GGML_TYPE_F16>(ctx, dst);
+                return;
+            }
+        }
     }
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
@@ -161,5 +203,14 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
     }
 
     // Fallback: convert K and V to F16.
+    if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
+        static bool warned = false;
+        if (!warned) {
+            GGML_LOG_WARN("%s: no FlashAttention tile kernel compiled/eligible for K/V types %s-%s, converting K and V to f16 instead (slow). "
+                "If supported, add \"%s-%s\" to GGML_CUDA_FA_QUANTS to compile it.\n",
+                __func__, ggml_type_name(K->type), ggml_type_name(V->type), ggml_type_name(K->type), ggml_type_name(V->type));
+            warned = true;
+        }
+    }
     ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
 }
