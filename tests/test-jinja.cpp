@@ -3170,6 +3170,19 @@ static void test_array_methods(testing & t) {
         "a,b"
     );
 
+    test_template(t, "array|map with string index in dotted path",
+        "{{ items|map(attribute='role.0', default='?')|join(',') }}",
+        {{"items", json::array({json{{"role", "user"}}, json{{"role", "assistant"}}, json{{"role", ""}}})}},
+        "u,a,?"
+    );
+
+    test_template(t, "array filters with string indices",
+        "{{ items|join(',', attribute=-1) }}|{{ items|map(attribute=1, default='?')|join(',') }}|"
+        "{{ items|selectattr(0, 'equalto', 'a')|join(',') }}",
+        {{"items", json::array({"a\u4e2d", "\U0001f600b", "a", ""})}},
+        "\u4e2d,b,a,|\u4e2d,b,?,?|a\u4e2d,a"
+    );
+
     test_template(t, "array|sort with dotted attribute",
         "{{ tools|sort(attribute='function.name')|map(attribute='id')|join(',') }}",
         {{"tools", json::array({
@@ -4187,6 +4200,15 @@ static void test_string_parts(testing & t) {
 
         res = render_marked("{{ [a, ab] | tojson }}");
         t.assert_true("tojson keeps the common bits", res.common_mark() == (jinja::MARK_INPUT | MARK_A));
+    });
+
+    t.test("string index attribute keeps the selected part's mark", [](testing & t) {
+        const jinja::string res = render_marked("{{ ['-' ~ a, b ~ '-', a ~ b] | join(attribute=1) }}");
+        if (t.assert_true("three parts", res.parts.size() == 3)) {
+            t.assert_true("input a", res.parts[0].val == "A" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+            t.assert_true("template", res.parts[1].val == "-" && res.parts[1].mark == 0);
+            t.assert_true("input b", res.parts[2].val == "B" && res.parts[2].mark == (jinja::MARK_INPUT | MARK_B));
+        }
     });
 
     t.test("custom mark bitfield", [](testing & t) {
