@@ -68,7 +68,7 @@ class GGUFWriter:
     fout: list[BufferedWriter] | None
     path: Path | None
     temp_file: tempfile.SpooledTemporaryFile[bytes] | None
-    tensors: list[dict[str, TensorInfo]]
+    _tensors: dict[str, TensorInfo] | list[dict[str, TensorInfo]]
     kv_data: list[dict[str, GGUFValue]]
     state: WriterState
     _simple_value_packing = {
@@ -97,7 +97,7 @@ class GGUFWriter:
         self.data_alignment = GGUF_DEFAULT_ALIGNMENT
         self.use_temp_file = use_temp_file
         self.temp_file = None
-        self.tensors = [{}]
+        self._tensors = {}
         self.kv_data = [{}]
         self.split_max_tensors = split_max_tensors
         self.split_max_size = split_max_size
@@ -108,9 +108,6 @@ class GGUFWriter:
             "Big" if self.endianess == GGUFEndian.BIG else "Little",
         ))
         self.state = WriterState.NO_FILE
-
-        if self.small_first_shard:
-            self.tensors.append({})
 
         self.add_architecture()
 
@@ -164,6 +161,37 @@ class GGUFWriter:
 
         # NOTE: keep the output in the same order as accepted by 'size_label' in gguf-py/gguf/utility.py
         return total_params, shared_params, expert_params, expert_count
+
+    def _append_tensors(self, shards: list[dict[str, TensorInfo]], tensors: dict[str, TensorInfo]) -> None:
+        shard = shards[-1]
+        size = sum(ti.nbytes for ti in shard.values()) if self.split_max_size else 0
+        for name, ti in tensors.items():
+            if shard and (
+                (self.split_max_tensors != 0 and len(shard) >= self.split_max_tensors)
+                or (self.split_max_size != 0 and size + ti.nbytes > self.split_max_size)
+            ):
+                shard = {}
+                shards.append(shard)
+                size = 0
+            shard[name] = ti
+            size += ti.nbytes
+
+    @property
+    def tensors(self) -> list[dict[str, TensorInfo]]:
+        # Partition the registration dict once, then keep the list live for callers that add more tensors.
+        if isinstance(self._tensors, dict):
+            shards: list[dict[str, TensorInfo]] = [{}] if self.small_first_shard else []
+            if self.split_max_tensors or self.split_max_size:
+                shards.append({})
+                self._append_tensors(shards, self._tensors)
+            else:
+                shards.append(self._tensors)
+            self._tensors = shards
+        return self._tensors
+
+    @tensors.setter
+    def tensors(self, value: list[dict[str, TensorInfo]]) -> None:
+        self._tensors = value
 
     def format_shard_names(self, path: Path) -> list[Path]:
         if len(self.tensors) == 1:
@@ -344,7 +372,11 @@ class GGUFWriter:
         if self.state is not WriterState.NO_FILE:
             raise ValueError(f'Expected output file to be not yet opened, got {self.state}')
 
-        if any(name in tensors for tensors in self.tensors):
+        if isinstance(self._tensors, dict):
+            duplicate = name in self._tensors
+        else:
+            duplicate = any(name in shard for shard in self._tensors)
+        if duplicate:
             raise ValueError(f'Duplicated tensor name {name!r}')
 
         if raw_dtype is None:
@@ -369,18 +401,11 @@ class GGUFWriter:
             if tensor_dtype == np.uint8:
                 tensor_shape = quant_shape_from_byte_shape(tensor_shape, raw_dtype)
 
-        # make sure there is at least one tensor before splitting
-        if len(self.tensors[-1]) > 0:
-            if (  # split when over tensor limit
-                self.split_max_tensors != 0
-                and len(self.tensors[-1]) >= self.split_max_tensors
-            ) or (   # split when over size limit
-                self.split_max_size != 0
-                and sum(ti.nbytes for ti in self.tensors[-1].values()) + tensor_nbytes > self.split_max_size
-            ):
-                self.tensors.append({})
-
-        self.tensors[-1][name] = TensorInfo(shape=tensor_shape, dtype=dtype, nbytes=tensor_nbytes)
+        info = TensorInfo(shape=tensor_shape, dtype=dtype, nbytes=tensor_nbytes)
+        if isinstance(self._tensors, dict):
+            self._tensors[name] = info
+        else:
+            self._append_tensors(self._tensors, {name: info})
 
     def add_tensor(
         self, name: str, tensor: np.ndarray[Any, Any], raw_shape: Sequence[int] | None = None,
@@ -404,7 +429,8 @@ class GGUFWriter:
         self.add_tensor_info(name, shape, tensor.dtype, tensor.nbytes, raw_dtype=raw_dtype)
 
         if self.temp_file is None:
-            self.tensors[-1][name].tensor = tensor
+            shard = self._tensors if isinstance(self._tensors, dict) else self._tensors[-1]
+            shard[name].tensor = tensor
             return
 
         tensor.tofile(self.temp_file)
