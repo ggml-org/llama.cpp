@@ -226,7 +226,8 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
         vl = __riscv_vsetvl_e16m2(n - i);
         vbfloat16m2_t ax0 = __riscv_vle16_v_bf16m2((const __bf16 *)&x[i], vl);
         vbfloat16m2_t ay0 = __riscv_vle16_v_bf16m2((const __bf16 *)&y[i], vl);
-        vsum0 = __riscv_vfwmaccbf16_vv_f32m4(vsum0, ax0, ay0, vl);
+        // The full-width reduction below also reads lanes beyond vl.
+        vsum0 = __riscv_vfwmaccbf16_vv_f32m4_tu(vsum0, ax0, ay0, vl);
     }
 
     // reduce
