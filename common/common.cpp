@@ -1453,10 +1453,14 @@ void common_moe_cache_fit(common_params & params) {
         const bool reserve = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU && is_cuda(m.devs[i]) && pageable(m);
         return reserve ? std::min<int64_t>(4096*MiB, (int64_t) m.mem.back().moe_host_experts) : (int64_t) 0;
     };
+    // the RAM that the program fills after the load (the prompt cache of the server) is the free memory of an integrated GPU too
+    auto ram_prompt = [&](const measurement & m, size_t i) {
+        return ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? (int64_t) params.moe_cache_fit_ram : (int64_t) 0;
+    };
     // what device i has left after the margin, and 64 MiB less so that --fit still sees the margin when the free memory moves a little
     // dft_own: a draft context does not share the compute buffers of the main context
     auto room_dev = [&](const measurement & m, size_t i, bool dft_own = false) {
-        return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared_ram(m, i) - ram_reserve(m, i) - (dft_own ? m.dft_own[i] : 0);
+        return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared_ram(m, i) - ram_reserve(m, i) - ram_prompt(m, i) - (dft_own ? m.dft_own[i] : 0);
     };
     // the largest cache that leaves this on every device, an estimate: a size is checked with the cache in place, see fits
     auto room = [&](const measurement & m, bool dft_own = false) {
@@ -1551,7 +1555,8 @@ void common_moe_cache_fit(common_params & params) {
         int64_t free_sum = 0;
         int64_t used_sum = 0;
         for (size_t i = 0; i < m.devs.size(); i++) {
-            fits      = fits && room_dev(m, i) + 64*MiB >= 0;
+            // as with --fit, a model that fits on the device does not leave RAM for the prompt cache
+            fits      = fits && room_dev(m, i) + ram_prompt(m, i) + 64*MiB >= 0;
             free_sum += m.mem[i].free;
             used_sum += used(m.mem[i]);
         }
@@ -1599,9 +1604,11 @@ void common_moe_cache_fit(common_params & params) {
             }
         }
     }
+    const std::string str_prompt = igpu && params.moe_cache_fit_ram > 0 ?
+        string_format(" next to the %zu MiB of the prompt cache (--cache-ram)", params.moe_cache_fit_ram/MiB) : "";
     if (!placement_user && room(m) <= 0 && size_user == 0) {
         restore();
-        LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
+        LOG_WRN("%s: the model does not fit in the device memory without its experts either%s, nothing is changed\n", __func__, str_prompt.c_str());
         return;
     }
     const int64_t host_model   = host_weights(m);
@@ -1842,7 +1849,7 @@ void common_moe_cache_fit(common_params & params) {
         if (!ok) {
             restore();
             LOG_WRN("%s: %s, nothing is changed\n", __func__,
-                used_cache ? "the devices have no room for a MoE cache" : "no layer keeps all of its experts in the CPU");
+                used_cache ? ("the devices have no room for a MoE cache" + str_prompt).c_str() : "no layer keeps all of its experts in the CPU");
             if (mmap_igpu && placement_user) {
                 LOG_WRN("%s: -lm auto loads the %" PRId64 " MiB of host weights and buffers into the %" PRId64 " MiB of RAM available, -lm mmap keeps the experts in the mapped file\n",
                     __func__, ram_host/MiB, ram_avail/MiB);
@@ -1854,10 +1861,12 @@ void common_moe_cache_fit(common_params & params) {
             const auto & d = m.mem[0];
             const int64_t shared  = shared_ram(m_cache, 0);
             const int64_t reserve = ram_reserve(m_cache, 0);
-            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72%s%s, at most the %" PRId64 " MiB of host weights)",
+            const int64_t prompt  = ram_prompt(m_cache, 0);
+            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72%s%s%s, at most the %" PRId64 " MiB of host weights)",
                 size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(0)/MiB,
                 shared > 0 ? string_format(" - %" PRId64 " host weights and buffers in the same RAM", shared/MiB).c_str() : "",
-                reserve > 0 ? string_format(" - %" PRId64 " of the mapped experts", reserve/MiB).c_str() : "", host_model/MiB);
+                reserve > 0 ? string_format(" - %" PRId64 " of the mapped experts", reserve/MiB).c_str() : "",
+                prompt > 0 ? string_format(" - %" PRId64 " for the prompt cache (--cache-ram)", prompt/MiB).c_str() : "", host_model/MiB);
         } else {
             line_size = string_format("%" PRId64 " (what %zu devices have free after the model, the context, the compute buffers and the margins)", size/MiB, m.devs.size());
         }
