@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <future>
 #include <array>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 
@@ -23,6 +24,7 @@ using json = common_json;
 
 static void test_template(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect, bool tts_norm = false);
 static void test_template_error(testing & t, const std::string & name, const std::string & tmpl, const std::string & expect, bool tts_norm = false);
+static void test_template_error_json(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect);
 
 static void test_whitespace_control(testing & t);
 static void test_conditionals(testing & t);
@@ -40,6 +42,7 @@ static void test_string_methods(testing & t);
 static void test_array_methods(testing & t);
 static void test_object_methods(testing & t);
 static void test_hasher(testing & t);
+static void test_uint64_int_consistency(testing & t);
 static void test_stats(testing & t);
 static void test_caps(testing & t);
 static void test_string_parts(testing & t);
@@ -111,6 +114,7 @@ int main(int argc, char *argv[]) {
     if (!g_python_mode) {
         t.test("shared render", test_shared_render);
         t.test("hasher", test_hasher);
+        t.test("uint64 int consistency", test_uint64_int_consistency);
         t.test("stats", test_stats);
         t.test("caps", test_caps);
         t.test("string parts", test_string_parts);
@@ -2072,6 +2076,60 @@ static void test_literals(testing & t) {
         "42"
     );
 
+    // gh-35803: unsigned 64-bit integers must not turn negative
+    test_template(t, "uint64 integer",
+        "{{ x }}|{{ x|tojson }}|{{ data|tojson }}",
+        json::parse(R"({"x": 18446744073709551615, "data": {"maximum": 18446744073709551615}})"),
+        "18446744073709551615|18446744073709551615|{\"maximum\": 18446744073709551615}"
+    );
+
+    test_template(t, "uint64 integer boundaries",
+        "{{ neg }}|{{ zero }}|{{ max_int }}|{{ max_int_p1 }}|{{ max_uint }}|{{ data|tojson }}",
+        json::parse(R"({"neg": -1, "zero": 0, "max_int": 9223372036854775807, "max_int_p1": 9223372036854775808, "max_uint": 18446744073709551615, "data": [-1, 0, 9223372036854775807, 9223372036854775808, 18446744073709551615]})"),
+        "-1|0|9223372036854775807|9223372036854775808|18446744073709551615|[-1, 0, 9223372036854775807, 9223372036854775808, 18446744073709551615]"
+    );
+
+    test_template(t, "uint64 integer comparisons",
+        "{{ u == -1 }}|{{ u != -1 }}|{{ u == -1.0 }}|{{ u == true }}|{{ u == false }}|{{ p == n }}|{{ p == nf }}|{{ p != n }}",
+        json::parse(R"({"u": 18446744073709551615, "p": 9223372036854775808, "n": -9223372036854775808, "nf": -9223372036854775808.0})"),
+        "False|True|False|False|False|False|False|True"
+    );
+
+    test_template(t, "uint64 integer ordering",
+        "{{ p < q }}|{{ p <= q }}|{{ p > q }}|{{ p >= q }}|{{ q <= p }}|{{ q >= p }}|{{ p == q }}|{{ p != q }}|"
+        "{{ a < b }}|{{ a <= b }}|{{ a > b }}|{{ a >= b }}|{{ a == b }}|{{ a != b }}",
+        json::parse(R"({"p": 9223372036854775808, "q": 18446744073709551615, "a": 18446744073709551614, "b": 18446744073709551615})"),
+        "True|True|False|False|False|True|False|True|True|True|False|False|False|True"
+    );
+
+    test_template(t, "uint64 integer ordering mixed",
+        "{{ neg < p }}|{{ p > neg }}|{{ neg <= p }}|{{ p >= neg }}|{{ p > max_int }}|{{ max_int < p }}|"
+        "{{ neg == p }}|{{ neg != p }}|{{ p == max_int }}|{{ p != max_int }}|"
+        "{{ max_int < max_uint }}|{{ max_uint > max_int }}|{{ max_int == max_uint }}|{{ max_uint != max_int }}",
+        json::parse(R"({"neg": -9223372036854775808, "max_int": 9223372036854775807, "p": 9223372036854775808, "max_uint": 18446744073709551615})"),
+        "True|True|True|True|True|True|False|True|False|True|True|True|False|True"
+    );
+
+    test_template(t, "uint64 integer sort and unique",
+        "{{ items|sort|join(',') }}|{{ items|sort(reverse=true)|join(',') }}|{{ items|unique|join(',') }}",
+        json::parse(R"({"items": [-1, 18446744073709551615, 18446744073709551614, 0, 9223372036854775808, 9223372036854775807]})"),
+        "-1,0,9223372036854775807,9223372036854775808,18446744073709551614,18446744073709551615|"
+        "18446744073709551615,18446744073709551614,9223372036854775808,9223372036854775807,0,-1|"
+        "-1,18446744073709551615,18446744073709551614,0,9223372036854775808,9223372036854775807"
+    );
+
+    {
+        const json arith_vars = json::parse(R"({"p": 9223372036854775808, "max_uint": 18446744073709551615})");
+        const std::string err = "Arithmetic on integers above INT64_MAX is not supported";
+        test_template_error_json(t, "uint64 integer arithmetic add", "{{ max_uint + 1 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic sub", "{{ p - 1 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic mul", "{{ p * 2 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic div", "{{ p / 2 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic floordiv", "{{ max_uint // 2 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic mod", "{{ max_uint % 2 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic neg", "{{ -max_uint }}", arith_vars, "Unary - operator is not supported for integers above INT64_MAX");
+    }
+
     test_template(t, "float|abs",
         "{{ -3.14 | abs }}",
         json::object(),
@@ -3877,6 +3935,23 @@ static void test_hasher(testing & t) {
     });
 }
 
+static void test_uint64_int_consistency(testing & t) {
+    t.test("canonical unsigned values", [](testing & t) {
+        auto check = [&](uint64_t v, const std::string & label) {
+            jinja::value a = jinja::mk_val<jinja::value_int_t>(static_cast<int64_t>(v));
+            jinja::value b = jinja::mk_val<jinja::value_int_t>(v, jinja::value_int_t::from_unsigned{});
+            auto ai = std::static_pointer_cast<jinja::value_int_t>(a);
+            auto bi = std::static_pointer_cast<jinja::value_int_t>(b);
+            t.assert_true(label + ": is_unsigned is canonical", !ai->is_unsigned && !bi->is_unsigned);
+            t.assert_true(label + ": unique_hash matches", ai->unique_hash().digest() == bi->unique_hash().digest());
+            t.assert_true(label + ": values are equivalent", *a == *b && *b == *a);
+            t.assert_true(label + ": values are not nonequal", !(*a != *b));
+        };
+        check(42, "42");
+        check(static_cast<uint64_t>(INT64_MAX), "INT64_MAX");
+    });
+}
+
 static void test_stats(testing & t) {
     static auto get_stats = [](const std::string & tmpl, const json & vars) -> jinja::value {
         jinja::lexer lexer;
@@ -4613,6 +4688,23 @@ static void test_tts_template_phonon(testing & t) {
         };
         test_template(t, c[0] + ": " + c[1], tmpl, vars, c[2], true);
     }
+}
+
+static void test_template_error_json(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect) {
+    t.test(name, [&tmpl, &vars, &expect](testing & t) {
+        std::string error;
+        try {
+            jinja::lexer lexer;
+            jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+            jinja::context ctx(tmpl);
+            jinja::global_from_json(ctx, vars, true);
+            jinja::runtime runtime(ctx);
+            runtime.gather_string_parts(runtime.execute(ast));
+        } catch (const std::exception & e) {
+            error = e.what();
+        }
+        t.assert_true("expected error: " + expect + ", got: " + error, error.find(expect) != std::string::npos);
+    });
 }
 
 static void test_template_cpp(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect, bool tts_norm) {

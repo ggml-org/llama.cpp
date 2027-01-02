@@ -1784,6 +1784,13 @@ static value from_json(const common_json & j, uint32_t mark, int depth = 0) {
     } else if (j.is_boolean()) {
         return mk_val<value_bool>(j.get<bool>());
     } else if (j.is_number_integer()) {
+        if (j.is_number_unsigned()) {
+            const uint64_t val = j.get<uint64_t>();
+            if (val > static_cast<uint64_t>(INT64_MAX)) {
+                return mk_val<value_int>(val, value_int_t::from_unsigned{});
+            }
+            return mk_val<value_int>(static_cast<int64_t>(val));
+        }
         return mk_val<value_int>(j.get<int64_t>());
     } else if (j.is_number_float()) {
         return mk_val<value_float>(j.get<double>());
@@ -1813,6 +1820,25 @@ static value from_json(const common_json & j, uint32_t mark, int depth = 0) {
 // compare operator for value_t
 bool value_compare(const value & a, const value & b, value_compare_op op) {
     auto cmp = [&]() {
+        // compare integer types exactly
+        if (is_val<value_int>(a) && is_val<value_int>(b)) {
+            const int cmp_int = compare_int_values(
+                *static_cast<const value_int_t *>(a.get()),
+                *static_cast<const value_int_t *>(b.get()));
+            if (op == value_compare_op::eq) {
+                return cmp_int == 0;
+            } else if (op == value_compare_op::ge) {
+                return cmp_int >= 0;
+            } else if (op == value_compare_op::gt) {
+                return cmp_int > 0;
+            } else if (op == value_compare_op::lt) {
+                return cmp_int < 0;
+            } else if (op == value_compare_op::ne) {
+                return cmp_int != 0;
+            } else {
+                throw std::runtime_error("Unsupported comparison operator for numeric types");
+            }
+        }
         // compare numeric types
         if ((is_val<value_int>(a) || is_val<value_float>(a)) &&
             (is_val<value_int>(b) || is_val<value_float>(b))){
@@ -2007,7 +2033,7 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
     } else if (is_val<value_bool>(val)) {
         oss << (val->as_bool() ? "true" : "false");
     } else if (is_val<value_int>(val)) {
-        oss << val->as_int();
+        oss << val->as_string().str();
     } else if (is_val<value_float>(val)) {
         oss << float_json(val->as_float());
     } else if (is_val<value_string>(val)) {

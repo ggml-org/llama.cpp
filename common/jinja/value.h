@@ -250,21 +250,34 @@ inline int64_t float_to_int(double v) {
 
 struct value_int_t : public value_t {
     static constexpr auto kind_id = value_kind::INTEGER;
+    struct from_unsigned {};
     int64_t val_int;
+    uint64_t val_uint;
     double val_flt;
+    bool is_unsigned;
     value_int_t(int64_t v) : value_t(kind_id) {
         val_int = v;
+        val_uint = static_cast<uint64_t>(v);
+        is_unsigned = false;
         val_flt = static_cast<double>(v);
         if (float_to_int(val_flt) != v) {
             val_flt = v < 0 ? -INFINITY : INFINITY;
         }
     }
+    value_int_t(uint64_t v, from_unsigned) : value_t(kind_id) {
+        val_int = static_cast<int64_t>(v);
+        val_uint = v;
+        is_unsigned = v > static_cast<uint64_t>(INT64_MAX);
+        val_flt = static_cast<double>(v);
+    }
     virtual std::string type() const override { return "Integer"; }
     virtual int64_t as_int() const override { return val_int; }
     virtual double as_float() const override { return val_flt; }
-    virtual string as_string() const override { return std::to_string(val_int); }
+    virtual string as_string() const override {
+        return is_unsigned ? std::to_string(val_uint) : std::to_string(val_int);
+    }
     virtual bool as_bool() const override {
-        return val_int != 0;
+        return is_unsigned ? val_uint != 0 : val_int != 0;
     }
     virtual const func_builtins & get_builtins() const override;
     virtual bool is_numeric() const override { return true; }
@@ -272,17 +285,39 @@ struct value_int_t : public value_t {
     virtual hasher unique_hash() const noexcept override {
         return hasher(typeid(*this))
             .update(&val_int, sizeof(val_int))
-            .update(&val_flt, sizeof(val_flt));
+            .update(&val_uint, sizeof(val_uint))
+            .update(&val_flt, sizeof(val_flt))
+            .update(&is_unsigned, sizeof(is_unsigned));
     }
 protected:
+    bool same_int(const value_t & other) const {
+        if (kind == other.kind) {
+            const auto & o = static_cast<const value_int_t &>(other);
+            return is_unsigned == o.is_unsigned && val_uint == o.val_uint;
+        }
+        if (is_unsigned) {
+            return false;
+        }
+        return val_int == other.as_int();
+    }
     virtual bool equivalent(const value_t & other) const override {
-        return other.is_numeric() && val_int == other.as_int() && val_flt == other.as_float();
+        return other.is_numeric() && same_int(other) && val_flt == other.as_float();
     }
     virtual bool nonequal(const value_t & other) const override {
-        return !(kind == other.kind && val_int == other.as_int());
+        return !(kind == other.kind && same_int(other));
     }
 };
 using value_int = std::shared_ptr<value_int_t>;
+
+inline int compare_int_values(const value_int_t & a, const value_int_t & b) {
+    if (a.is_unsigned != b.is_unsigned) {
+        return a.is_unsigned ? 1 : -1;
+    }
+    if (a.is_unsigned) {
+        return a.val_uint < b.val_uint ? -1 : a.val_uint > b.val_uint ? 1 : 0;
+    }
+    return a.val_int < b.val_int ? -1 : a.val_int > b.val_int ? 1 : 0;
+}
 
 
 struct value_float_t : public value_t {
