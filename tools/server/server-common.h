@@ -324,12 +324,14 @@ void handle_media(
 
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
+// if media_marker is non-empty, only that marker is replaced by files and other markers stay normal text
 server_tokens process_mtmd_prompt(
                                         mtmd_context * mctx,
                                         const std::string & prompt,
                                         const std::vector<raw_buffer> & files,
                                          const mtmd_helper_init_opt & init_opt,
-                                          bool is_placeholder = false);
+                                          bool is_placeholder = false,
+                                          const std::string & media_marker = "");
 
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
@@ -679,8 +681,7 @@ std::string format_rerank_template(
         const std::string & doc);
 
 // format rerank task: [BOS]query[EOS][SEP]doc[EOS].
-// query_files/doc_files carry decoded media for multimodal (Qwen) inputs; when non-empty the
-// prompt is built with get_media_marker() sentinels and spliced via process_mtmd_prompt.
+// query_files/doc_files carry decoded media for multimodal (Qwen) inputs; when non-empty the prompt uses per-request media markers spliced via process_mtmd_prompt.
 server_tokens format_prompt_rerank(
         const struct llama_model * model,
         const struct llama_vocab * vocab,
