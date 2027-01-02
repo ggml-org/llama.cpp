@@ -1112,7 +1112,7 @@ void kernel_mul_mv_t_t_4_impl(
             yl4[i] = yb4[i];
         }
 
-        for (short row = 0; row < NR0; row++) {
+        for (short row = 0; row < NR0 && r0 + row < args.ne01; row++) {
             device const T04 * xb4 = ax4[row] + (ib*NB + il*NF)/4;
 
             float sumq = 0.f;
@@ -1127,7 +1127,7 @@ void kernel_mul_mv_t_t_4_impl(
     }
 
     for (int i = nb*NB + sgitg*NW + tiisg; i < args.ne00; i += NW*NSG) {
-        for (short row = 0; row < NR0; row++) {
+        for (short row = 0; row < NR0 && r0 + row < args.ne01; row++) {
             sumf[row] += ax[row][i] * y[i];
         }
     }
