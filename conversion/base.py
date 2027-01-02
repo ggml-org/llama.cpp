@@ -1983,6 +1983,9 @@ class TextModel(ModelBase):
         return super().filter_tensors(item)
 
     def set_vocab(self):
+        if (tokenizer_json := self._load_unigram_tokenizer_json()) is not None:
+            self._set_vocab_unigram_json(tokenizer_json)
+            return
         self._set_vocab_gpt2()
 
     def prepare_metadata(self, vocab_only: bool):
@@ -2764,7 +2767,13 @@ class TextModel(ModelBase):
         special_vocab.add_to_gguf(self.gguf_writer)
 
     def _set_vocab_sentencepiece(self, add_to_gguf=True):
-        tokens, scores, toktypes = self._create_vocab_sentencepiece()
+        try:
+            tokens, scores, toktypes = self._create_vocab_sentencepiece()
+        except FileNotFoundError:
+            if (tokenizer_json := self._load_unigram_tokenizer_json()) is not None:
+                self._set_vocab_unigram_json(tokenizer_json)
+                return
+            raise
 
         self.gguf_writer.add_tokenizer_model("llama")
         self.gguf_writer.add_tokenizer_pre("default")
@@ -2773,6 +2782,130 @@ class TextModel(ModelBase):
         self.gguf_writer.add_token_types(toktypes)
 
         special_vocab = gguf.SpecialVocab(self.dir_model, n_vocab=len(tokens))
+        special_vocab.add_to_gguf(self.gguf_writer)
+
+    def _load_unigram_tokenizer_json(self) -> dict[str, Any] | None:
+        tokenizer_path = self.dir_model / "tokenizer.json"
+        if not tokenizer_path.is_file():
+            return None
+        with open(tokenizer_path, "r", encoding="utf-8") as f:
+            tokenizer_json = json.load(f)
+        if not isinstance(tokenizer_json, dict):
+            return None
+        model = tokenizer_json.get("model")
+        if not isinstance(model, dict) or model.get("type") != "Unigram":
+            return None
+        return tokenizer_json
+
+    def _set_vocab_unigram_json(self, tokenizer_json: dict[str, Any]) -> None:
+        from base64 import b64decode
+
+        model = tokenizer_json["model"]
+        vocab = model.get("vocab")
+        if not isinstance(vocab, list) or not vocab:
+            raise ValueError("Invalid Unigram tokenizer.json: missing or empty model.vocab")
+        raw_unk_id = model.get("unk_id")
+        unk_id = raw_unk_id if isinstance(raw_unk_id, int) and not isinstance(raw_unk_id, bool) and raw_unk_id >= 0 else None
+        byte_fallback = bool(model.get("byte_fallback", False))
+        added_tokens = tokenizer_json.get("added_tokens") or []
+
+        max_id = max(len(vocab), max((int(t["id"]) + 1 for t in added_tokens), default=0))
+        vocab_size = self.find_hparam([
+            "vocab_size_per_layer_input",  # gemma3n
+            "vocab_size",
+        ], optional=True) or max_id
+
+        tokens: list[bytes] = [f"[PAD{i}]".encode("utf-8") for i in range(vocab_size)]
+        scores: list[float] = [-10000.0] * vocab_size
+        toktypes: list[int] = [SentencePieceTokenTypes.UNUSED] * vocab_size
+
+        for token_id, (piece, score) in enumerate(vocab):
+            if token_id >= vocab_size:
+                logger.warning(f"ignore tokens from {token_id}: id is out of range, max={vocab_size - 1}")
+                break
+
+            toktype = SentencePieceTokenTypes.NORMAL
+            if unk_id is not None and token_id == unk_id:
+                toktype = SentencePieceTokenTypes.UNKNOWN
+            elif byte_fallback and re.fullmatch(r"<0x[0-9A-F]{2}>", piece):
+                toktype = SentencePieceTokenTypes.BYTE
+
+            tokens[token_id] = piece.encode("utf-8")
+            scores[token_id] = float(score)
+            toktypes[token_id] = toktype
+
+        for token_data in added_tokens:
+            token_id = int(token_data["id"])
+            if not (0 <= token_id < vocab_size):
+                logger.warning(f"ignore token {token_id}: id is out of range, max={vocab_size - 1}")
+                continue
+
+            token: str = token_data["content"]
+            was_unused = toktypes[token_id] == SentencePieceTokenTypes.UNUSED
+            if unk_id is not None and token_id == unk_id:
+                toktypes[token_id] = SentencePieceTokenTypes.UNKNOWN
+            elif token_data.get("special") or self.does_token_look_special(token):
+                toktypes[token_id] = SentencePieceTokenTypes.CONTROL
+            else:
+                token = token.replace("\u2581", " ")  # pre-normalize user-defined spaces
+                toktypes[token_id] = SentencePieceTokenTypes.USER_DEFINED
+
+            tokens[token_id] = token.encode("utf-8")
+            if was_unused:
+                scores[token_id] = -1000.0
+
+        add_prefix = False
+        remove_whitespaces = False
+        precompiled_charsmap = b""
+
+        def iter_nodes(node: Any, child_key: str) -> Iterator[dict[str, Any]]:
+            if not isinstance(node, dict):
+                return
+            if node.get("type") == "Sequence":
+                for child in node.get(child_key) or ():
+                    yield from iter_nodes(child, child_key)
+            else:
+                yield node
+
+        for norm in iter_nodes(tokenizer_json.get("normalizer"), "normalizers"):
+            norm_type = norm.get("type")
+            if norm_type == "Precompiled":
+                if charsmap := norm.get("precompiled_charsmap"):
+                    precompiled_charsmap = b64decode(charsmap)
+            elif norm_type == "Prepend":
+                if norm.get("prepend") in ("\u2581", " "):
+                    add_prefix = True
+            elif norm_type == "Replace":
+                pattern = norm.get("pattern")
+                regex = pattern.get("Regex") if isinstance(pattern, dict) else None
+                if regex == " {2,}":
+                    remove_whitespaces = True
+                elif norm.get("content") == "\u2581" and regex in ("^", r"(?<!\n)^"):
+                    add_prefix = True
+
+        for pre in iter_nodes(tokenizer_json.get("pre_tokenizer"), "pretokenizers"):
+            if pre.get("type") == "Metaspace" and pre.get("replacement", "\u2581") == "\u2581":
+                prepend_scheme = pre.get("prepend_scheme")
+                if prepend_scheme is not None:
+                    add_prefix = add_prefix or prepend_scheme != "never"
+                elif "add_prefix_space" in pre:
+                    add_prefix = add_prefix or bool(pre["add_prefix_space"])
+                else:
+                    add_prefix = True
+
+        self.gguf_writer.add_tokenizer_model("t5")
+        self.gguf_writer.add_tokenizer_pre("default")
+        self.gguf_writer.add_token_list(tokens)
+        self.gguf_writer.add_token_scores(scores)
+        self.gguf_writer.add_token_types(toktypes)
+        self.gguf_writer.add_add_space_prefix(add_prefix)
+        self.gguf_writer.add_remove_extra_whitespaces(remove_whitespaces)
+        if precompiled_charsmap:
+            self.gguf_writer.add_precompiled_charsmap(precompiled_charsmap)
+
+        special_vocab = gguf.SpecialVocab(self.dir_model, n_vocab=len(tokens))
+        if unk_id is not None:
+            special_vocab._set_special_token("unk", unk_id)
         special_vocab.add_to_gguf(self.gguf_writer)
 
     def _create_vocab_sentencepiece(self):
