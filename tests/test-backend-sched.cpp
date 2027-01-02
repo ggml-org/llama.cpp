@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -350,6 +351,130 @@ static test_result test_inplace_placement(ggml_backend_t gpu, ggml_backend_t cpu
         }
     }
     return TEST_OK;
+}
+
+// switching the active branch of ggml_build_forward_select must not reorder or fuse ops differently and trigger a realloc
+static test_result test_select_no_realloc(ggml_backend_t gpu, ggml_backend_t cpu, bool use_device_host_buft) {
+    const int64_t n = 4;
+    const size_t graph_size = 32;
+
+    ggml_context_ptr ctx_w(ggml_init({ 3 * ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * inp1  = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, n, n);
+    ggml_tensor * scale = ggml_new_tensor_1d(ctx_w.get(), GGML_TYPE_F32, n);
+    ggml_tensor * w     = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, n, n);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx_w.get(), gpu));
+    if (!buf) {
+        return fail("failed to allocate input buffer");
+    }
+
+    std::vector<float> v_inp0(n * n, 1.0f);
+    std::vector<float> v_inp1(n * n, 1.0f);
+    for (int64_t i = 0; i < n * n; i++) {
+        v_inp1[i] = (i % 2 == 0) ? 1.0f : 3.0f;
+    }
+    std::vector<float> v_scale(n, 2.0f);
+    std::vector<float> v_w(n * n, 1.0f);
+    ggml_backend_tensor_set(inp1,  v_inp1.data(),  0, ggml_nbytes(inp1));
+    ggml_backend_tensor_set(scale, v_scale.data(), 0, ggml_nbytes(scale));
+    ggml_backend_tensor_set(w,     v_w.data(),     0, ggml_nbytes(w));
+
+    auto run_case = [&](bool fusable_branch) -> test_result {
+        auto sched = create_test_scheduler({ gpu, cpu }, graph_size, use_device_host_buft);
+
+        int n_reallocs = 0;
+        ggml_backend_sched_set_realloc_callback(sched.get(),
+            [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * user_data) {
+                ++(*(int *) user_data);
+            }, &n_reallocs);
+
+        auto build = [&](ggml_context * ctx, ggml_cgraph * gf, int idx, ggml_tensor ** inp0_ptr, ggml_tensor ** out_ptr) -> test_result {
+            ggml_tensor * inp0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n);
+            ggml_set_input(inp0);
+            ggml_backend_sched_set_tensor_backend(sched.get(), inp0, gpu);
+
+            ggml_tensor * b0 = inp0;
+            ggml_tensor * b1 = fusable_branch ? ggml_rms_norm(ctx, inp1, 1e-5f) : ggml_add(ctx, inp0, inp1);
+            ggml_tensor * branches[2] = { b0, b1 };
+            ggml_tensor * cur = ggml_build_forward_select(gf, branches, 2, idx);
+
+            ggml_tensor * h = fusable_branch ? ggml_mul(ctx, cur, scale) : ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-5f), scale);
+            ggml_tensor * wt = ggml_cont(ctx, ggml_transpose(ctx, w));
+            ggml_tensor * out = ggml_add(ctx, h, wt);
+            ggml_set_output(out);
+            ggml_build_forward_expand(gf, out);
+
+            for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+                ggml_tensor * node = ggml_graph_node(gf, i);
+                if (!backend_supports_op(gpu, node)) {
+                    return skip("device does not support %s", ggml_op_name(node->op));
+                }
+                ggml_backend_sched_set_tensor_backend(sched.get(), node, gpu);
+            }
+            *inp0_ptr = inp0;
+            *out_ptr  = out;
+            return TEST_OK;
+        };
+
+        // reserve with branch 0
+        {
+            ggml_context_ptr ctx(ggml_init({ ggml_graph_overhead_custom(graph_size, false) + graph_size * ggml_tensor_overhead(), nullptr, true }));
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_size, false);
+            ggml_tensor * inp0 = nullptr;
+            ggml_tensor * out  = nullptr;
+            test_result res = build(ctx.get(), gf, 0, &inp0, &out);
+            if (res != TEST_OK) {
+                return res;
+            }
+            if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+                return fail("failed to reserve graph");
+            }
+        }
+
+        // switch branches without triggering a reallocation
+        for (int idx : { 1, 0, 1 }) {
+            ggml_context_ptr ctx(ggml_init({ ggml_graph_overhead_custom(graph_size, false) + graph_size * ggml_tensor_overhead(), nullptr, true }));
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_size, false);
+            ggml_tensor * inp0 = nullptr;
+            ggml_tensor * out  = nullptr;
+            ggml_backend_sched_reset(sched.get());
+            test_result res = build(ctx.get(), gf, idx, &inp0, &out);
+            if (res != TEST_OK) {
+                return res;
+            }
+            if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                return fail("failed to allocate graph for idx=%d", idx);
+            }
+            if (n_reallocs > 0) {
+                return fail("unexpected realloc (count=%d) for fusable_branch=%d idx=%d", n_reallocs, fusable_branch, idx);
+            }
+            ggml_backend_tensor_set(inp0, v_inp0.data(), 0, ggml_nbytes(inp0));
+            if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+                return fail("failed to compute graph for idx=%d", idx);
+            }
+            std::vector<float> got(n * n, 0.0f);
+            ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+            if (idx == 0) {
+                // rms_norm([1,1,1,1]) = 1, * 2 + 1 = 3 (or 1 * 2 + 1 = 3 for fusable_branch)
+                for (float v : got) {
+                    if (std::abs(v - 3.0f) > 1e-3f) {
+                        return fail("idx=0: expected 3.0, got %f", v);
+                    }
+                }
+            } else {
+                // alternating elements differ after rms_norm on [2,4,2,4] or [1,3,1,3]
+                if (std::abs(got[0] - got[1]) < 0.1f) {
+                    return fail("idx=1: expected distinct values, got %f and %f", got[0], got[1]);
+                }
+            }
+        }
+        return TEST_OK;
+    };
+
+    test_result res = run_case(false);
+    if (res != TEST_OK) {
+        return res;
+    }
+    return run_case(true);
 }
 
 // stress test: a tensor is incremented and sent back and forth between the backends in a ping-pong pattern.
@@ -1583,6 +1708,9 @@ int main(int argc, char ** argv) {
 
             case_begin("test_inplace_placement %-8s", name_backend);
             case_end(test_inplace_placement(backend, cpu, use_device_host_buft));
+
+            case_begin("test_select_no_realloc %-8s", name_backend);
+            case_end(test_select_no_realloc(backend, cpu, use_device_host_buft));
 
             case_begin("test_mul_mat_shared_src1              %-8s", name_backend);
             case_end(test_mul_mat_shared_src1(backend, cpu, use_device_host_buft));

@@ -7629,6 +7629,9 @@ struct ggml_tensor * ggml_build_forward_select(
 
     for (int i = 0; i < n_tensors; i++) {
         ggml_build_forward_impl(cgraph, tensors[i], true, i == idx ? true : false);
+        if (tensors[i]->op != GGML_OP_NONE) {
+            tensors[i]->flags |= GGML_TENSOR_FLAG_SELECT;
+        }
     }
 
     return tensors[idx];

@@ -390,6 +390,18 @@ struct node_info {
         return ggml_op_is_empty(node->op);
     }
 
+    bool is_select() const {
+        if (node->flags & GGML_TENSOR_FLAG_SELECT) {
+            return true;
+        }
+        for (const auto * f : fused) {
+            if (f->flags & GGML_TENSOR_FLAG_SELECT) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void add_fused(ggml_tensor * t) {
         fused.push_back(t);
     }
@@ -534,6 +546,13 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
 
         const auto & node0 = nodes[i0];
 
+        // select branches change which edge downstream nodes read; keep a fixed order across them
+        if (node0.is_select()) {
+            ggml_mem_ranges_reset(mrs0);
+            res.push_back(i0);
+            continue;
+        }
+
         // the node is not concurrent with the existing concurrent set, so we have to "put a barrier" (i.e reset mrs0)
         // but before we do that, look forward for some other nodes that can be added to the concurrent set mrs0
         //
@@ -556,8 +575,8 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
 
                 const auto & node1 = nodes[i1];
 
-                // disallow reordering of certain ops
-                if (!h_safe(node1.op())) {
+                // disallow reordering of certain ops and across select branches
+                if (!h_safe(node1.op()) || node1.is_select()) {
                     break;
                 }
 
