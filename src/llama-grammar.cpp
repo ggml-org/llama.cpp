@@ -889,6 +889,60 @@ static bool llama_grammar_match_partial_char(
         }
     }
 
+    if (!is_positive_char) {
+        // reject only if the excluded chars cover all of [low, high]
+        const auto next_range = [](const llama_grammar_element *& p, uint32_t & first, uint32_t & last) {
+            first = p->value;
+            last  = p[1].type == LLAMA_GRETYPE_CHAR_RNG_UPPER ? p[1].value : first;
+            p    += p[1].type == LLAMA_GRETYPE_CHAR_RNG_UPPER ? 2 : 1;
+            return p->type == LLAMA_GRETYPE_CHAR_ALT;
+        };
+
+        // fast path: no excluded range overlaps [low, high], or one range covers all of it
+        size_t n_overlap = 0;
+        const llama_grammar_element * p = pos;
+        bool more = true;
+        while (more) {
+            uint32_t first, last;
+            more = next_range(p, first, last);
+            if (first <= low && high <= last) {
+                return false;
+            }
+            if (first <= high && low <= last) {
+                n_overlap++;
+            }
+        }
+        if (n_overlap < 2) {
+            return true;
+        }
+
+        std::vector<std::pair<uint32_t, uint32_t>> excluded;
+        excluded.reserve(n_overlap);
+        p = pos;
+        more = true;
+        while (more) {
+            uint32_t first, last;
+            more = next_range(p, first, last);
+            if (first <= high && low <= last) {
+                excluded.emplace_back(first, last);
+            }
+        }
+
+        std::sort(excluded.begin(), excluded.end());
+
+        uint32_t next = low;
+        for (const auto & [first, last] : excluded) {
+            if (first > next) {
+                break;
+            }
+            if (last >= high) {
+                return false;
+            }
+            next = std::max(next, last + 1);
+        }
+        return true;
+    }
+
     do {
         if (pos[1].type == LLAMA_GRETYPE_CHAR_RNG_UPPER) {
             // inclusive range, e.g. [a-z]
