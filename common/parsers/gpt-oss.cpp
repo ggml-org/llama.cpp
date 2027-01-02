@@ -87,7 +87,9 @@ common_chat_params gpt_oss_dialect::init(
         auto content         = p.rule("message-content", p.until(p.token("<|end|>")));
         auto channel         = p.token("<|channel|>") + (p.literal("commentary") | p.literal("analysis"));
         auto constrain_type  = p.chars("[A-Za-z0-9_-]", 1, -1);
-        auto constraint      = p.optional(p.chars("[ ]", 1, -1) + p.optional(p.token("<|constrain|>")) + constrain_type);
+        // After <|constrain|> the type can be key=value, e.g. response_format=markdown
+        auto constrain_value = p.chars("[A-Za-z0-9_=-]", 1, -1);
+        auto constraint      = p.optional(p.chars("[ ]", 1, -1) + ((p.token("<|constrain|>") + constrain_value) | constrain_type));
 
         // Occasionally, gpt-oss-20b will prefix channels with this commentary
         auto stray_commentary = p.optional(p.token("<|channel|>") + p.literal("commentary") + p.optional(p.literal(" to=assistant")));
