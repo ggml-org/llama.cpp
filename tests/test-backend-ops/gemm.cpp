@@ -559,6 +559,31 @@ struct test_mul_mat_small_values : public test_mul_mat {
     }
 };
 
+struct test_mul_mat_q4_k_small_scale : public test_mul_mat {
+    test_mul_mat_q4_k_small_scale(int64_t n, int64_t k)
+        : test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, n, k, {1, 1}, {1, 1}) {}
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",small_scale=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_get_tensor(ctx, "a");
+        ggml_tensor * b = ggml_get_tensor(ctx, "b");
+
+        // Dividing the Q4_K scale by 16 in FP16 loses precision for the high nibbles.
+        std::vector<float> data(ggml_nelements(a));
+        for (size_t i = 1; i < data.size(); i += 2) {
+            data[i] = 0.0005f;
+        }
+        std::vector<uint8_t> dataq(ggml_nbytes(a));
+        ggml_quantize_chunk(a->type, data.data(), dataq.data(), 0, m, k, nullptr);
+        ggml_backend_tensor_set(a, dataq.data(), 0, dataq.size());
+
+        init_tensor_uniform(b, 1.0f, 1.0f);
+    }
+};
+
 // FP4 native W4A4 path (default precision)
 struct test_mul_mat_w4a4 : public test_mul_mat {
     test_mul_mat_w4a4(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -1399,6 +1424,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
+
+    test_cases.emplace_back(new test_mul_mat_q4_k_small_scale(128, 256));
+    test_cases.emplace_back(new test_mul_mat_q4_k_small_scale(33, 512));
 
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (int64_t n : {1, 32, 512}) {
