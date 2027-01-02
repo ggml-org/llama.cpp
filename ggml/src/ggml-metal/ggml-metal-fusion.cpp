@@ -835,7 +835,8 @@ static bool ggml_metal_fusion_check_mul_mat_add(
 
     const ggml_tensor * res = ggml_metal_mul_mat_add_residual(mm, add);
 
-    if (res == nullptr || !ggml_metal_op_mul_mat_use_mma(mm)) {
+    // optimistic for all devices: the encoder consumes this fusion only when its device takes the MMA kernels
+    if (res == nullptr || !ggml_metal_op_mul_mat_use_mma_any(mm)) {
         return false;
     }
 
