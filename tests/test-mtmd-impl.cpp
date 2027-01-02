@@ -379,6 +379,49 @@ MAKE_TEST(test_image_preprocessor_lfm2_torch_resize) {
     }
 }
 
+MAKE_TEST(test_image_preprocessor_pillow_resize) {
+    // Pillow 13 chooses the pass order from the size change: vertical first when
+    // the height shrinks by more than twice the width shrink, horizontal first otherwise.
+    // { resize algo, image size, target size, expected FNV-1a hash of the RGB pixels from Pillow 13 }
+    const std::vector<std::tuple<resize_algo, mtmd_image_size, mtmd_image_size, uint32_t>> cases = {
+        { RESIZE_ALGO_BILINEAR, { 640, 480 }, { 644, 476 }, 0xf6364c75 }, // vertical first
+        { RESIZE_ALGO_BICUBIC,  { 640, 480 }, { 644, 476 }, 0x1b26f0f9 },
+        { RESIZE_ALGO_LANCZOS,  { 640, 480 }, { 644, 476 }, 0x9a325e57 },
+        { RESIZE_ALGO_BILINEAR, { 480, 640 }, { 476, 644 }, 0x46f6bbc1 }, // horizontal first
+        { RESIZE_ALGO_BICUBIC,  { 480, 640 }, { 476, 644 }, 0x8a6ea6db },
+        { RESIZE_ALGO_LANCZOS,  { 480, 640 }, { 476, 644 }, 0xd76f31a0 },
+    };
+
+    for (const auto & [algo, size, target, expected] : cases) {
+        mtmd_hparams hparams;
+        hparams.patch_size = 16;
+        hparams.n_merge = 2;
+        hparams.image_resize_algo = algo;
+        hparams.image_resize_pad = PAD_NONE;
+        for (int c = 0; c < 3; c++) {
+            hparams.image_mean[c] = 0.0f;
+            hparams.image_std[c] = 1.0f;
+        }
+        const mtmd_image_preprocessor_qwen3vl preproc(hparams);
+        const mtmd_image_preproc_out out = preproc.resize_to(make_test_image(size), target);
+        const std::string name = image_size_to_str(size) + " to " + image_size_to_str(target) + " with resize algo " + resize_algo_to_str(algo);
+        if (!t.assert_equal(name + " entries", (size_t) 1, out.entries.size())) {
+            continue;
+        }
+        if (!t.assert_equal(name + " width", target.width, out.entries[0].nx()) ||
+            !t.assert_equal(name + " height", target.height, out.entries[0].ny()) ||
+            !t.assert_equal(name + " values", (size_t) target.width * target.height * 3, out.entries[0].get_ro_buf().size())) {
+            continue;
+        }
+        uint32_t hash = 2166136261u;
+        for (float v : out.entries[0].get_ro_buf()) {
+            const uint8_t pixel = static_cast<uint8_t>(std::lround(v * 255.0f));
+            hash = (hash ^ pixel) * 16777619u;
+        }
+        t.assert_equal("pixels of " + name, expected, hash);
+    }
+}
+
 MAKE_TEST(test_image_preprocessor_inkling2v) {
     mtmd_hparams hparams;
     hparams.patch_size = 20;
