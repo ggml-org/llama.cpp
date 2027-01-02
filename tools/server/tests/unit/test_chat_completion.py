@@ -75,6 +75,141 @@ def test_chat_completion_cached_tokens():
         assert res.body["usage"]["prompt_tokens"] == n_prompt
         assert res.body["usage"]["prompt_tokens_details"]["cached_tokens"] == n_cache
 
+
+def _reuse_chat(messages, **kwargs):
+    res = server.make_request("POST", "/v1/chat/completions", data={
+        "messages": messages, "temperature": 0, "max_tokens": 32, **kwargs,
+    })
+    assert res.status_code == 200
+    return res.body
+
+
+def _split_reply(messages, **kwargs):
+    # Force a split spelling of a token that the next turn would merge.
+    pieces = server.make_request("POST", "/tokenize", data={"content": '"Here', "with_pieces": True})
+    merged = next(t["id"] for t in pieces.body["tokens"] if len(t["piece"].strip()) > 1)
+    result = _reuse_chat(messages, **kwargs, grammar=r'root ::= "\"Here, once upon a time."', logit_bias=[[merged, False]])
+    assert result["choices"][0]["message"]["content"] == '"Here, once upon a time.'
+    return result
+
+
+@pytest.mark.fresh_server
+@pytest.mark.parametrize("enabled", [False, True])
+def test_chat_completion_reuse_sampled_tokens(monkeypatch, enabled):
+    if enabled:
+        monkeypatch.setenv("LLAMA_ARG_CACHE_REUSE_CHAT", "1")
+    else:
+        monkeypatch.delenv("LLAMA_ARG_CACHE_REUSE_CHAT", raising=False)
+    server.n_slots = 2
+    server.start()
+
+    messages = [{"role": "system", "content": "Book"}, {"role": "user", "content": "Hey"}]
+
+    # The generated spelling of </s> must not replace the template tokenizer's EOS.
+    literal = _reuse_chat(messages, grammar='root ::= "Test</s>here"')
+    assert literal["choices"][0]["message"]["content"] == "Test</s>here"
+    special = messages + [literal["choices"][0]["message"], {"role": "user", "content": "Continue"}]
+    fallback = _reuse_chat(special, max_tokens=1)
+    assert fallback["usage"]["prompt_tokens"] == _reuse_chat(special, max_tokens=1)["usage"]["prompt_tokens"]
+
+    first = _split_reply(messages)
+    history = messages + [first["choices"][0]["message"], {"role": "user", "content": "Continue"}]
+    expected = first["usage"]["total_tokens"] - 1
+    if not enabled:
+        canonical = _reuse_chat(history, max_tokens=1)
+        assert canonical["usage"]["prompt_tokens_details"]["cached_tokens"] < expected
+        return
+
+    edited = messages + [{"role": "assistant", "content": '"Here, once upon a time. Edited'}, history[-1]]
+    changed = _reuse_chat(edited, max_tokens=1)
+    assert changed["usage"]["prompt_tokens_details"]["cached_tokens"] < expected
+
+    _split_reply(messages)
+    uncached = _reuse_chat(history, cache_prompt=False, max_tokens=1)
+    assert uncached["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+
+    _split_reply(messages)
+    continued = _reuse_chat(history, grammar='root ::= "Next question"', max_tokens=4)
+    assert continued["usage"]["prompt_tokens_details"]["cached_tokens"] == expected
+    assert continued["usage"]["prompt_tokens"] > uncached["usage"]["prompt_tokens"]
+
+    # A length-limited reply ends in a sampled token that has not reached the cache.
+    assert continued["choices"][0]["finish_reason"] == "length"
+    more = history + [continued["choices"][0]["message"], {"role": "user", "content": "More"}]
+    third = _reuse_chat(more, max_tokens=1, logprobs=True)
+    assert third["usage"]["prompt_tokens_details"]["cached_tokens"] == continued["usage"]["total_tokens"] - 1
+
+    # Replay the same prompt without attaching the answer from the preceding request.
+    replay = _reuse_chat(more, max_tokens=1, logprobs=True)
+    assert replay["usage"]["prompt_tokens"] == third["usage"]["prompt_tokens"]
+    assert replay["usage"]["prompt_tokens_details"]["cached_tokens"] == third["usage"]["prompt_tokens"] - 1
+
+    prediction = third["choices"][0]["logprobs"]["content"][0]
+    repeated = replay["choices"][0]["logprobs"]["content"][0]
+    assert repeated["id"] == prediction["id"]
+    assert repeated["logprob"] == pytest.approx(prediction["logprob"], abs=1e-3)
+
+    # Seed a competing slot with a longer canonical prefix than the split reply matches.
+    _split_reply(messages, id_slot=0)
+    prompt = server.make_request("POST", "/apply-template", data={"messages": history}).body["prompt"]
+    ids = server.make_request("POST", "/tokenize", data={
+        "content": prompt, "add_special": True, "parse_special": True,
+    }).body["tokens"]
+    decoy = server.make_request("POST", "/completion", data={
+        "prompt": ids[:75], "id_slot": 1, "n_predict": 1,
+    })
+    assert decoy.status_code == 200
+    selected = _reuse_chat(history, max_tokens=1)
+    assert selected["usage"]["prompt_tokens_details"]["cached_tokens"] == expected
+
+    # An explicit slot request must never borrow the other slot's tokenization.
+    pinned = _reuse_chat(history, id_slot=1, max_tokens=1)
+    assert pinned["usage"]["prompt_tokens"] == len(ids)
+    assert pinned["usage"]["prompt_tokens_details"]["cached_tokens"] == 75
+
+    # Recreating the split reply must not displace a cheaper canonical replay.
+    _split_reply(messages, id_slot=0)
+    canonical = _reuse_chat(history, max_tokens=1)
+    assert canonical["usage"]["prompt_tokens"] == len(ids)
+    assert canonical["usage"]["prompt_tokens_details"]["cached_tokens"] == len(ids) - 1
+
+
+@pytest.mark.fresh_server
+def test_chat_reuse_excludes_tools(monkeypatch):
+    server.cache_ram = 0
+    monkeypatch.setenv("LLAMA_ARG_CACHE_REUSE_CHAT", "1")
+    server.n_slots = 1
+    server.jinja = True
+    server.chat_template = "chatml"
+    server.start()
+
+    user = {"role": "user", "content": "Hey"}
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}
+    call = {"id": "test", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    for label, prior, first_opts, next_opts in [
+        ("plain", [], {}, {}),
+        ("tools on input", [], {}, {"tools": []}),
+        ("tools on source", [], {"tools": []}, {}),
+        ("top-level calls", [], {}, {"tool_calls": []}),
+        ("empty history calls", [{"role": "assistant", "content": "Check", "tool_calls": []}], {}, {}),
+        ("tools disabled", [], {"tools": [tool], "tool_choice": "none"}, {"tools": [tool]}),
+        ("prior calls", [{"role": "assistant", "content": "Check", "tool_calls": [call]}], {}, {}),
+        ("prior result", [{"role": "tool", "content": "Found", "tool_call_id": "test"}], {}, {}),
+    ]:
+        history = [{"role": "system", "content": "Book"}, *prior, user]
+        first = _split_reply(history, **first_opts)
+        history += [first["choices"][0]["message"], {"role": "user", "content": "Continue"}]
+        second = _reuse_chat(history, max_tokens=1, **next_opts)
+        hit = second["usage"]["prompt_tokens_details"]["cached_tokens"]
+        full = first["usage"]["total_tokens"] - 1
+        if label == "plain":
+            assert hit == full
+        else:
+            assert hit < full, label
+            canonical = _reuse_chat(history, cache_prompt=False, max_tokens=1, **next_opts)
+            assert second["usage"]["prompt_tokens"] == canonical["usage"]["prompt_tokens"], label
+
+
 @pytest.mark.parametrize(
     "system_prompt,user_prompt,max_tokens,re_content,n_prompt,n_predicted,finish_reason",
     [
