@@ -1309,6 +1309,10 @@ class TensorNameMap:
             "layers.{bid}.mixer.impl.mixer.out_proj",    # metis16
         ),
 
+        MODEL_TENSOR.SSM_MIX: (
+            "model.layers.{bid}.linear",  # zamba2
+        ),
+
         MODEL_TENSOR.SSM_ALPHA: (
             "model.layers.{bid}.linear_attn.in_proj_a",  # qwen3.5
             "layers.{bid}.linear_attn.in_proj_a",        # qwen3.5 text
@@ -3710,6 +3714,11 @@ class TensorNameMap:
                 "model.layers.{bid}.ple.conv1d",
             ),
         },
+    }
+    arch_block_mappings_cfg[MODEL_ARCH.ZAMBA2] = {
+        MODEL_TENSOR.FFN_UP: (
+            "model.layers.{bid}.feed_forward.gate_up_proj",
+        ),
     }
     # clef2 has the qwen4exp trunk
     arch_block_mappings_cfg[MODEL_ARCH.CLEF2] = arch_block_mappings_cfg[MODEL_ARCH.QWEN4EXP]

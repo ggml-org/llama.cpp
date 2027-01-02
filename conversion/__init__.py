@@ -371,6 +371,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Y2kSwaForCausalLM": "aion",
     "YoutuForCausalLM": "deepseek",
     "YoutuVLForConditionalGeneration": "deepseek",
+    "Zamba2ForCausalLM": "zamba2",
     "ZayaForCausalLM": "zaya1",
     "fish_qwen3_omni": "fish_s2",
     "modeling_grove_moe.GroveMoeForCausalLM": "grovemoe",
