@@ -362,6 +362,10 @@ common_chat_params gemma4_dialect::init(
             auto response_format = p.literal("```json") <<
                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) <<
                 p.literal("```");
+            if (!inputs.enable_thinking) {
+                auto prompt_thought = p.optional(p.literal("<|channel>thought") + p.optional(p.space()) + p.literal("<channel|>"));
+                return start + prompt_thought + response_format;
+            }
             return start + p.optional(thought) + response_format;
         }
 
