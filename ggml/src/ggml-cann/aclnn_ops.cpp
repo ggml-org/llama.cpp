@@ -1443,6 +1443,13 @@ static void ggml_cann_im2col_1d_post_process(ggml_backend_cann_context &  ctx,
         offset          = IC * KH * KW * n_step_w * ggml_type_size(dst->type);
         size_t cpy_size = KH * KW * ggml_type_size(dst->type);
 
+        // With one output window, channel slices are adjacent in both layouts.
+        if (n_step_w == 1) {
+            ACL_CHECK(aclrtMemcpyAsync(dst->data, offset, (char *) tmp_permute_buffer + offset, offset,
+                                       ACL_MEMCPY_DEVICE_TO_DEVICE, ctx.stream()));
+            return;
+        }
+
         for (int c = 0; c < IC; c++) {
             cur_permute_buffer = (char *) tmp_permute_buffer + offset + KH * KW * c * ggml_type_size(dst->type);
             cur_dst_buffer     = (char *) dst->data + c * KH * KW * n_step_w * ggml_type_size(dst->type);
