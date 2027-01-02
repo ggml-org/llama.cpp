@@ -316,6 +316,65 @@ static void test_simple_grammar() {
         }
     );
     test_schema(
+        "min 1010",
+        R"""({
+            "type": "integer",
+            "minimum": 1010
+        })""",
+        // Passing strings
+        {
+            "1010",
+            "1099",
+            "1100",
+            "2000",
+            "10000",
+        },
+        // Failing strings
+        {
+            "110",
+            "199",
+            "1009",
+            "999",
+        }
+    );
+    test_schema(
+        "min 1000000000000010",
+        R"""({
+            "type": "integer",
+            "minimum": 1000000000000010
+        })""",
+        // Passing strings
+        {
+            "1000000000000010",
+            "1000000000000099",
+            "2000000000000000",
+        },
+        // Failing strings
+        {
+            "1000000000000009",
+            "999999999999999",
+        }
+    );
+    test_schema(
+        "max -1000000000000010",
+        R"""({
+            "type": "integer",
+            "maximum": -1000000000000010
+        })""",
+        // Passing strings
+        {
+            "-1000000000000010",
+            "-1000000000000099",
+            "-2000000000000000",
+        },
+        // Failing strings
+        {
+            "-1000000000000009",
+            "-999999999999999",
+            "0",
+        }
+    );
+    test_schema(
         "min -123",
         R"""({
             "type": "integer",
@@ -1399,6 +1458,23 @@ static void test_json_schema() {
         // Failing strings
         {
             R"""("ab")""",
+        }
+    );
+
+    test_schema(
+        "pattern with a quantifier after an escaped char",
+        // Schema
+        R"""({
+            "pattern": "^www\\.?example$"
+        })""",
+        // Passing strings
+        {
+            R"""("www.example")""",
+            R"""("wwwexample")""",
+        },
+        // Failing strings
+        {
+            R"""("example")""",
         }
     );
 
