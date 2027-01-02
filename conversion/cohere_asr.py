@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from pathlib import Path
 from typing import Any, Callable, Iterable, TYPE_CHECKING
@@ -50,22 +51,51 @@ class CohereAsrV2Model(TextModel):
 
     def set_vocab(self):
         # sentencepiece-style BPE with byte fallback, the llama tokenizer merges by score
-        vocab = gguf.LlamaHfVocab(self.dir_model)
+        # tokenizer.json has byte_fallback=True and decoder=Sequence, so we parse directly
         with open(self.dir_model / "tokenizer.json", encoding="utf-8") as f:
-            merges = json.load(f)["model"]["merges"]
+            tokenizer_json = json.load(f)
+
+        vocab_dict = tokenizer_json["model"]["vocab"]
+        merges = tokenizer_json["model"]["merges"]
+        added_tokens = {item["content"]: item["id"] for item in tokenizer_json.get("added_tokens", [])}
+
+        # Build rank dict for merge scores
         rank: dict[str, int] = {}
         for i, m in enumerate(merges):
             a, b = m.split(" ", 1) if isinstance(m, str) else m
             rank.setdefault(a + b, i)
 
-        tokens, scores, toktypes = [], [], []
-        for text, _, toktype in vocab.all_tokens():
-            tokens.append(text)
-            r = rank.get(text.decode("utf-8"))
-            scores.append(-float(r + 1) if r is not None else 0.0)
-            toktypes.append(toktype)
-        assert len(tokens) == vocab.vocab_size
+        # Build token list in vocab order
+        tokens = [None] * len(vocab_dict)
+        for text, idx in vocab_dict.items():
+            tokens[idx] = text
 
+        # Add special tokens at their IDs
+        for text, idx in added_tokens.items():
+            if idx >= len(tokens):
+                tokens.extend([None] * (idx - len(tokens) + 1))
+            tokens[idx] = text
+
+        # Compute scores from merge ranks
+        scores = []
+        toktypes = []
+        for i, text in enumerate(tokens):
+            if text is None:
+                # shouldn't happen, but handle gracefully
+                scores.append(0.0)
+                toktypes.append(gguf.TokenType.NORMAL)
+                continue
+            r = rank.get(text)
+            scores.append(-float(r + 1) if r is not None else 0.0)
+            # determine token type
+            if re.fullmatch(r"<0x[0-9A-Fa-f]{2}>", text):
+                toktypes.append(gguf.TokenType.BYTE)
+            elif i in added_tokens.values():
+                toktypes.append(gguf.TokenType.CONTROL)
+            else:
+                toktypes.append(gguf.TokenType.NORMAL)
+
+        assert toktypes.count(gguf.TokenType.BYTE) == 256
         self.gguf_writer.add_tokenizer_model("llama")
         self.gguf_writer.add_tokenizer_pre("default")
         self.gguf_writer.add_token_list(tokens)
@@ -112,6 +142,7 @@ class CohereAsrV2AudioModel(MmprojModel):
         enc = self.hparams_audio
         assert enc is not None
         assert enc["subsampling_factor"] == 8 and enc["subsampling_conv_kernel_size"] == 3 and enc["subsampling_conv_stride"] == 2
+        assert self.global_config["alignment_head_config"]["word_timestamp_layer"] == 8
         assert enc["hidden_act"] == "silu" and enc["subsampling_act"] == "silu" and enc["qk_norm"]
         assert enc["rope_parameters"]["rope_type"] == "default" and enc["rope_parameters"]["rope_theta"] == 10000.0
         assert enc["feed_forward_residual_scale"] == 0.5
@@ -121,6 +152,13 @@ class CohereAsrV2AudioModel(MmprojModel):
         self.gguf_writer.add_audio_attention_layernorm_eps(enc["rms_norm_eps"])
         self.gguf_writer.add_audio_subsampling_factor(enc["subsampling_factor"])
         self.gguf_writer.add_audio_conv_kernel_size(enc["conv_kernel_size"])
+
+        with open(self.dir_model / "alignment_tokenizer" / "tokenizer.json", encoding="utf-8") as f:
+            tokenizer_json = f.read()
+        tokenizer = json.loads(tokenizer_json)
+        n_vocab_align = self.global_config["alignment_head_config"]["vocab_size"]
+        assert tokenizer["model"]["vocab"]["\u2581"] == n_vocab_align - 1
+        self.gguf_writer.add_key_value("clip.audio.alignment_tokenizer", tokenizer_json, gguf.GGUFValueType.STRING)
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         # the checkpoint stores fb and window in bf16, the reference recomputes them in f32
@@ -133,15 +171,17 @@ class CohereAsrV2AudioModel(MmprojModel):
         yield self.format_tensor_name(gguf.MODEL_TENSOR.A_ENC_WINDOW, suffix=""), torch.hann_window(fe["win_length"], periodic=False)
 
     def tensor_force_quant(self, name, new_name, bid, n_dims):
-        if new_name.startswith(("a.conv1d.", "a.mel_filters", "a.window")) or ".conv_dw." in new_name or new_name.endswith(".bias"):
+        if new_name.startswith(("a.conv1d.", "a.mel_filters", "a.window", "a.enc_ctc_out.")) or ".conv_dw." in new_name or new_name.endswith(".bias"):
             return gguf.GGMLQuantizationType.F32
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, gen = item
-        # the decoder goes to the text model, aux_ctc is the word timestamp head (not supported)
+        # the decoder goes to the text model
         if name == "transf_decoder._decoder.encoder_bridge.weight":
+            return name, gen
+        if name.startswith("aux_ctc.heads."):
             return name, gen
         if not name.startswith("encoder.") or name.endswith(".num_batches_tracked"):
             return None
@@ -165,6 +205,9 @@ class CohereAsrV2AudioModel(MmprojModel):
 
         if name.startswith("encoder.pre_encode.conv.") and name.endswith(".bias"):
             data_torch = data_torch.reshape(1, -1, 1, 1)
+        if name.startswith("aux_ctc.heads.") and name.endswith(".weight"):
+            assert data_torch.shape[2] == 1
+            data_torch = data_torch.squeeze(2)
         if ".conv.depthwise_conv.weight" in name:
             assert data_torch.shape[1] == 1
             data_torch = data_torch.squeeze(1)

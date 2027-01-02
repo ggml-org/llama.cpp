@@ -209,7 +209,7 @@ def main() -> None:
     if args.remote:
         hf_repo_id = args.model
         from huggingface_hub import snapshot_download
-        allowed_patterns = ["LICENSE", "*.jinja", "*.json", "*.jsonl", "*.md", "*.txt", "*.model", "*.tiktoken"]
+        allowed_patterns = ["LICENSE", "*.jinja", "*.json", "*.jsonl", "*.md", "*.txt", "*.model", "*.tiktoken", "alignment_tokenizer/**"]
         if args.sentence_transformers_dense_modules:
             # include sentence-transformers dense modules safetensors files
             allowed_patterns.append("*.safetensors")
