@@ -1018,8 +1018,9 @@ mtmd_image_preproc_out mtmd_image_preprocessor_lfm3vl::preprocess(const mtmd_ima
 }
 
 mtmd_image_size mtmd_image_preprocessor_lfm3vl::target_size(const mtmd_image_size & original_size) const {
-    return smart_resize(original_size.width, original_size.height, hparams.patch_size * hparams.n_merge,
-                        hparams.image_min_pixels, hparams.image_max_pixels);
+    const int factor = hparams.patch_size * hparams.n_merge;
+    const auto size = smart_resize(original_size.width, original_size.height, factor, hparams.image_min_pixels, hparams.image_max_pixels);
+    return img_tool::limit_long_edge(size, factor, hparams.image_max_pixels);
 }
 
 //
