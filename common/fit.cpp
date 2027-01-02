@@ -4,9 +4,11 @@
 #include "json.h"
 #include "llama-cpp.h"
 #include "log.h"
+#include "speculative.h"
 
 #include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <stdexcept>
@@ -178,8 +180,42 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     return ret;
 }
 
+// add the memory of the draft model or MTP context to the rows of the main model, no-op if there is none
+static void common_fit_measure_draft(
+        const common_params & params,
+        llama_model * model,
+        llama_context * ctx,
+        std::vector<common_memory_breakdown_row> & rows) {
+    common_params params_dft = common_base_params_to_speculative(params);
+    params_dft.no_alloc  = true;
+    params_dft.load_mode = LLAMA_LOAD_MODE_NONE;
+
+    auto init = common_speculative_init_from_params(params_dft, model, ctx);
+    if (init->context() == nullptr) {
+        return;
+    }
+
+    // same as in common_fit_params: the two contexts use the same compute buffers if both can
+    const bool shared = params_dft.devices == params.devices &&
+        llama_get_compute_shareable(ctx) && llama_get_compute_shareable(init->context());
+
+    for (auto & row_dft : common_memory_breakdown_rows(init->context())) {
+        if (init->model() == nullptr) {
+            row_dft.model = 0; // an MTP context runs on the weights of the main model
+        }
+        auto row = std::find_if(rows.begin(), rows.end(), [&](const auto & r) { return r.name == row_dft.name; });
+        if (row == rows.end()) {
+            rows.push_back(row_dft);
+            continue;
+        }
+        row->model   += row_dft.model;
+        row->context += row_dft.context;
+        row->compute  = shared ? std::max(row->compute, row_dft.compute) : row->compute + row_dft.compute;
+    }
+}
+
 std::vector<common_memory_breakdown_row> common_fit_measure(
-        const std::vector<std::string> & paths_model,
+        const common_params & params,
         const llama_model_params * mparams,
         const llama_context_params * cparams,
         uint32_t * n_ctx_train,
@@ -191,7 +227,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model_ptr model(common_model_load(paths_model, mparams_copy));
+    llama_model_ptr model(common_model_load(params.model.get_paths(), mparams_copy));
     if (!model) {
         throw std::runtime_error("failed to load model");
     }
@@ -208,12 +244,13 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
         *n_ctx = llama_n_ctx(ctx.get());
     }
 
-    return common_memory_breakdown_rows(ctx.get());
+    std::vector<common_memory_breakdown_row> rows = common_memory_breakdown_rows(ctx.get());
+    common_fit_measure_draft(params, model.get(), ctx.get(), rows);
+    return rows;
 }
 
 common_memory_reports common_measure_memory(common_params & params) {
     const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
-    const std::vector<std::string> paths_model = params.model.get_paths();
 
     common_memory_reports res;
 
@@ -225,7 +262,7 @@ common_memory_reports common_measure_memory(common_params & params) {
         auto mparams_fit = mparams;
         auto cparams_fit = cparams;
         common_fit_apply(params, mparams_fit, cparams_fit);
-        res.info_max = common_fit_measure(paths_model, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
+        res.info_max = common_fit_measure(params, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
     }
 
     // min: the smallest context --fit may pick (--fit only changes n_ctx when it is 0)
@@ -243,7 +280,7 @@ common_memory_reports common_measure_memory(common_params & params) {
         res.info_min  = res.info_max;
     } else {
         cparams.n_ctx = n_ctx_min;
-        res.info_min  = common_fit_measure(paths_model, &mparams, &cparams, nullptr, &res.n_ctx_min, log_level);
+        res.info_min  = common_fit_measure(params, &mparams, &cparams, nullptr, &res.n_ctx_min, log_level);
     }
 
     return res;

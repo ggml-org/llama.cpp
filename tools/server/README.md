@@ -2353,6 +2353,7 @@ Notes:
 - The router itself never touches a GPU, all device memory figures come from the child processes.
 - Host (CPU) memory is assumed to be unlimited, as with `--fit`. On a build without GPU devices the memory limit has no effect.
 - A model whose measurement fails (for example a broken GGUF, or an `-hf` model that is not downloaded yet) is loaded without memory checks; the measurement is retried once the model has been loaded successfully.
+- The memory of a draft model or MTP context is included in `min` and `max`, but not in `effective` yet.
 - Multimodal projectors (`mmproj`) are not included in the measurements yet, such a model needs more than its `min` reports.
 - The measurements are exposed in the `memory` field of each model in `GET /models` (sizes in bytes), and a `model_memory` event is sent on `/models/sse` when a measurement completes:
 

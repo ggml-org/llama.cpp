@@ -76,17 +76,18 @@ struct common_memory_reports {
 // rows of common_memory_breakdown_print: model devices first, then host
 std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const llama_context * ctx);
 
-// load model + context with no_alloc and return the memory breakdown, params are used as-is
+struct common_params;
+
+// load the model + context of params with no_alloc and return the memory breakdown, mparams and cparams are used as-is
+// the draft model or MTP context of params is included
 // n_ctx_train and n_ctx are optional outputs; throws on failure
 std::vector<common_memory_breakdown_row> common_fit_measure(
-     const std::vector<std::string> & paths_model,
+                const common_params & params,
            const llama_model_params * mparams,
          const llama_context_params * cparams,
                            uint32_t * n_ctx_train,
                            uint32_t * n_ctx,
                      ggml_log_level   log_level);
-
-struct common_params;
 
 // measure min and max without allocating, params may be modified as with --fit; throws on failure
 common_memory_reports common_measure_memory(common_params & params);

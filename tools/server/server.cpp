@@ -552,6 +552,9 @@ static int server_run_measure(common_params & params, server_role & role, common
 
     const std::string model_name = params.model.get_name();
 
+    // the instance pairs the draft context with the main one, see server_context
+    params.speculative.draft.ctx_paired = true;
+
     // TODO: mmproj is not in llama_get_memory_breakdown, a multimodal model is underestimated
     json payload;
     try {

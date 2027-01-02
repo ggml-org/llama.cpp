@@ -552,6 +552,40 @@ def test_router_memory_margin_measures_models():
     assert _get_model_memory(MODEL_B)["effective"] is None
 
 
+def test_router_memory_margin_measures_draft_model():
+    """min and max of a preset with a draft model include the memory of the draft"""
+    global server
+    server.models_memory_margin = 1
+    model_draft = download_file("https://huggingface.co/ggml-org-dev/tiny-llamas/resolve/main/stories15M-q4_0.gguf")
+
+    preset_path = os.path.join(TMP_DIR, "test_memory_draft.ini")
+    with open(preset_path, "w") as f:
+        f.write(
+            "[model-no-draft]\n"
+            f"hf-repo = {MODEL_B}\n"
+            "\n"
+            "[model-with-draft]\n"
+            f"hf-repo = {MODEL_B}\n"
+            f"model-draft = {os.path.abspath(model_draft)}\n"
+            "spec-type = draft-simple\n"
+        )
+
+    server.models_preset = preset_path
+    try:
+        server.start()
+        mem = _wait_for_memory_status("model-no-draft", {"measured", "failed"})
+        mem_draft = _wait_for_memory_status("model-with-draft", {"measured", "failed"})
+    finally:
+        os.remove(preset_path)
+
+    assert mem["status"] == "measured"
+    assert mem_draft["status"] == "measured"
+    for key in ("min", "max"):
+        assert mem_draft[key]["n_ctx"] == mem[key]["n_ctx"]
+        for field in ("model", "context"):
+            assert sum(d[field] for d in mem_draft[key]["devices"]) > sum(d[field] for d in mem[key]["devices"])
+
+
 def test_router_memory_margin_evicts_lru():
     """with a margin larger than any device, two models never fit together: the idle one is unloaded"""
     global server
