@@ -804,6 +804,121 @@ static void test_multi_sequence(const test_params & params) {
     printf("backend multi-sequence sampling test PASSED\n");
 }
 
+// sequences with the same chain sample in one graph: they must sample what they sample alone
+static void test_batched_chains(const test_params & params) {
+    const int n_seq = 4;
+
+    // separate == true: chain i starts with i empty samplers, so no two chains have the same configuration
+    auto make_chains = [&](bool separate, std::vector<llama_sampler_ptr> & chains) {
+        std::vector<llama_sampler_seq_config> configs;
+        for (int i = 0; i < n_seq; ++i) {
+            llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+            for (int j = 0; separate && j < i; ++j) {
+                llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(0));
+            }
+            const llama_logit_bias bias = { 1, -INFINITY };
+            llama_sampler_chain_add(chain.get(), llama_sampler_init_logit_bias(llama_vocab_n_tokens(llama_model_get_vocab(params.model.get())), 1, &bias));
+            llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(40));
+            llama_sampler_chain_add(chain.get(), llama_sampler_init_top_p(0.9f, 1));
+            llama_sampler_chain_add(chain.get(), llama_sampler_init_min_p(0.05f, 1));
+            llama_sampler_chain_add(chain.get(), llama_sampler_init_temp(1.5f));
+            llama_sampler_chain_add(chain.get(), llama_sampler_init_dist(100 + i));
+            configs.push_back({ i, chain.get() });
+            chains.push_back(std::move(chain));
+        }
+        return configs;
+    };
+
+    const std::map<llama_seq_id, std::string> prompts = {
+        {0, "Once upon a time"}, {1, "The capital of"}, {2, "Some"}, {3, "Hello, my name is"},
+    };
+
+    // the sequences that decode a token at each step: a chain without an output keeps its state
+    const std::vector<std::vector<llama_seq_id>> steps = {
+        {0, 1, 2, 3}, {0, 2}, {0, 1, 2, 3}, {1, 3}, {0, 1, 2, 3}, {3}, {0, 1, 2, 3}, {0, 1, 2, 3},
+    };
+
+    struct result {
+        std::vector<llama_token> tokens;
+        std::vector<std::vector<float>> probs;
+    };
+
+    auto run = [&](bool separate) {
+        std::vector<llama_sampler_ptr> chains;
+        auto configs = make_chains(separate, chains);
+
+        test_context test_ctx(params, configs);
+
+        std::map<llama_seq_id, result> res;
+
+        auto collect = [&](const std::vector<llama_seq_id> & seqs, std::map<llama_seq_id, llama_token> & next) {
+            for (llama_seq_id seq_id : seqs) {
+                const int32_t idx = test_ctx.idx_for_seq(seq_id);
+                const llama_token token = llama_get_sampled_token_ith(test_ctx.ctx.get(), idx);
+                GGML_ASSERT(token >= 0 && token < test_ctx.n_vocab && token != 1);
+
+                const float * probs = llama_get_sampled_probs_ith(test_ctx.ctx.get(), idx);
+                const uint32_t n_probs = llama_get_sampled_probs_count_ith(test_ctx.ctx.get(), idx);
+                GGML_ASSERT(probs != nullptr && n_probs > 0);
+
+                res[seq_id].tokens.push_back(token);
+                res[seq_id].probs.emplace_back(probs, probs + n_probs);
+                next[seq_id] = token;
+            }
+        };
+
+        if (!test_ctx.decode(prompts)) {
+            GGML_ASSERT(false && "Failed to decode prompts");
+        }
+
+        std::map<llama_seq_id, llama_token> next;
+        collect({0, 1, 2, 3}, next);
+
+        // a ubatch without outputs: the batched chain must not run on inputs that nobody set
+        {
+            common_batch batch(test_ctx.ctx.get());
+            for (llama_seq_id seq_id = 0; seq_id < n_seq; ++seq_id) {
+                batch.add(next.at(seq_id), test_ctx.seq_positions[seq_id]++, seq_id, false);
+            }
+            if (llama_process(test_ctx.ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                GGML_ASSERT(false && "Failed to decode tokens");
+            }
+        }
+
+        for (const auto & seqs : steps) {
+            std::map<llama_seq_id, llama_token> batch;
+            for (llama_seq_id seq_id : seqs) {
+                batch[seq_id] = next.at(seq_id);
+            }
+            if (!test_ctx.decode_tokens(batch)) {
+                GGML_ASSERT(false && "Failed to decode tokens");
+            }
+            collect(seqs, next);
+        }
+
+        return res;
+    };
+
+    const auto batched  = run(false);
+    const auto separate = run(true);
+
+    for (int i = 0; i < n_seq; ++i) {
+        const auto & a = batched.at(i);
+        const auto & b = separate.at(i);
+
+        printf("seq %d:", i);
+        for (llama_token t : a.tokens) {
+            printf(" %d", t);
+        }
+        printf("\n");
+
+        GGML_ASSERT(a.tokens == b.tokens);
+        GGML_ASSERT(a.probs  == b.probs);
+    }
+
+    printf("backend batched chains test PASSED\n");
+}
+
 static void test_dist(const test_params & params) {
     const int seq_id = 0;
     const int32_t seed = 88;
@@ -2246,6 +2361,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_mixed",                  test_mixed,                  true },
     { "test_cpu_mixed",              test_cpu_mixed,              true },
     { "test_set_sampler",            test_set_sampler,            true },
+    { "test_batched_chains",         test_batched_chains,         true },
     // multiple outputs per sequence
     { "test_multi_output_limit",                  test_multi_output_limit,               true },
     { "test_multi_output_multi_sequence_dist",    test_multi_output_multi_sequence_dist, true },

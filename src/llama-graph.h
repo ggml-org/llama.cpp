@@ -876,6 +876,14 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    // chains that sample together: the logits row of each of their rows
+    struct batch_rows {
+        ggml_tensor * idx;
+        std::vector<int32_t> rows;
+    };
+
+    std::vector<batch_rows> batches;
 };
 
 //

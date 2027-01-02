@@ -662,6 +662,34 @@ static bool llama_sampler_backend_support(
     return true;
 }
 
+// the backend samplers work on rows: logits, probs and candidates are [n, n_rows], one row per output
+// a chain that samples one output sees a single row
+
+static ggml_tensor * llama_sampler_backend_rows(ggml_context * ctx, ggml_tensor * a) {
+    return ggml_reshape_2d(ctx, a, a->ne[0], ggml_nrows(a));
+}
+
+// gather in every row: a [n, n_rows] F32 or I32, idx [k, n_rows] I32 -> [k, n_rows]
+static ggml_tensor * llama_sampler_backend_gather(ggml_context * ctx, ggml_tensor * a, ggml_tensor * idx) {
+    const int64_t n_rows = ggml_nrows(a);
+
+    ggml_tensor * a_3d   = ggml_reshape_3d(ctx, a, 1, a->ne[0], n_rows);
+    ggml_tensor * idx_2d = ggml_reshape_2d(ctx, idx, ggml_nelements(idx) / n_rows, n_rows);
+    ggml_tensor * res    = ggml_get_rows(ctx, a_3d, idx_2d);
+
+    return ggml_reshape_2d(ctx, res, idx_2d->ne[0], n_rows);
+}
+
+// when one chain samples the outputs of several sequences, backend_apply is called on the sampler of the first one
+// and the same sampler of every chain is listed here, each owning rows_per_peer consecutive rows
+// samplers with state of their own (dist) give each peer its rows of the inputs
+struct llama_sampler_backend_batch {
+    const std::vector<llama_sampler *> * peers = nullptr;
+    uint32_t rows_per_peer = 0;
+};
+
+static thread_local llama_sampler_backend_batch g_backend_batch;
+
 // sampler chain
 
 static const char * llama_sampler_chain_name(const struct llama_sampler * /*smpl*/) {
@@ -1083,14 +1111,13 @@ static void llama_sampler_greedy_backend_apply(
     GGML_UNUSED(gf);
     GGML_UNUSED(smpl);
 
-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+    struct ggml_tensor * logits = llama_sampler_backend_rows(ctx, data->logits);
 
     struct ggml_tensor * curl = ggml_argmax(ctx, logits);
     ggml_set_name(curl, "greedy_argmax");
 
     if (data->candidates != nullptr) {
-        struct ggml_tensor * candidates = ggml_reshape_2d(ctx, data->candidates, 1, ggml_nelements(data->candidates));
-        curl = ggml_get_rows(ctx, candidates, curl);
+        curl = llama_sampler_backend_gather(ctx, data->candidates, curl);
         ggml_set_name(curl, "greedy_sampled_token");
     }
 
@@ -1137,8 +1164,14 @@ struct llama_sampler_dist : public llama_sampler_backend {
     size_t n_backend_draws_generated;
     size_t n_backend_draws_committed;
 
-    // inputs for the current sampling graph
-    std::vector<ggml_tensor *> inp_uniforms;
+    // inputs for the current sampling graph: the uniform of row i is at offset + i
+    struct uniform_rows {
+        ggml_tensor * tensor;
+        int64_t       offset;
+        int64_t       n_rows;
+    };
+
+    std::vector<uniform_rows> inp_uniforms;
 
     void copy_state(const llama_sampler_dist & src) {
         // note: inp_uniforms and backend_transactional belong to the current sampling graph
@@ -1288,13 +1321,27 @@ static void llama_sampler_dist_backend_apply(
 
     auto * sctx = (llama_sampler_dist *) smpl->ctx;
 
-    ggml_tensor * inp_uniform = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    // flatten to rows
+    struct ggml_tensor * logits = llama_sampler_backend_rows(ctx, data->logits);
+
+    const int64_t n_rows = logits->ne[1];
+
+    ggml_tensor * inp_uniform = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_rows);
     ggml_format_name(inp_uniform, "uniform_%zu", sctx->inp_uniforms.size());
     ggml_set_input(inp_uniform);
-    sctx->inp_uniforms.push_back(inp_uniform);
 
-    // flatten
-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+    if (g_backend_batch.peers != nullptr) {
+        const auto & peers = *g_backend_batch.peers;
+        const int64_t n_peer = g_backend_batch.rows_per_peer;
+        GGML_ASSERT((int64_t) peers.size() * n_peer == n_rows);
+
+        for (size_t i = 0; i < peers.size(); ++i) {
+            auto * peer = (llama_sampler_dist *) peers[i]->ctx;
+            peer->inp_uniforms.push_back({ inp_uniform, (int64_t) i * n_peer, n_peer });
+        }
+    } else {
+        sctx->inp_uniforms.push_back({ inp_uniform, 0, n_rows });
+    }
 
     struct ggml_tensor * probs = ggml_soft_max(ctx, logits);
     ggml_set_name(probs, "dist_probs");
@@ -1302,7 +1349,7 @@ static void llama_sampler_dist_backend_apply(
     struct ggml_tensor * cumsum = ggml_cumsum(ctx, probs);
     ggml_set_name(cumsum, "dist_cumsum");
 
-    // The uniform tensor has a random value and we subtract this tensor with
+    // The uniform tensor has a random value per row and we subtract it from
     // the cumsum tensor (the uniform tensor will be broadcasted by ggml_sub).
     // Recall that each entry in cumsum is the cumulative probability up to that
     // index so values stay negative while the cumulative total is below the
@@ -1319,7 +1366,7 @@ static void llama_sampler_dist_backend_apply(
 
     // Taking the sum of the mask gives us the sum of elements after the threshold
     // we are interested in.
-    struct ggml_tensor * idxf = ggml_sum(ctx, mask);
+    struct ggml_tensor * idxf = ggml_sum_rows(ctx, mask);
     ggml_set_name(idxf, "dist_index_f32");
 
     // Clamp to prevent out-of-bounds access when computing the index.
@@ -1333,9 +1380,7 @@ static void llama_sampler_dist_backend_apply(
     // Map back to original vocab ids if a candidates tensor is available.
     struct ggml_tensor * sampled_token = idx;
     if (data->candidates != nullptr) {
-        struct ggml_tensor * candidates = ggml_reshape_2d(ctx, data->candidates, 1, ggml_nelements(data->candidates));
-
-        sampled_token = ggml_get_rows(ctx, candidates, idx);
+        sampled_token = llama_sampler_backend_gather(ctx, data->candidates, idx);
         ggml_set_name(sampled_token, "dist_sampled_token");
     }
 
@@ -1357,14 +1402,19 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
 
     auto & rng = sctx->backend_transactional ? sctx->rng_backend : sctx->rng;
 
-    for (auto * inp_uniform : sctx->inp_uniforms) {
-        GGML_ASSERT(inp_uniform != nullptr);
+    std::vector<float> rnd;
 
-        const float rnd = dist(rng);
-        ggml_backend_tensor_set(inp_uniform, &rnd, 0, sizeof(float));
+    for (const auto & inp : sctx->inp_uniforms) {
+        GGML_ASSERT(inp.tensor != nullptr);
+
+        rnd.resize(inp.n_rows);
+        for (auto & r : rnd) {
+            r = dist(rng);
+        }
+        ggml_backend_tensor_set(inp.tensor, rnd.data(), inp.offset*sizeof(float), inp.n_rows*sizeof(float));
 
         if (sctx->backend_transactional) {
-            ++sctx->n_backend_draws_generated;
+            sctx->n_backend_draws_generated += inp.n_rows;
         }
     }
 }
@@ -1489,21 +1539,19 @@ static void llama_sampler_top_k_backend_apply(
         struct llama_sampler_data * data) {
     auto * sctx = (llama_sampler_top_k *) smpl->ctx;
 
-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+    struct ggml_tensor * logits = llama_sampler_backend_rows(ctx, data->logits);
 
     struct ggml_tensor * top_k = ggml_top_k(ctx, logits, sctx->k);
     ggml_set_name(top_k, "top_k");
 
     if (data->candidates) {
-        struct ggml_tensor * candidates_rows = ggml_reshape_2d(ctx, data->candidates, 1, data->candidates->ne[0]);
-        data->candidates = ggml_get_rows(ctx, candidates_rows, top_k);
+        data->candidates = llama_sampler_backend_gather(ctx, data->candidates, top_k);
         ggml_set_name(data->candidates, "top_k_candidates");
     } else {
         data->candidates = top_k;
     }
 
-    struct ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, logits->ne[0]);
-    data->logits = ggml_get_rows(ctx, logits_rows, top_k);
+    data->logits = llama_sampler_backend_gather(ctx, logits, top_k);
     ggml_set_name(data->logits, "top_k_rows");
 
     GGML_UNUSED(gf);
@@ -1639,31 +1687,26 @@ static void llama_sampler_top_p_backend_apply(
         struct llama_sampler_data * data) {
     auto * sctx = (llama_sampler_top_p *) smpl->ctx;
 
-    // flatten
-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+    // flatten to rows
+    struct ggml_tensor * logits = llama_sampler_backend_rows(ctx, data->logits);
 
-    auto ggml_sort = [ctx](struct ggml_tensor * a, struct ggml_tensor * b) {
-        GGML_ASSERT(ggml_nrows(a) == 1);
-        struct ggml_tensor * a_reshaped = ggml_reshape_2d(ctx, a, 1, a->ne[0]);
-        struct ggml_tensor * a_sorted   = ggml_get_rows(ctx, a_reshaped, b);
-        return a_sorted;
-    };
+    const int64_t n      = logits->ne[0];
+    const int64_t n_rows = logits->ne[1];
 
     // Get the sorted logits in descending order.
     struct ggml_tensor * sorted_idx = ggml_argsort(ctx, logits, GGML_SORT_ORDER_DESC);
     ggml_set_name(sorted_idx, "top_p_sorted_idx");
 
-    // Do the sorting via reshape + get_rows
-    struct ggml_tensor * sorted_logits = ggml_sort(logits, sorted_idx);
+    // Do the sorting via get_rows in every row
+    struct ggml_tensor * sorted_logits = llama_sampler_backend_gather(ctx, logits, sorted_idx);
     ggml_set_name(sorted_logits, "top_p_sorted_logits");
 
-    sorted_logits = ggml_reshape_1d(ctx, sorted_logits, ggml_nelements(sorted_logits));
     struct ggml_tensor * softmax = ggml_soft_max(ctx, sorted_logits);
     ggml_set_name(softmax, "top_p_softmax");
 
     // If candidates are provided, sort them as well. Otherwise, set sorted indices as candidates.
     if (data->candidates) {
-        data->candidates = ggml_sort(data->candidates, sorted_idx);
+        data->candidates = llama_sampler_backend_gather(ctx, data->candidates, sorted_idx);
     } else {
         data->candidates = sorted_idx;
     }
@@ -1682,21 +1725,23 @@ static void llama_sampler_top_p_backend_apply(
 
     // Taking the sum of the mask gives us the sum of elements after the threshold
     // we are interested in.
-    struct ggml_tensor * idxf = ggml_sum(ctx, mask);
+    struct ggml_tensor * idxf = ggml_sum_rows(ctx, mask);
     ggml_set_name(idxf, "top_p_index_f32");
 
     // prevent out-of-bounds access
-    idxf = ggml_clamp(ctx, idxf, 0.0f, mask->ne[0] - 1);
+    idxf = ggml_clamp(ctx, idxf, 0.0f, n - 1);
 
     // construct ones tensor to set the value in the mask
     struct ggml_tensor * ones = ggml_scale_bias(ctx, idxf, 0.0f, 1.0f);
     ggml_set_name(ones, "top_p_ones");
 
     // Make top-p inclusive (i.e. return all values such that cum_sum/cdf >= p)
-    struct ggml_tensor * mask_reshaped = ggml_reshape_2d(ctx, mask, 1, mask->ne[0]);
+    struct ggml_tensor * mask_3d = ggml_reshape_3d(ctx, mask, 1, n, n_rows);
+    struct ggml_tensor * ones_3d = ggml_reshape_3d(ctx, ones, 1, 1, n_rows);
+    struct ggml_tensor * idx_2d  = ggml_reshape_2d(ctx, ggml_cast(ctx, idxf, GGML_TYPE_I32), 1, n_rows);
 
-    mask_reshaped = ggml_set_rows(ctx, mask_reshaped, ones, ggml_cast(ctx, idxf, GGML_TYPE_I32));
-    mask = ggml_reshape_1d(ctx, mask_reshaped, mask->ne[0]);
+    mask_3d = ggml_set_rows(ctx, mask_3d, ones_3d, idx_2d);
+    mask = ggml_reshape_2d(ctx, mask_3d, n, n_rows);
 
     // Apply -INFINITY bias for masked-out tokens
     // log(1) = 0 (keep), log(0) = -INF (discard)
@@ -1838,15 +1883,12 @@ static void llama_sampler_min_p_backend_apply(
         struct llama_sampler_data * data) {
     auto * sctx = (llama_sampler_min_p *) smpl->ctx;
 
-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+    struct ggml_tensor * logits = llama_sampler_backend_rows(ctx, data->logits);
 
     struct ggml_tensor * max_idx = ggml_argmax(ctx, logits);
     ggml_set_name(max_idx, "max_idx");
 
-    struct ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, logits->ne[0]);
-    ggml_set_name(logits_rows, "logits_rows");
-
-    struct ggml_tensor * max_logit = ggml_get_rows(ctx, logits_rows, max_idx);
+    struct ggml_tensor * max_logit = llama_sampler_backend_gather(ctx, logits, max_idx);
     ggml_set_name(max_logit, "max_logit");
 
     // Calculate the threshold value.
@@ -2047,21 +2089,19 @@ static void llama_sampler_backend_temp_sampling(
         struct llama_sampler_data * data,
         float                       temp) {
     if (temp <= 0.0f) {
-        struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+        struct ggml_tensor * logits = llama_sampler_backend_rows(ctx, data->logits);
 
         // Find the most probable token index.
         struct ggml_tensor * max_idx = ggml_argmax(ctx, logits);
         ggml_set_name(max_idx, "temp_max_idx");
 
         if (data->candidates) {
-            struct ggml_tensor * candidates_rows = ggml_reshape_2d(ctx, data->candidates, 1, ggml_nelements(data->candidates));
-            data->candidates = ggml_get_rows(ctx, candidates_rows, max_idx);
+            data->candidates = llama_sampler_backend_gather(ctx, data->candidates, max_idx);
         } else {
             data->candidates = max_idx;
         }
 
-        struct ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, ggml_nelements(logits));
-        data->logits = ggml_get_rows(ctx, logits_rows, max_idx);
+        data->logits = llama_sampler_backend_gather(ctx, logits, max_idx);
 
         return;
     }
@@ -2245,7 +2285,7 @@ static void llama_sampler_temp_ext_backend_apply(
         return;
     }
 
-    struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+    struct ggml_tensor * logits = llama_sampler_backend_rows(ctx, data->logits);
 
     // Calculate min_temp, max_temp, and max_entropy.
     const float min_temp    = std::max(0.0f, sctx->temp - sctx->delta);
@@ -2263,7 +2303,7 @@ static void llama_sampler_temp_ext_backend_apply(
     // Calculate the entropy, entropy = -Σ(p * log(p)).
     struct ggml_tensor * log_probs   = ggml_log(ctx, probs_clamped);
     struct ggml_tensor * p_log_p     = ggml_mul(ctx, probs_clamped, log_probs);
-    struct ggml_tensor * sum_p_log_p = ggml_sum(ctx, p_log_p);
+    struct ggml_tensor * sum_p_log_p = ggml_sum_rows(ctx, p_log_p);
     struct ggml_tensor * entropy     = ggml_scale(ctx, sum_p_log_p, -1.0f);
     ggml_set_name(log_probs,   "temp_ext_log_probs");
     ggml_set_name(p_log_p,     "temp_ext_p_log_p");
@@ -3965,13 +4005,25 @@ static void llama_sampler_logit_bias_backend_apply(
         ggml_set_input(sctx->inp_logit_idxs);
     }
 
-    ggml_tensor * cur = ggml_fill(ctx, data->logits, 0.0f);
+    // the peers have the same biases: they share the inputs, so any of them can set them
+    if (g_backend_batch.peers != nullptr) {
+        for (auto * peer : *g_backend_batch.peers) {
+            auto * pctx = (llama_sampler_logit_bias *) peer->ctx;
+            pctx->inp_logit_bias = sctx->inp_logit_bias;
+            pctx->inp_logit_idxs = sctx->inp_logit_idxs;
+        }
+    }
+
+    // one bias row, added to every row
+    ggml_tensor * logits = llama_sampler_backend_rows(ctx, data->logits);
+
+    ggml_tensor * cur = ggml_fill(ctx, ggml_view_1d(ctx, logits, logits->ne[0], 0), 0.0f);
 
     cur = ggml_reshape_2d(ctx, cur, 1, ggml_nelements(cur));
     cur = ggml_set_rows(ctx, cur, sctx->inp_logit_bias, sctx->inp_logit_idxs);
     cur = ggml_reshape_1d(ctx, cur, ggml_nelements(cur));
 
-    data->logits = ggml_add(ctx, data->logits, cur);
+    data->logits = ggml_add(ctx, logits, cur);
 }
 
 static void llama_sampler_logit_bias_backend_set_input(struct llama_sampler * smpl) {
@@ -4379,4 +4431,124 @@ void llama_perf_sampler_reset(struct llama_sampler * chain) {
 
     ctx->t_sample_us = 0;
     ctx->n_sample    = 0;
+}
+
+// batched backend sampling
+
+// the key of a backend sampler: samplers with the same key build the same graph, whatever their state
+static bool llama_sampler_backend_batch_key_one(const llama_sampler * smpl, std::string & key) {
+    const auto * iface = smpl->iface;
+
+    if (iface == &llama_sampler_empty_i) {
+        key += format("%s;", ((const llama_sampler_empty *) smpl->ctx)->name);
+        return true;
+    }
+    if (iface == &llama_sampler_greedy_i) {
+        key += "greedy;";
+        return true;
+    }
+    if (iface == &llama_sampler_dist_i) {
+        // the seed and the RNG state are inputs of the rows
+        key += "dist;";
+        return true;
+    }
+    if (iface == &llama_sampler_top_k_i) {
+        key += format("top-k %d;", ((const llama_sampler_top_k *) smpl->ctx)->k);
+        return true;
+    }
+    if (iface == &llama_sampler_top_p_i) {
+        key += format("top-p %a;", ((const llama_sampler_top_p *) smpl->ctx)->p);
+        return true;
+    }
+    if (iface == &llama_sampler_min_p_i) {
+        key += format("min-p %a;", ((const llama_sampler_min_p *) smpl->ctx)->p);
+        return true;
+    }
+    if (iface == &llama_sampler_temp_i) {
+        key += format("temp %a;", ((const llama_sampler_temp *) smpl->ctx)->temp);
+        return true;
+    }
+    if (iface == &llama_sampler_temp_ext_i) {
+        const auto * ctx = (const llama_sampler_temp_ext *) smpl->ctx;
+        key += format("temp-ext %a %a %a;", ctx->temp, ctx->delta, ctx->exponent);
+        return true;
+    }
+    if (iface == &llama_sampler_penalties_i) {
+        // only a disabled one: the token history is per sequence
+        if (!((const llama_sampler_penalties *) smpl->ctx)->is_disabled()) {
+            return false;
+        }
+        key += "penalties off;";
+        return true;
+    }
+    if (iface == &llama_sampler_logit_bias_i) {
+        const auto * ctx = (const llama_sampler_logit_bias *) smpl->ctx;
+        key += format("logit-bias %d %zu", ctx->n_vocab, ctx->logit_bias.size());
+        for (const auto & lb : ctx->logit_bias) {
+            key += format(" %d:%a", lb.token, lb.bias);
+        }
+        key += ";";
+        return true;
+    }
+
+    return false;
+}
+
+bool llama_sampler_backend_batch_key(const llama_sampler * smpl, std::string & key) {
+    key.clear();
+
+    if (smpl == nullptr || smpl->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+    if (!chain->is_init) {
+        return false;
+    }
+
+    // only the part of the chain that runs on the backend
+    for (const auto & entry : chain->samplers) {
+        if (!entry.is_backend) {
+            break;
+        }
+
+        if (!llama_sampler_backend_batch_key_one(entry.ptr, key)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void llama_sampler_backend_apply_batch(
+        const std::vector<llama_sampler *> & smpls,
+        uint32_t                             rows_per_smpl,
+        struct ggml_context                * ctx,
+        struct ggml_cgraph                 * gf,
+        struct llama_sampler_data          * data) {
+    GGML_ASSERT(!smpls.empty());
+    GGML_ASSERT(ggml_nrows(data->logits) == (int64_t) (smpls.size() * rows_per_smpl));
+
+    const auto * chain0 = (const llama_sampler_chain *) smpls[0]->ctx;
+
+    std::vector<llama_sampler *> peers(smpls.size());
+
+    for (size_t i = 0; i < chain0->samplers.size(); ++i) {
+        if (!chain0->samplers[i].is_backend) {
+            break;
+        }
+
+        for (size_t j = 0; j < smpls.size(); ++j) {
+            const auto * chain = (const llama_sampler_chain *) smpls[j]->ctx;
+            GGML_ASSERT(i < chain->samplers.size() && chain->samplers[i].is_backend);
+            peers[j] = chain->samplers[i].ptr;
+        }
+
+        llama_sampler * smpl = peers[0];
+        if (smpl->iface->backend_apply) {
+            g_backend_batch = { &peers, rows_per_smpl };
+            smpl->iface->backend_apply(smpl, ctx, gf, data);
+            g_backend_batch = {};
+        }
+    }
 }

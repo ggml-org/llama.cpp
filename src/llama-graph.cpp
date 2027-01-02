@@ -1575,6 +1575,11 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 }
 
 void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
+    for (const auto & b : batches) {
+        GGML_ASSERT(b.idx && b.idx->buffer && ggml_nelements(b.idx) == (int64_t) b.rows.size());
+        ggml_backend_tensor_set(b.idx, b.rows.data(), 0, ggml_nbytes(b.idx));
+    }
+
     // set the inputs only for the active samplers in the current ubatch
     std::unordered_set<llama_seq_id> active_samplers;
     for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
@@ -5132,6 +5137,7 @@ void llm_graph_context::build_sampling() const {
     outs[0] = res->t_logits;
 
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    auto * inp_batches = &inp_sampling->batches;
     res->add_input(std::move(inp_sampling));
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
@@ -5161,13 +5167,117 @@ void llm_graph_context::build_sampling() const {
 
     static const std::vector<uint32_t> no_rows;
 
-    // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
-    // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
-    for (const auto & [seq_id, sampler] : samplers) {
+    const uint32_t n_per_seq = cparams.n_outputs_max_per_seq;
+
+    // chains with the same configuration sample in one graph, one row per output
+    std::map<std::string, std::vector<llama_seq_id>> batches;
+    std::vector<llama_seq_id> singles;
+
+    {
+        std::string key;
+        for (const auto & [seq_id, sampler] : samplers) {
+            if (llama_sampler_backend_batch_key(sampler, key)) {
+                batches[key].push_back(seq_id);
+            } else {
+                singles.push_back(seq_id);
+            }
+        }
+
+        for (auto it = batches.begin(); it != batches.end();) {
+            if (it->second.size() < 2) {
+                singles.push_back(it->second[0]);
+                it = batches.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // every chain has n_outputs_max_per_seq rows, like the reserve, so the graph keeps its topology
+    // whatever rows the ubatch outputs: a row without an output reads the first logits row and is not read back
+    for (const auto & [key, seq_ids] : batches) {
+        const uint32_t n_rows_b = seq_ids.size() * n_per_seq;
+
+        llm_graph_input_sampling::batch_rows b;
+        b.rows.assign(n_rows_b, 0);
+
+        std::vector<int32_t> out_rows(n_rows_b, -1);
+        std::vector<llama_sampler *> smpls;
+
+        bool any_active = false;
+
+        for (size_t j = 0; j < seq_ids.size(); ++j) {
+            const auto it = sampling_rows.find(seq_ids[j]);
+            const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
+
+            for (uint32_t i = 0; i < n_per_seq && i < rows.size(); ++i) {
+                b.rows  [j*n_per_seq + i] = rows[i];
+                out_rows[j*n_per_seq + i] = rows[i];
+                any_active = true;
+            }
+
+            smpls.push_back(samplers.at(seq_ids[j]));
+        }
+
+        b.idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rows_b);
+        ggml_format_name(b.idx, "sampling_rows_%d", seq_ids[0]);
+        ggml_set_input(b.idx);
+
+        ggml_tensor * logits_b = ggml_get_rows(ctx0, logits_t, b.idx);
+        ggml_format_name(logits_b, "logits_batch_%d", seq_ids[0]);
+
+        inp_batches->push_back(std::move(b));
+
+        struct llama_sampler_data data = {
+            /*.logits       =*/ logits_b,
+            /*.probs        =*/ nullptr,
+            /*.sampled      =*/ nullptr,
+            /*.candidates   =*/ nullptr,
+        };
+
+        llama_sampler_backend_apply_batch(smpls, n_per_seq, ctx0, gf, &data);
+
+        // like a chain of one sequence, the batch is computed only if one of its rows is read back:
+        // the inputs of its samplers are set only for the sequences with an output
+        const int i_out = any_active ? 1 : 0;
+
+        // the rows of the outputs are read back one by one
+        auto add_rows = [&](ggml_tensor * t, std::vector<ggml_tensor *> & dst) {
+            if (t == nullptr) {
+                return;
+            }
+
+            GGML_ASSERT(ggml_nelements(t) % n_rows_b == 0);
+            t = ggml_reshape_2d(ctx0, t, ggml_nelements(t) / n_rows_b, n_rows_b);
+
+            res->t_sampling_all.push_back(t);
+            outs[1] = t;
+            ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+
+            for (uint32_t r = 0; r < n_rows_b; ++r) {
+                ggml_tensor * row = ggml_view_1d(ctx0, t, t->ne[0], r*t->nb[1]);
+                outs[1] = row;
+                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+
+                if (out_rows[r] >= 0) {
+                    dst[out_rows[r]] = row;
+                }
+            }
+        };
+
+        add_rows(data.sampled,    res->t_sampled);
+        add_rows(data.probs,      res->t_sampled_probs);
+        add_rows(data.logits,     res->t_sampled_logits);
+        add_rows(data.candidates, res->t_candidates);
+    }
+
+    for (const llama_seq_id seq_id : singles) {
+        llama_sampler * sampler = samplers.at(seq_id);
+
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
 
-        for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
+        for (uint32_t i = 0; i < n_per_seq; ++i) {
             const bool     active = i < rows.size();
             const uint32_t row    = active ? rows[i] : 0;
             const int      i_out  = active ? 1       : 0;

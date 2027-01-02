@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <string>
 #include <vector>
 
 struct llama_vocab;
@@ -37,6 +38,17 @@ struct llama_sampler_chain {
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
+
+// chains with the same key sample in one graph: one row per output, rows_per_smpl consecutive rows per chain
+// returns false if the chain cannot share its graph with other chains
+bool llama_sampler_backend_batch_key(const llama_sampler * smpl, std::string & key);
+
+void llama_sampler_backend_apply_batch(
+        const std::vector<llama_sampler *> & smpls,
+        uint32_t                             rows_per_smpl,
+        struct ggml_context                * ctx,
+        struct ggml_cgraph                 * gf,
+        struct llama_sampler_data          * data);
 
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,
