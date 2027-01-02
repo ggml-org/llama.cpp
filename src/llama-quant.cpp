@@ -435,6 +435,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.compare(0, 9, "decision.") != 0;
     }
 
+    // the decision head of thx03 is small and computed in F32
+    if (arch == LLM_ARCH_THX03) {
+        quantize &= name.compare(0, 9, "decision.") != 0 && name.compare(0, 8, "dec.blk.") != 0;
+    }
+
     // do not quantize RWKV's small yet 2D weights
     quantize &= name.find("time_mix_first.weight") == std::string::npos;
     quantize &= name.find("time_mix_w0.weight") == std::string::npos;

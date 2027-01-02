@@ -1675,6 +1675,7 @@ class TensorNameMap:
             "decoder.block.{bid}.layer.2.layer_norm", # t5
             "joint_head.layers.{bid}.norm3",  # clef
             "joint_head.evidence_layers.{bid}.feedforward_norm",  # clef
+            "head.blocks.{bid}.channel_norm",  # thx03
         ),
 
         MODEL_TENSOR.DEC_FFN_GATE: (
@@ -1686,12 +1687,14 @@ class TensorNameMap:
             "decoder.block.{bid}.layer.2.DenseReluDense.wi_1", # flan-t5
             "joint_head.layers.{bid}.linear1",  # clef
             "joint_head.evidence_layers.{bid}.feedforward.0",  # clef
+            "head.blocks.{bid}.channel_mlp.0",  # thx03
         ),
 
         MODEL_TENSOR.DEC_FFN_DOWN: (
             "decoder.block.{bid}.layer.2.DenseReluDense.wo", # t5
             "joint_head.layers.{bid}.linear2",  # clef
             "joint_head.evidence_layers.{bid}.feedforward.3",  # clef
+            "head.blocks.{bid}.channel_mlp.2",  # thx03
         ),
 
         MODEL_TENSOR.DEC_OUTPUT_NORM: (
@@ -1741,6 +1744,7 @@ class TensorNameMap:
         MODEL_TENSOR.DECISION_OPTION_NORM: (
             "joint_head.option_norm",        # clef
             "decision_head.candidate_norm",  # vllm-decision2
+            "head.output.0",                 # thx03
         ),
 
         MODEL_TENSOR.DECISION_SCORER: (
@@ -1750,6 +1754,7 @@ class TensorNameMap:
         MODEL_TENSOR.DECISION_SCORER_OUT: (
             "joint_head.residual_scorer.3",  # clef
             "decision_head.scalar",          # vllm-decision2
+            "head.output.1",                 # thx03
         ),
 
         MODEL_TENSOR.DECISION_QUERY_NORM: (
@@ -1770,6 +1775,30 @@ class TensorNameMap:
 
         MODEL_TENSOR.DECISION_QUERY_MLP: (
             "decision_head.query_mlp",  # vllm-decision2
+        ),
+
+        MODEL_TENSOR.DECISION_ROLE_NORM: (
+            "head.input_norm",  # thx03
+        ),
+
+        MODEL_TENSOR.DECISION_ROLE_PROJ: (
+            "head.projection",  # thx03
+        ),
+
+        MODEL_TENSOR.DECISION_ROLE_EMBD: (
+            "head.roles",  # thx03
+        ),
+
+        MODEL_TENSOR.DEC_TOKEN_MIX_NORM: (
+            "head.blocks.{bid}.token_norm",  # thx03
+        ),
+
+        MODEL_TENSOR.DEC_TOKEN_MIX_UP: (
+            "head.blocks.{bid}.token_mlp.0",  # thx03
+        ),
+
+        MODEL_TENSOR.DEC_TOKEN_MIX_DOWN: (
+            "head.blocks.{bid}.token_mlp.2",  # thx03
         ),
 
         MODEL_TENSOR.ENC_ATTN_NORM: (
