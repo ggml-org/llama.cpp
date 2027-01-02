@@ -271,6 +271,51 @@ int main() {
         }
     }
 
+    // prepare must not drop SWA cells that the first ubatches of the batch still need
+    // ref: https://github.com/ggml-org/llama.cpp/issues/36199
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 8, 2, 4, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+
+        // the next n tokens of the sequence, in ubatches of 4
+        auto next = [&](llama_seq_id seq_id, int32_t n) {
+            llama_batch_ext batch(n, 1, 1, 2, &kv, 1, 1);
+            for (int32_t i = 0; i < n; ++i) {
+                const llama_pos pos = kv.seq_pos_max(seq_id) + 1 + i;
+                GGML_ASSERT(batch.add_token(seq_id) == i);
+                GGML_ASSERT(batch.set_token_id(i, 0));
+                GGML_ASSERT(batch.set_token_pos(i, &pos));
+            }
+
+            llama_batch_allocr balloc(1);
+            GGML_ASSERT(balloc.init(batch, model->vocab, false));
+
+            std::vector<llama_ubatch> res;
+            for (auto ubatch = balloc.split_simple(4); ubatch.n_tokens > 0; ubatch = balloc.split_simple(4)) {
+                res.push_back(ubatch);
+            }
+            return res;
+        };
+
+        auto add = [&](llama_seq_id seq_id, int32_t n) {
+            const auto ubatch = next(seq_id, n).at(0);
+            kv.apply_ubatch(kv.find_slot(ubatch, false), ubatch);
+        };
+
+        // the cells have the positions 4 0 1 2 3 of sequence 0, in this order
+        add(1, 1);
+        add(0, 4);
+        GGML_ASSERT(kv.seq_rm(1, -1, -1));
+        add(0, 1);
+
+        // applying the second ubatch overwrites position 5 and purges position 3, which is not in its slot
+        GGML_ASSERT(kv.prepare(next(0, 8)).size() == 2);
+        GGML_ASSERT(kv.get_cells(0).seq_n_cells(0) == 5);
+    }
+
     llama_backend_free();
     return 0;
 }
