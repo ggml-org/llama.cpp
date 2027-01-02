@@ -1284,7 +1284,8 @@ struct vk_semaphore {
 
 struct vk_event {
     std::vector<vk::Event> events_free; // Events available for reuse
-    std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
+    // Fully submitted events. Reuse them after a synchronize, or when tl_semaphore reaches the stored value
+    std::vector<std::pair<vk::Event, uint64_t>> events_submitted;
     vk::Event event;
     bool has_event;
 
