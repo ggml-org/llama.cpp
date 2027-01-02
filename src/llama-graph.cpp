@@ -3770,6 +3770,23 @@ static void build_attn_scale_kv_inputs(
     }
 }
 
+void llm_graph_context::build_mtp_kv(llm_graph_input_attn_kv * inp, ggml_tensor * k, ggml_tensor * v, int il, bool scale_kv) const {
+    // Match the cache representation used by build_attn and Qwen4Exp's build_attn_qsa.
+    if (inp->self_k_rot[il]) {
+        k = llama_mul_mat_hadamard(ctx0, k, inp->self_k_rot[il]);
+    }
+    if (inp->self_v_rot[il]) {
+        v = llama_mul_mat_hadamard(ctx0, v, inp->self_v_rot[il]);
+    }
+    if (scale_kv) {
+        build_attn_scale_kv_inputs(ctx0, inp->mctx, k, v, il);
+    }
+
+    ggml_build_forward_expand(gf, v);
+    ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, k, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, v, inp->get_v_idxs(), il));
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,

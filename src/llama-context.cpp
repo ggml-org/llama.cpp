@@ -2396,9 +2396,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     auto & arena = get_gf_res_prev(graph_params(nullptr, ubatch, mctx, gtype, nullptr));
 
-    // full ubatches use the main scheduler. Backend samplers also stay on it so that only the last graph can
-    // be reused: build_sampling() replaces the sampler input tensors each time it builds a graph.
-    const bool on_main = !gf_res_scheds || !sampling.samplers.empty() || ubatch.n_tokens >= cparams.n_ubatch;
+    // Full ubatches and samplers with graph-specific inputs can only reuse the last graph.
+    const bool on_main = !gf_res_scheds || ubatch.n_tokens >= cparams.n_ubatch ||
+        std::any_of(sampling.samplers.begin(), sampling.samplers.end(), [](const auto & entry) {
+            return !llama_sampler_backend_can_reuse_graphs(entry.second);
+        });
 
     if (!on_main && !arena.sched) {
         // graph_max_nodes() is an upper bound that is much larger than most graphs, and each scheduler allocates host

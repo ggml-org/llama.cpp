@@ -1446,6 +1446,14 @@ struct llm_graph_context {
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
 
+    // The target supplies the hidden states for MTP catch-up. Only the cache writes are needed.
+    bool is_mtp_catch_up() const {
+        return cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && n_outputs == 0 &&
+               cparams.embeddings_nextn_masked && !cparams.training;
+    }
+
+    void build_mtp_kv(llm_graph_input_attn_kv * inp, ggml_tensor * k, ggml_tensor * v, int il, bool scale_kv = true) const;
+
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
             ggml_tensor * wo,

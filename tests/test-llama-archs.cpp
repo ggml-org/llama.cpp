@@ -1116,7 +1116,8 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, bool no_host = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, bool no_host = false,
+        bool load_mtp = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -1127,6 +1128,7 @@ static llama_model_ptr get_model(
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
     model_params.no_host = no_host;
+    model_params.load_mtp = load_mtp;
 
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
     llama_model_ptr model(gguf_ctx != nullptr ?
@@ -2526,6 +2528,150 @@ static int test_hy_v4_flash_dfly(
     return n_failed == 0 ? 0 : 1;
 }
 
+// After each decode of the target the MTP context decodes the accepted tokens without outputs, only to fill its caches,
+// and the graph stops at the cache writes. An output for the last token forces the full graph. Both have to leave the
+// same caches, so the hidden states of the drafts that follow have to match.
+static int test_mtp_catch_up(
+        const llm_arch arch, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const uint32_t n_vocab  = 128;
+    const int32_t  n_seq    = 2;
+    const int32_t  n_accept = 4;
+    const int32_t  n_draft  = 2;
+    const int32_t  n_steps  = 70; // more than 256 tokens per sequence, where the number of k-pools is padded further
+
+    // two trunk layers and the MTP layer
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch), 3);
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_NEXTN_PREDICT_LAYERS).c_str(), 1);
+    // with a small top-k the pooled keys decide which rows a draft attends to
+    gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 16);
+
+    const std::vector<llama_token> tokens = get_tokens(n_steps*n_accept + n_draft, n_vocab, seed);
+
+    auto run = [&](llama_model * model, bool full, int32_t & n_reused) {
+        std::vector<llama_sampler_ptr> samplers; // freed after the context
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+        ctx_params.n_ctx           = 512*n_seq;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_seq_max       = n_seq;
+
+        llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        // the sampler of the MTP drafts: its graphs have no inputs, so they can be reused after a catch-up
+        for (llama_seq_id seq_id = 0; seq_id < n_seq; seq_id++) {
+            samplers.emplace_back(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+            llama_sampler_chain_add(samplers.back().get(), llama_sampler_init_top_k(10));
+            llama_set_sampler(lctx.get(), seq_id, samplers.back().get());
+        }
+        llama_set_embeddings_nextn(lctx.get(), true, /*masked*/ true);
+
+        const size_t n_embd_h = llama_model_n_embd_nextn(model);
+        std::mt19937 gen(seed);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        std::vector<float> h(tokens.size()*n_embd_h);
+        for (float & v : h) {
+            v = dist(gen);
+        }
+
+        common_batch batch(lctx.get());
+        auto add = [&](llama_pos pos, llama_seq_id seq_id, bool output) {
+            const llama_token token = (tokens[pos] + seq_id) % n_vocab;
+            const int32_t idx = batch.add(token, pos, seq_id, output);
+            GGML_ASSERT(batch.set_embd_state(idx, { h.data() + pos*n_embd_h, 1, n_embd_h }));
+        };
+        auto decode = [&]() {
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error("failed to decode batch");
+            }
+        };
+
+        std::vector<float> res;
+        for (llama_pos n_past = 0; n_past < n_steps*n_accept;) {
+            batch.clear();
+            for (llama_seq_id seq_id = 0; seq_id < n_seq; seq_id++) {
+                for (int32_t i = 0; i < n_accept; i++) {
+                    add(n_past + i, seq_id, full && i == n_accept - 1);
+                }
+            }
+            decode();
+            n_past += n_accept;
+
+            for (int32_t i = 0; i < n_draft; i++) {
+                batch.clear();
+                for (llama_seq_id seq_id = 0; seq_id < n_seq; seq_id++) {
+                    add(n_past + i, seq_id, true);
+                }
+                decode();
+                for (int32_t j = 0; j < n_seq; j++) {
+                    const float * h_draft = llama_get_embeddings_nextn_ith(lctx.get(), j);
+                    GGML_ASSERT(h_draft != nullptr);
+                    res.insert(res.end(), h_draft, h_draft + n_embd_h);
+                }
+            }
+            // the next catch-up decodes these positions again
+            for (llama_seq_id seq_id = 0; seq_id < n_seq; seq_id++) {
+                if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), seq_id, n_past, -1)) {
+                    throw std::runtime_error("failed to remove the drafts");
+                }
+            }
+        }
+        n_reused = llama_perf_context(lctx.get()).n_reused;
+        return res;
+    };
+
+    size_t n_failed = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (target_backend != nullptr && strcmp(target_backend, ggml_backend_dev_name(dev)) != 0) {
+            continue;
+        }
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { dev }, LLAMA_SPLIT_MODE_LAYER,
+                nullptr, false, false, /*load_mtp*/ true);
+
+        int32_t n_reused_full = 0;
+        int32_t n_reused      = 0;
+        const std::vector<float> ref = run(model.get(), true,  n_reused_full);
+        const std::vector<float> res = run(model.get(), false, n_reused);
+
+        const double err = nmse(ref, res);
+        // the attention of the fixture is almost uniform: wrong keys change the result only a little, so the limit is tight
+        // a catch-up and the drafts have graphs of their own, so more than half of the decodes reuse one
+        const bool ok = err <= 1e-10 && n_reused > n_steps*(1 + n_draft)/2;
+        LOG("MTP catch-up: %s, %s: %s (NMSE vs. full graph %.2e, %d of %d graphs reused)\n", llama_arch_name(arch),
+                ggml_backend_dev_name(dev), ok ? "OK" : "FAIL", err, n_reused, n_steps*(1 + n_draft));
+        n_failed += !ok;
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2668,6 +2814,11 @@ int main(int argc, char ** argv) {
         int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
             ret = test_llama4_rope_pattern(seed, stdev, verbosity);
+        }
+        for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP }) {
+            if (ret == 0 && arch_matches(arch_filter, arch) && arch_supported(arch)) {
+                ret = test_mtp_catch_up(arch, seed, stdev, verbosity, target_backend);
+            }
         }
         for (const bool v2 : { false, true }) {
             for (const bool h_all : { false, true }) {

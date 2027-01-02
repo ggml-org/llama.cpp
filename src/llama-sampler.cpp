@@ -477,17 +477,6 @@ static bool llama_sampler_empty_backend_init(
     return true;
 }
 
-static void llama_sampler_empty_backend_accept(
-        struct llama_sampler * smpl,
-        ggml_context * ctx,
-        ggml_cgraph * gf,
-        struct ggml_tensor * selected_token) {
-    GGML_UNUSED(smpl);
-    GGML_UNUSED(ctx);
-    GGML_UNUSED(gf);
-    GGML_UNUSED(selected_token);
-}
-
 static void llama_sampler_empty_backend_apply(
           struct llama_sampler      * smpl,
           struct ggml_context       * ctx,
@@ -499,10 +488,6 @@ static void llama_sampler_empty_backend_apply(
     GGML_UNUSED(data);
 }
 
-static void llama_sampler_empty_backend_set_input(struct llama_sampler * smpl) {
-    GGML_UNUSED(smpl);
-}
-
 static struct llama_sampler_i llama_sampler_empty_i = {
     /* .name              = */ llama_sampler_empty_name,
     /* .accept            = */ llama_sampler_empty_accept,
@@ -511,9 +496,9 @@ static struct llama_sampler_i llama_sampler_empty_i = {
     /* .clone             = */ llama_sampler_empty_clone,
     /* .free              = */ llama_sampler_empty_free,
     /* .backend_init      = */ llama_sampler_empty_backend_init,
-    /* .backend_accept    = */ llama_sampler_empty_backend_accept,
+    /* .backend_accept    = */ nullptr,
     /* .backend_apply     = */ llama_sampler_empty_backend_apply,
-    /* .backend_set_input = */ llama_sampler_empty_backend_set_input,
+    /* .backend_set_input = */ nullptr,
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ nullptr,
 };
@@ -882,6 +867,23 @@ struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_param
             /* .n_sample             = */ 0,
         }
     );
+}
+
+bool llama_sampler_backend_can_reuse_graphs(const llama_sampler * sampler) {
+    GGML_ASSERT(sampler->iface == &llama_sampler_chain_i);
+    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+
+    // Only the backend prefix builds graph nodes. Samplers with inputs keep pointers into the last graph built.
+    for (const auto & entry : chain->samplers) {
+        if (!entry.is_backend) {
+            break;
+        }
+        const auto * iface = entry.ptr->iface;
+        if (iface->backend_set_input || iface->backend_reset || iface->backend_accept) {
+            return false;
+        }
+    }
+    return true;
 }
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {
