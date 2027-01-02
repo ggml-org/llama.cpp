@@ -28,14 +28,11 @@ def quant_shape_from_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizati
 # This is faster than np.vectorize and np.apply_along_axis because it works on more than one row at a time
 def _apply_over_grouped_rows(func: Callable[[np.ndarray], np.ndarray], arr: np.ndarray, otype: DTypeLike, oshape: tuple[int, ...]) -> np.ndarray:
     rows = arr.reshape((-1, arr.shape[-1]))
-    assert len(rows.shape)
-    osize = 1
-    for dim in oshape:
-        osize *= dim
-    out = np.empty(shape=osize, dtype=otype)
-    # compute over groups of 16 rows (arbitrary, but seems good for performance)
-    n_groups = (rows.shape[0] // 16) or 1
-    np.concatenate([func(group).ravel() for group in np.array_split(rows, n_groups)], axis=0, out=out)
+    out = np.empty((len(rows), oshape[-1]), dtype=otype)
+    # Avoid retaining a second copy of the output until all groups are ready.
+    group_size = 16
+    for start in range(0, len(rows) or 1, group_size):
+        out[start:start + group_size] = func(rows[start:start + group_size])
     return out.reshape(oshape)
 
 
