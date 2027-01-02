@@ -514,6 +514,30 @@ describe('agentic flow', () => {
 		expect(agenticStore.consumePendingSteeringMessage(CONV_ID)).toMatchObject({ content: 'wait' });
 	});
 
+	it('gives the turn after a continue at the turn limit its own message', async () => {
+		mockTools(ToolSource.BROWSER, BuiltInTool.BROWSER_GET_DATETIME);
+		vi.spyOn(agenticStore, 'getConfig').mockReturnValue({ enabled: true, maxTurns: 2 });
+
+		const callTool: Turn = (options) =>
+			options.onToolCallChunk?.(toolCalls(BuiltInTool.BROWSER_GET_DATETIME));
+		const requests = mockTurns(callTool, callTool, (options) => options.onChunk?.('done'));
+		const { callbacks, names } = recorder();
+		const flow = runFlow(callbacks);
+
+		await vi.waitFor(() => expect(agenticStore.getPendingContinueRequest(CONV_ID)).toBe(true));
+		agenticStore.resolveContinue(CONV_ID, true);
+
+		expect(await flow).toEqual({ handled: true });
+		expect(requests).toHaveLength(3);
+		// the caller made the first turn's message, each later turn needs its own
+		expect(names().filter((name) => String(name).endsWith('Message'))).toEqual([
+			'createToolResultMessage',
+			'createAssistantMessage',
+			'createToolResultMessage',
+			'createAssistantMessage'
+		]);
+	});
+
 	it('keeps the partial turn and reports the error when the stream fails', async () => {
 		mockTools(ToolSource.BROWSER, BuiltInTool.BROWSER_GET_DATETIME);
 		mockTurns((options) => {
