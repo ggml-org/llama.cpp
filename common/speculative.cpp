@@ -209,6 +209,9 @@ struct common_speculative_impl {
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
     virtual bool process(const common_batch & batch) = 0;
+    virtual bool process_rows(llama_seq_id /*seq_id*/, const std::vector<int32_t> & /*rows*/, const std::vector<llama_pos> & /*positions*/) {
+        return true;
+    }
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -1297,10 +1300,7 @@ public:
             }
         }
 
-        auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
-
-        const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
@@ -1331,29 +1331,45 @@ public:
                     }
                 }
             }
-            for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
-                const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+            std::vector<int32_t>   rows;
+            std::vector<llama_pos> positions;
+            rows.reserve(n_rows - start_offset);
+            positions.reserve(n_rows - start_offset);
+            for (int32_t i = start_offset; i < n_rows; ++i) {
+                const int32_t row = i_batch_beg[seq_id] + i;
+                rows.push_back(row);
+                positions.push_back(batch_in.tokens[row].pos[0]);
+            }
+            if (!process_rows(seq_id, rows, positions)) {
+                return false;
+            }
+        }
 
-                if (use_dev_features) {
-                    // the features are the target batch rows in the target's device buffer
-                    batch_inject.clear();
-                    for (int32_t i = 0; i < n_chunk; ++i) {
-                        const int32_t   row        = i_batch_beg[seq_id] + offset + i;
-                        const llama_pos p          = batch_in.tokens[row].pos[0];
-                        const llama_pos pos_arr[4] = { p, p, p, 0 };
-                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
-                    }
+        return true;
+    }
 
-                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
-                    if (rc != 0) {
-                        LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                                __func__, rc, (int) n_chunk, (int) offset);
-                        return false;
-                    }
-                    store_context_features(seq_id, n_chunk);
-                    continue;
+    bool process_rows(llama_seq_id seq_id, const std::vector<int32_t> & rows, const std::vector<llama_pos> & positions) override {
+        GGML_ASSERT(rows.size() == positions.size());
+        if (rows.empty() || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return true;
+        }
+
+        auto * ctx_tgt = this->params.ctx_tgt;
+        auto * ctx_dft = this->params.ctx_dft;
+        const int32_t n_rows   = (int32_t) rows.size();
+        const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+
+        for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+            const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+
+            if (use_dev_features) {
+                batch_inject.clear();
+                for (int32_t i = 0; i < n_chunk; ++i) {
+                    const llama_pos p          = positions[offset + i];
+                    const llama_pos pos_arr[4] = { p, p, p, 0 };
+                    batch_inject.add_embd_row(rows[offset + i], pos_arr, seq_id, false);
                 }
-
+            } else {
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
@@ -1364,25 +1380,26 @@ public:
                     }
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                        const float * src = layer + (size_t) rows[offset + i] * n_embd_tgt;
                         std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                     }
                 }
 
                 batch_inject.clear();
                 for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                    const llama_pos p          = positions[offset + i];
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
-                if (rc != 0) {
-                    LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                            __func__, rc, (int) n_chunk, (int) offset);
-                    return false;
-                }
-                store_context_features(seq_id, n_chunk);
             }
+
+            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+            if (rc != 0) {
+                LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                        __func__, rc, (int) n_chunk, (int) offset);
+                return false;
+            }
+            store_context_features(seq_id, n_chunk);
         }
 
         return true;
@@ -1841,6 +1858,74 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dflash2_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+            }
+
+            if (dp.result_tree != nullptr && dp.tree_max_nodes > 0) {
+                // calibrated exact best-first tree search over the DFlash2 [S, K, K] lattice
+                auto & tree = *dp.result_tree;
+                tree.clear();
+
+                const int32_t n_depth = n_block_tokens - 1;
+                const int32_t top_k   = selector_top_k;
+                if (n_depth <= 0 || top_k <= 0) {
+                    continue;
+                }
+
+                const float tau_rank = 1.5f;
+
+                struct cand_node {
+                    float       cum_lp;
+                    int32_t     parent;
+                    int32_t     depth;
+                    int32_t     k_idx;
+                    llama_token tok;
+                };
+
+                std::vector<cand_node> frontier;
+                frontier.reserve((size_t) dp.tree_max_nodes * top_k);
+                std::vector<float> p_rank(top_k);
+
+                auto push_children = [&](int32_t par_node, int32_t d, int32_t prev_k, float par_lp) {
+                    const float * row = lattice + (size_t) (beg + 1 + d) * n_embd_dec;
+                    const float * sc  = row + top_k + (size_t) prev_k * top_k;
+                    const float   mx  = *std::max_element(sc, sc + top_k);
+
+                    float sm = 0.0f;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        p_rank[k] = std::exp((sc[k] - mx) / tau_rank);
+                        sm       += p_rank[k];
+                    }
+                    if (sm <= 0.0f) {
+                        return;
+                    }
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        const float pr = p_rank[k] / sm;
+                        frontier.push_back({ par_lp + std::log(std::max(1e-12f, pr)), par_node, d, k, (llama_token) row[k] });
+                    }
+                };
+
+                push_children(-1, 0, 0, 0.0f);
+
+                while ((int32_t) tree.size() < dp.tree_max_nodes && !frontier.empty()) {
+                    auto best_it = std::max_element(frontier.begin(), frontier.end(),
+                            [](const cand_node & a, const cand_node & b) { return a.cum_lp < b.cum_lp; });
+                    const cand_node best = *best_it;
+                    *best_it = frontier.back();
+                    frontier.pop_back();
+
+                    const int32_t u = (int32_t) tree.size();
+                    tree.push_back({ best.tok, best.parent, best.depth });
+
+                    if (best.depth + 1 < n_depth) {
+                        push_children(u, best.depth + 1, best.k_idx, best.cum_lp);
+                    }
+                }
+
+                if (!tree.empty()) {
+                    // signal non-empty draft to common_speculative_draft()
+                    result.push_back(tree[0].token);
+                }
+                continue;
             }
 
             std::vector<float>   probs;
@@ -3703,6 +3788,24 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 
     for (auto & impl : spec->impls) {
         result = result && impl->process(batch);
+    }
+
+    return result;
+}
+
+bool common_speculative_process_rows(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        const std::vector<int32_t> & rows,
+        const std::vector<llama_pos> & positions) {
+    bool result = true;
+
+    if (spec == nullptr) {
+        return result;
+    }
+
+    for (auto & impl : spec->impls) {
+        result = result && impl->process_rows(seq_id, rows, positions);
     }
 
     return result;

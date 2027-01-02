@@ -1543,10 +1543,13 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
 
     for (uint32_t s = 0; s < n_slices; ++s) {
-        // a cell shared by several sequences of the slice is counted once per sequence, an upper bound is enough
         uint32_t n = 0;
-        for (const llama_seq_id seq_id : slices[s].seq_ids) {
-            n += slices[s].p_min < 0 ? cells.seq_n_cells(seq_id) : cells.seq_n_cells(seq_id, slices[s].p_min);
+        if (slices[s].seq_ids.size() == 1) {
+            const llama_seq_id seq_id = slices[s].seq_ids.front();
+            n = slices[s].p_min < 0 ? cells.seq_n_cells(seq_id) : cells.seq_n_cells(seq_id, slices[s].p_min);
+        } else {
+            // count the union so shared prefix cells are not counted once per sequence
+            n = cells.seq_n_cells_union(slices[s].seq_ids, slices[s].p_min);
         }
 
         n_max = std::max(n_max, std::min(n, cells.used_max_p1()));

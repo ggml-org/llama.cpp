@@ -48,6 +48,11 @@ int main() {
              2,  4,  5, 70, 71,
         };
         GGML_ASSERT(rows == expected);
+
+        GGML_ASSERT(cells.seq_n_cells_union({ 0, 1 }, -1) == 5);
+        GGML_ASSERT(cells.seq_n_cells_union({ 0, 1 }, 11) == 3);
+        GGML_ASSERT(cells.seq_n_cells_union({ 0, 1 }, 12) == 2);
+        GGML_ASSERT(cells.seq_n_cells_union({ 2 }, -1)    == 0);
     }
 
     llama_backend_init();

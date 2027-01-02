@@ -452,6 +452,38 @@ public:
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }
 
+    // number of distinct cells that contain any sequence in seq_ids (optionally at pos >= p_min)
+    uint32_t seq_n_cells_union(const std::vector<llama_seq_id> & seq_ids, llama_pos p_min = -1) const {
+        const uint32_t n_words = (used_max_p1() + 63)/64;
+        uint32_t count = 0;
+
+        for (uint32_t w = 0; w < n_words; ++w) {
+            uint64_t word = 0;
+            for (const llama_seq_id seq_id : seq_ids) {
+                assert(seq_id >= 0);
+                assert(seq_id < LLAMA_MAX_SEQ);
+
+                const auto & bits = seq_bits[seq_id];
+                if (w < bits.size()) {
+                    word |= bits[w];
+                }
+            }
+
+            if (p_min < 0) {
+                count += (uint32_t) std::bitset<64>(word).count();
+            } else {
+                for (uint64_t b = word; b != 0; b &= b - 1) {
+                    const int32_t i = 64*w + ctz64(b);
+                    if (pos[i] >= p_min) {
+                        ++count;
+                    }
+                }
+            }
+        }
+
+        return count;
+    }
+
     // list cells in position order for a single sequence, in cell order for a union of sequences
     // one list of max `n_per_seq` for each slice, padded with -1
     // the cells of slice s at a position below slices[s].p_min are skipped

@@ -353,6 +353,8 @@ struct common_params_speculative_draft {
     bool n_max_explicit = false; // set by --spec-draft-n-max, draft-dfly drafts 5 tokens otherwise
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
+    int32_t tree_max_nodes = 0; // maximum number of nodes in a speculative draft tree (0 = disabled)
+
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 

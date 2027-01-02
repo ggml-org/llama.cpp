@@ -30,10 +30,16 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    int32_t tree_nodes = params.speculative.draft.tree_max_nodes;
+
     const auto output_limits = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
-    params.n_outputs_max = output_limits.total;
-    params.n_outputs_max_per_seq = output_limits.per_seq;
+    params.n_outputs_max         = std::max(output_limits.total,   tree_nodes > 0 ? tree_nodes + 1 : 0);
+    params.n_outputs_max_per_seq = std::max(output_limits.per_seq, tree_nodes > 0 ? tree_nodes + 1 : 0);
+    if (tree_nodes > 0) {
+        params.n_parallel = std::max(params.n_parallel, std::min(32, tree_nodes + 1));
+        params.kv_unified = true;
+    }
 
     // init llama.cpp
     llama_backend_init();
@@ -74,6 +80,11 @@ int main(int argc, char ** argv) {
 
     if (use_ckpt_tgt) {
         LOG_INF("speculative decoding will use checkpoints (context does not support partial sequence removal)\n");
+    }
+
+    if (tree_nodes > 0 && (use_ckpt_tgt || llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt))) {
+        LOG_WRN("%s: disabling tree verification (target model does not support multi-sequence tree batches)\n", __func__);
+        tree_nodes = 0;
     }
 
     // Tokenize the prompt
@@ -160,6 +171,9 @@ int main(int argc, char ** argv) {
     common_batch batch_tgt(ctx_tgt);
 
     llama_tokens draft;
+    std::vector<common_speculative_tree_node> draft_tree;
+    bool tree_seqs_inited = false;
+    const int32_t max_tree_seqs = std::min((int32_t) params.n_parallel, 32);
 
     common_prompt_checkpoint ckpt;
 
@@ -193,15 +207,169 @@ int main(int argc, char ** argv) {
             n_draft_max = std::max(n_draft_max, 0);
 
             // generate a new draft
-            common_speculative_get_draft_params(spec, seq_id) = {
-                /* .drafting   = */ true,
-                /* .n_max      = */ n_draft_max,
-                /* .pos0       = */ n_past,
-                /* .id_last    = */ id_last,
-                /* .prompt     = */ &prompt_tgt,
-                /* .result     = */ &draft, // output
-            };
+            draft_tree.clear();
+            auto & dp = common_speculative_get_draft_params(spec, seq_id);
+            dp = {};
+            dp.drafting       = true;
+            dp.n_max          = n_draft_max;
+            dp.pos0           = n_past;
+            dp.id_last        = id_last;
+            dp.prompt         = &prompt_tgt;
+            dp.result         = &draft;
+            dp.temp           = params.sampling.temp;
+            dp.seed           = params.sampling.seed;
+            dp.result_tree    = tree_nodes > 0 ? &draft_tree : nullptr;
+            dp.tree_max_nodes = std::min(tree_nodes, n_draft_max);
             common_speculative_draft(spec);
+
+            // prefix-shared tree verification using multi-seq_id attention masks
+            if (tree_nodes > 0 && !draft_tree.empty()) {
+                const int32_t n_nodes = (int32_t) draft_tree.size();
+
+                // assign each leaf a distinct seq_id and propagate bottom-up to ancestors
+                std::vector<bool> has_child(n_nodes, false);
+                for (int32_t u = 0; u < n_nodes; ++u) {
+                    if (draft_tree[u].parent >= 0) {
+                        has_child[draft_tree[u].parent] = true;
+                    }
+                }
+
+                std::vector<std::vector<llama_seq_id>> sub_seqs(n_nodes);
+                int32_t n_leaves = 0;
+                for (int32_t u = 0; u < n_nodes; ++u) {
+                    if (!has_child[u]) {
+                        sub_seqs[u].push_back((llama_seq_id) n_leaves++);
+                    }
+                }
+
+                if (n_leaves > max_tree_seqs) {
+                    LOG_WRN("%s: tree has %d leaves (max %d), falling back to linear verification\n",
+                            __func__, n_leaves, max_tree_seqs);
+                    if (tree_seqs_inited) {
+                        auto * mem_tgt = llama_get_memory(ctx_tgt);
+                        for (int32_t s = 1; s < max_tree_seqs; ++s) {
+                            llama_memory_seq_rm(mem_tgt, (llama_seq_id) s, -1, -1);
+                        }
+                        tree_seqs_inited = false;
+                    }
+                    draft_tree.clear();
+                } else {
+                    for (int32_t u = n_nodes - 1; u >= 0; --u) {
+                        const int32_t p = draft_tree[u].parent;
+                        if (p >= 0) {
+                            sub_seqs[p].insert(sub_seqs[p].end(), sub_seqs[u].begin(), sub_seqs[u].end());
+                        }
+                    }
+
+                    // attach persistent tree seq_ids once after prefill so each step only compacts [n_past, -1)
+                    auto * mem_tgt = llama_get_memory(ctx_tgt);
+                    if (!tree_seqs_inited) {
+                        for (int32_t s = 1; s < max_tree_seqs; ++s) {
+                            llama_memory_seq_cp(mem_tgt, 0, (llama_seq_id) s, -1, -1);
+                        }
+                        tree_seqs_inited = true;
+                    }
+
+                    batch_tgt.clear();
+                    batch_tgt.add(id_last, n_past, 0, true);
+                    for (int32_t s = 1; s < n_leaves; ++s) {
+                        batch_tgt.add_seq(0, (llama_seq_id) s);
+                    }
+                    for (int32_t u = 0; u < n_nodes; ++u) {
+                        batch_tgt.add(draft_tree[u].token, n_past + 1 + draft_tree[u].depth, sub_seqs[u][0], true);
+                        for (size_t j = 1; j < sub_seqs[u].size(); ++j) {
+                            batch_tgt.add_seq(1 + u, sub_seqs[u][j]);
+                        }
+                    }
+
+                    if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0) {
+                        LOG_ERR("%s: llama_process(tree) failed\n", __func__);
+                        break;
+                    }
+
+                    // target-first exact matching: unbiased for any sampler chain since the tree is deterministic
+                    std::vector<int32_t>     acc_rows = { 0 };
+                    std::vector<llama_pos>   acc_pos  = { n_past };
+                    std::vector<llama_token> ids;
+                    int32_t cur = 0; // batch index (0 = anchor, 1+u = node u)
+
+                    while (true) {
+                        const llama_token id_tgt = common_sampler_sample(smpl.get(), ctx_tgt, cur);
+                        common_sampler_accept(smpl.get(), id_tgt, true);
+
+                        int32_t hit = -1;
+                        for (int32_t u = 0; u < n_nodes; ++u) {
+                            if (draft_tree[u].parent == cur - 1 && draft_tree[u].token == id_tgt) {
+                                hit = u;
+                                break;
+                            }
+                        }
+
+                        ids.push_back(id_tgt);
+                        if (hit < 0 || (int32_t) ids.size() > n_draft_max) {
+                            break;
+                        }
+                        cur = 1 + hit;
+                        acc_rows.push_back(cur);
+                        acc_pos.push_back(n_past + (int32_t) acc_rows.size() - 1);
+                    }
+
+                    // clear draft noise-block cells and inject only the accepted target rows
+                    if (ctx_dft) {
+                        if (use_ckpt_dft) {
+                            GGML_ASSERT(ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                        }
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n_past, -1);
+                    }
+                    if (!common_speculative_process_rows(spec, seq_id, acc_rows, acc_pos)) {
+                        LOG_ERR("%s: common_speculative_process_rows failed (n_acc=%zu, n_past=%d)\n",
+                                __func__, acc_rows.size(), n_past);
+                        break;
+                    }
+
+                    // compact only the newly added [n_past, -1) tree cells
+                    const int32_t      n_acc   = (int32_t) ids.size() - 1;
+                    const llama_seq_id win_seq = (cur == 0) ? 0 : sub_seqs[cur - 1][0];
+                    for (int32_t s = 0; s < n_leaves; ++s) {
+                        if (s != win_seq) {
+                            llama_memory_seq_rm(mem_tgt, (llama_seq_id) s, n_past, -1);
+                        }
+                    }
+                    llama_memory_seq_rm(mem_tgt, win_seq, n_past + n_acc + 1, -1);
+                    for (int32_t s = 0; s < max_tree_seqs; ++s) {
+                        if (s != win_seq) {
+                            llama_memory_seq_cp(mem_tgt, win_seq, (llama_seq_id) s, n_past, n_past + n_acc + 1);
+                        }
+                    }
+
+                    common_speculative_accept(spec, seq_id, n_acc);
+                    n_past    += n_acc + 1;
+                    n_drafted += n_nodes;
+                    n_accept  += n_acc;
+                    n_predict += (int32_t) ids.size();
+
+                    for (size_t i = 0; i < ids.size(); ++i) {
+                        prompt_tgt.push_back(id_last);
+                        id_last = ids[i];
+                        if (llama_vocab_is_eog(vocab, id_last)) {
+                            has_eos = true;
+                            break;
+                        }
+                        const std::string token_str = common_token_to_piece(ctx_tgt, id_last);
+                        if (params.use_color && i + 1 < ids.size()) {
+                            LOG("\u001b[%dm%s\u001b[37m", (36 - 0 % 6), token_str.c_str());
+                        } else {
+                            LOG("%s", token_str.c_str());
+                        }
+                    }
+
+                    draft.clear();
+                    if ((params.n_predict >= 0 && n_predict > params.n_predict) || has_eos) {
+                        break;
+                    }
+                    continue;
+                }
+            }
 
             // save a checkpoint of the target context before evaluating the draft
             // this allows us to restore the state if partial draft acceptance occurs
