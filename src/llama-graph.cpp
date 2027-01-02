@@ -69,12 +69,25 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+static uint32_t attn_n_kv_rows(
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    if (!cparams.fused_kv_rows) {
+        return 0;
+    }
+    if (cparams.kv_unified) {
+        return mctx->get_n_kv_rows();
+    }
+    return ubatch.n_tokens == ubatch.n_seqs_unq && mctx->use_stream_rows() ? mctx->get_n_kv() : 0;
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = attn_n_kv_rows(mctx, ubatch, cparams);
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -111,7 +124,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = attn_n_kv_rows(mctx, ubatch, cparams);
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -3831,8 +3844,9 @@ ggml_tensor * llm_graph_context::build_attn(
         k = k_cur;
         v = v_cur;
     } else {
-        k = mctx_cur->get_k(ctx0, il);
-        v = mctx_cur->get_v(ctx0, il);
+        const bool flat = kv_rows && !cparams.kv_unified;
+        k = mctx_cur->get_k(ctx0, il, flat);
+        v = mctx_cur->get_v(ctx0, il, flat);
 
         if (top_k) {
             const int64_t n_top = top_k->ne[0];

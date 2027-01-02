@@ -448,6 +448,13 @@ llama_context::llama_context(
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
             cparams.auto_fkvr = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
                                 (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+            // Separate streams can use row lists to decode across gaps, subject to the cache and device checks below.
+            if (!cparams.kv_unified && cparams.n_seq_max >= 3 && cparams.n_ubatch >= 2 &&
+                    cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !params.ctx_other && cparams.causal_attn &&
+                    cparams.offload_kqv && cparams.kv_offload_dir.empty() && !cparams.moe_cache_size &&
+                    params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16) {
+                cparams.auto_fkvr = true;
+            }
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -840,19 +847,30 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         fa_auto_disabled = !cparams.flash_attn;
     }
 
-    // the fallback attends to the whole unified cache with a dense mask
+    // Fall back to a dense mask for a unified cache or separate ubatches for non-adjacent streams.
     if (cparams.auto_fkvr) {
-        cparams.fused_kv_rows = cparams.flash_attn;
+        const bool multi = !cparams.kv_unified && n_seqs > 1;
+        auto * kv = multi ? dynamic_cast<llama_kv_cache *>(memory.get()) : nullptr;
+
+        cparams.fused_kv_rows = cparams.flash_attn && (!multi || (kv && kv->can_use_stream_rows()));
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
-        if (cparams.fused_kv_rows && cparams.kv_unified) {
+        if (cparams.fused_kv_rows && (cparams.kv_unified || kv)) {
+            bool all_rows = false;
             for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
                 if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
-                    kv_rows_active = false;
+                    all_rows = false;
                     break;
                 }
                 if (node.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS) {
-                    kv_rows_active = true;
+                    all_rows = true;
                 }
+            }
+            if (cparams.kv_unified) {
+                // uses_kv_rows() reports row lists for the unified cache only.
+                kv_rows_active = all_rows;
+            } else {
+                cparams.fused_kv_rows = all_rows;
+                kv->set_stream_rows(all_rows);
             }
         }
         cparams.auto_fkvr = false;
@@ -1355,9 +1373,15 @@ void llama_context::sched_reserve() {
         n_splits_tg = n_splits_pp;
         n_nodes_tg  = n_nodes_pp;
     } else {
-        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
+        // The row lists of a decode graph with separate streams can need more space than the prompt graph.
+        const bool measure = model.no_alloc() && cparams.fused_kv_rows && !cparams.kv_unified && n_seqs > 1;
+        std::vector<size_t> tg_sizes(measure ? backend_ptrs.size() : 0);
+        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc(), measure ? tg_sizes.data() : nullptr);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute tg buffers");
+        }
+        for (size_t i = 0; i < tg_sizes.size(); ++i) {
+            backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], tg_sizes[i]);
         }
 
         n_splits_tg        = ggml_backend_sched_get_n_splits(sched.get());
@@ -5286,6 +5310,10 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     if (cparams.flash_attn) {
         LLAMA_LOG_INFO("%s: disabling flash attention, FLASH_ATTN_EXT has no backward pass\n", __func__);
         cparams.flash_attn = false;
+        if (!cparams.kv_unified && cparams.fused_kv_rows && cparams.n_seq_max > 1) {
+            cparams.fused_kv_rows = false;
+            static_cast<llama_kv_cache *>(memory.get())->set_stream_rows(false);
+        }
     }
 
     // training keeps F32 activations, set before the reserve below

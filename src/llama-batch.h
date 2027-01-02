@@ -209,6 +209,9 @@ public:
     uint32_t get_n_outputs() const;
     uint32_t get_n_used()    const;
 
+    // One text token per sequence, in increasing sequence id order.
+    bool is_ordered_decode() const;
+
     bool     has_spans()   const;
     uint32_t get_n_spans() const;
 
