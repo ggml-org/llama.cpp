@@ -1854,6 +1854,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
         }
     }
+    // decode over a unified F16 cache at head size 128, 4 to 32 query heads per K/V head
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 12000, 8192, 1, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 12000, 8192, 1, 4, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 5, 3000, 1040, 1, 3));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 12, 20000, 16384, 1, 2));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 1, 32, 12000, 8192, 1, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 3000, 1024, 1, 4));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 4, 3000, 1024, 1, 4, GGML_TYPE_F16, true));
     // QSA prefill: a few tokens per slice over their group's cells
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         for (int64_t nb : {2, 7, 8}) {
