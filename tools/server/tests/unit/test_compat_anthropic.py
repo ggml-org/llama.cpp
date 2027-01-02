@@ -925,6 +925,61 @@ def test_anthropic_output_config_effort():
     assert n_output_config == n_kwargs
 
 
+@pytest.mark.parametrize("extra", [
+    {},
+    {"output_config": {"effort": "high"}},
+    {"chat_template_kwargs": {"reasoning_effort": "high"}},
+    {"extra_params": {"chat_template_kwargs": {"preserve_thinking": True}}},
+])
+@pytest.mark.parametrize("reasoning", [None, "on"])
+def test_anthropic_thinking_disabled(extra, reasoning):
+    """thinking.type "disabled" must turn thinking off in the chat template, whatever the effort"""
+    global server
+    server.jinja = True
+    server.reasoning = reasoning
+    server.chat_template_file = '../../../models/templates/Qwen4-35B-A3B.jinja'
+    server.start()
+
+    def count_tokens(extra):
+        res = server.make_request("POST", "/v1/messages/count_tokens", data={
+            "model": "test",
+            "messages": [{"role": "user", "content": "Hello"}],
+            **extra,
+        })
+        assert res.status_code == 200, res.body
+        return res.body["input_tokens"]
+
+    n_off = count_tokens({"chat_template_kwargs": {"enable_thinking": False}})
+
+    assert count_tokens({}) != n_off
+    assert count_tokens({"thinking": {"type": "disabled"}, **extra}) == n_off
+    # an explicit kwarg still wins
+    n_on = count_tokens({"chat_template_kwargs": {"enable_thinking": True}})
+    assert count_tokens({"thinking": {"type": "disabled"}, "chat_template_kwargs": {"enable_thinking": True}}) == n_on
+
+
+def test_anthropic_thinking_disabled_without_switch():
+    """a template that cannot turn thinking off falls back to its default effort"""
+    global server
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/openai-gpt-oss-120b.jinja'
+    server.start()
+
+    def count_tokens(extra):
+        res = server.make_request("POST", "/v1/messages/count_tokens", data={
+            "model": "test",
+            "messages": [{"role": "user", "content": "Hello"}],
+            **extra,
+        })
+        assert res.status_code == 200, res.body
+        return res.body["input_tokens"]
+
+    low = {"output_config": {"effort": "low"}}
+
+    assert count_tokens(low) != count_tokens({})
+    assert count_tokens({"thinking": {"type": "disabled"}, **low}) == count_tokens({})
+
+
 def test_anthropic_metadata():
     """Test metadata parameter"""
     server.start()
