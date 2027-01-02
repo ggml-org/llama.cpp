@@ -41,6 +41,7 @@ typedef struct {
 // 8 threads cover one super block, one 32 element sub block each
 #define BLOCK_STRIDE (N_SIMDWIDTH/8)
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 1
 #ifdef INTEL_GPU
 REQD_SUBGROUP_SIZE_16
 #elif defined (ADRENO_GPU)
@@ -144,6 +145,7 @@ kernel void kernel_mul_mv_iq3_s_f32(
         }
     }
 }
+#endif
 
 // ---- MUL_MAT_ID variant (generated from the dense kernel above) ----
 #ifdef cl_khr_subgroup_shuffle
@@ -172,6 +174,7 @@ inline float4 iqid_vals(uint gv, uint sgv, uint base) {
     return as_float4(as_uint4(convert_float4(as_uchar4(gv))) ^ sgn);
 }
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 2
 #ifdef INTEL_GPU
 REQD_SUBGROUP_SIZE_16
 #elif defined (ADRENO_GPU)
@@ -330,6 +333,7 @@ kernel void kernel_mul_mv_id_iq3_s_f32(
         }
     }
 }
+#endif
 
 // ---- MoE prefill GEMM (tiled, AoS weights) ----
 // One lane = one output row; the 32 activations of the K step are shared through local memory as
@@ -370,6 +374,7 @@ kernel void kernel_mul_mv_id_iq3_s_f32(
     acc.se += dot(a_reg.scdef, b_lm[lm_offset + 110]); acc.sf += dot(a_reg.scdef, b_lm[lm_offset + 111]); \
     c_reg += convert_float16(acc);
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 3
 kernel void kernel_gemm_moe_iq3_s_f32_aos(
         global char *                 src0,      // iq3_s expert weights, AoS, [n_expert][ne01] rows of nb01 bytes
         ulong                         offset0,
@@ -487,3 +492,4 @@ kernel void kernel_gemm_moe_iq3_s_f32_aos(
         write_imagef(dst, out_idx[0] + m, c_lo.s0);
     }
 }
+#endif

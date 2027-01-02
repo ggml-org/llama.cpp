@@ -19,6 +19,17 @@ std::string read_file(const std::string &path) {
     return text;
 }
 
+// the E031.38 compiler (642L) does not declare the cl_khr_integer_dot_product builtins it
+// advertises, and its qcom shuffles miscompute partial reductions
+bool ggml_cl_e031_38_workarounds = false;
+
+static const char * ggml_cl_idot_preamble = R"CLC(
+inline int ggml_idot_ss(uint a, uint b) { const char4 x = as_char4(a), y = as_char4(b); return x.s0*y.s0 + x.s1*y.s1 + x.s2*y.s2 + x.s3*y.s3; }
+inline int ggml_idot_su(uint a, uint b) { const char4 x = as_char4(a); const uchar4 y = as_uchar4(b); return x.s0*(int)y.s0 + x.s1*(int)y.s1 + x.s2*(int)y.s2 + x.s3*(int)y.s3; }
+#define dot_acc_sat_4x8packed_ss_int(a, b, c) add_sat((int)(c), ggml_idot_ss((uint)(a), (uint)(b)))
+#define dot_acc_sat_4x8packed_su_int(a, b, c) add_sat((int)(c), ggml_idot_su((uint)(a), (uint)(b)))
+)CLC";
+
 // fatal=false returns NULL on compile failure instead of aborting; used for
 // optional FA variants that may exhaust the Adreno compiler at large DK.
 // when the compiler returns CL_OUT_OF_HOST_MEMORY/CL_OUT_OF_RESOURCES (seen with DK>=256/512)
@@ -27,6 +38,21 @@ std::string read_file(const std::string &path) {
 static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue, cl_int *build_err = nullptr) {
     if (build_err) { *build_err = CL_SUCCESS; }
     if (tag) { GGML_LOG_INFO("ggml_opencl: compiling %s\n", tag); }
+    std::string compat_src;
+    if (ggml_cl_e031_38_workarounds) {
+        std::string pre;
+        if (strstr(program_buffer, "_4x8packed_")) {
+            pre += ggml_cl_idot_preamble;
+        }
+        // the reduce-scatter of the IQ GEMVs: take their non-shuffle path
+        if (strstr(program_buffer, "iqid_shx")) {
+            pre += "\n#undef cl_qcom_subgroup_shuffle\n";
+        }
+        if (!pre.empty()) {
+            compat_src = pre + program_buffer;
+            program_buffer = compat_src.c_str();
+        }
+    }
     cl_program p;
     char *program_log;
     size_t program_size;
