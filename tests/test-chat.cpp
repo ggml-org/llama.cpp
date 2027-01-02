@@ -3615,9 +3615,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_with_tool_calls("amount", R"({"orig": 1.5e10})"))
             .run();
 
-        // The argument grammar follows the shape of the parameter schema: keys in
-        // alphabetical order, optional keys skipped in place, nested objects and arrays
-        // shaped the same way, any other value accepted as written.
+        // The argument grammar follows the shape of the parameter schema: required keys in alphabetical order, optional keys at any position, nested objects and arrays shaped the same way, any other value accepted as written.
         common_chat_tool shape_tool{
             /* .name = */ "shape",
             /* .description = */ "Schema-shaped arguments",
@@ -3669,6 +3667,52 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ shape_tool })
             .expect(message_with_tool_calls("shape", R"({"edits":[],"headers":{"content-type":"text"},"path":"f"})"))
             .run();
+
+        // Optional keys out of order: before, between and after the required ones, and in a nested object
+        tst.test(
+                "<|tool_call>call:shape{mode:<|\"|>fast<|\"|>,edits:[],options:{},headers:{'content-type':<|\"|>text<|\"|>,<|\"|>accept:lang<|\"|>:<|\"|>en<|\"|>},path:<|\"|>f<|\"|>,count:3}<tool_call|>")
+            .tools({ shape_tool })
+            .expect(message_with_tool_calls("shape", R"({"mode":"fast","edits":[],"options":{},"headers":{"content-type":"text","accept:lang":"en"},"path":"f","count":3})"))
+            .run();
+
+        // An optional key that sorts before the required key written first
+        common_chat_tool search_tool{
+            /* .name = */ "search_files",
+            /* .description = */ "Search files",
+            /* .parameters = */ R"({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string"}
+                },
+                "required": ["pattern"]
+            })",
+        };
+
+        tst.test(
+                "<|tool_call>call:search_files{pattern:<|\"|>guard<|\"|>,path:<|\"|>/home<|\"|>}<tool_call|>")
+            .tools({ search_tool })
+            .expect(message_with_tool_calls("search_files", R"({"pattern":"guard","path":"/home"})"))
+            .run();
+
+        // The grammar still refuses a missing required key, required keys out of order and undeclared keys
+        {
+            auto tmpls = read_templates(tst.template_path());
+            common_chat_templates_inputs inputs;
+            inputs.messages              = { message_user };
+            inputs.tools                 = { shape_tool };
+            inputs.tool_choice           = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+            inputs.add_generation_prompt = true;
+            auto params  = common_chat_templates_apply(tmpls.get(), inputs);
+            auto accepts = [&](const std::string & args) {
+                auto grammar = build_grammar(params.grammar);
+                return match_string_detailed(fake_tokenize({}, params.generation_prompt + "<|tool_call>call:shape{" + args + "}<tool_call|>"), grammar.get()).success;
+            };
+            assert_equals(true,  accepts("count:3,edits:[],path:<|\"|>f<|\"|>"));
+            assert_equals(false, accepts("count:3,edits:[]"));
+            assert_equals(false, accepts("path:<|\"|>f<|\"|>,edits:[]"));
+            assert_equals(false, accepts("edits:[],path:<|\"|>f<|\"|>,other:1"));
+        }
 
         // Edge cases
         tst.test(
