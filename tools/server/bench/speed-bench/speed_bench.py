@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import statistics
 import sys
 import time
@@ -153,6 +154,27 @@ def parse_completion_response(data: dict[str, Any]) -> tuple[dict[str, Any], dic
     return usage, timings, finish_reason, content
 
 
+def aggregate_rate(turn_timings: list[dict[str, Any]], phase: str) -> float | None:
+    rate_key = f"{phase}_per_second"
+    if len(turn_timings) == 1:
+        rate = turn_timings[0].get(rate_key)
+        return float(rate) if isinstance(rate, (int, float)) else None
+
+    # Use the server rates to preserve its token counting rules.
+    weighted_rate = 0.0
+    total_ms = 0.0
+    for timings in turn_timings:
+        rate = timings.get(rate_key)
+        duration_ms = timings.get(f"{phase}_ms")
+        if not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate < 0:
+            continue
+        if not isinstance(duration_ms, (int, float)) or not math.isfinite(duration_ms) or duration_ms <= 0:
+            continue
+        weighted_rate += rate * duration_ms
+        total_ms += duration_ms
+    return weighted_rate / total_ms if total_ms else None
+
+
 def run_request(
     endpoint: str,
     model: str | None,
@@ -198,15 +220,15 @@ def run_one(
     draft_n_accepted = 0
     prompt_ms = 0.0
     predicted_ms = 0.0
-    prompt_per_second = None
-    predicted_per_second = None
     finish_reason: str | None = None
+    turn_timings = []
     try:
         for turn in selected_turns:
             messages.append({"role": "user", "content": turn})
             data, latency_s = run_request(endpoint, model, messages, osl, extra_inputs, timeout)
             total_latency_s += latency_s
             usage, timings, finish_reason, assistant_text = parse_completion_response(data)
+            turn_timings.append(timings)
 
             turn_prompt_tokens = int(usage.get("prompt_tokens") or timings.get("prompt_n") or 0)
             turn_completion_tokens_count = int(usage.get("completion_tokens") or timings.get("predicted_n") or 0)
@@ -218,19 +240,10 @@ def run_one(
             draft_n_accepted += int(timings.get("draft_n_accepted") or 0)
             prompt_ms += float(timings.get("prompt_ms") or 0)
             predicted_ms += float(timings.get("predicted_ms") or 0)
-            if len(selected_turns) == 1 and isinstance(timings.get("prompt_per_second"), (int, float)):
-                prompt_per_second = float(timings["prompt_per_second"])
-            if len(selected_turns) == 1 and isinstance(timings.get("predicted_per_second"), (int, float)):
-                predicted_per_second = float(timings["predicted_per_second"])
-
             messages.append({"role": "assistant", "content": assistant_text})
 
         if total_tokens == 0:
             total_tokens = prompt_tokens + completion_tokens
-        if len(selected_turns) > 1:
-            prompt_per_second = (prompt_tokens / (prompt_ms / 1000)) if prompt_ms > 0 else None
-            predicted_per_second = (completion_tokens / (predicted_ms / 1000)) if predicted_ms > 0 else None
-
         return RequestResult(
             id=sample.id,
             category=sample.category,
@@ -245,8 +258,8 @@ def run_one(
             draft_n_accepted=draft_n_accepted,
             prompt_ms=prompt_ms if prompt_ms > 0 else None,
             predicted_ms=predicted_ms if predicted_ms > 0 else None,
-            prompt_per_second=prompt_per_second,
-            predicted_per_second=predicted_per_second,
+            prompt_per_second=aggregate_rate(turn_timings, "prompt"),
+            predicted_per_second=aggregate_rate(turn_timings, "predicted"),
             error=None,
         )
     except Exception as exc:
