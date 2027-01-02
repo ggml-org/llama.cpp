@@ -1119,6 +1119,22 @@ typedef struct {
     uint64_t nb3;
 } ggml_metal_kargs_get_rows;
 
+// columns of a dst row written by one thread
+#define N_GET_ROWS_BACK_COLS 2
+
+typedef struct {
+    int32_t  ne00;
+    uint64_t nb01;
+    int32_t  ne10;
+    uint64_t nb10;
+    int32_t  ne1;
+    uint64_t nb1;
+    int32_t  np;
+    int32_t  nj;
+    int32_t  f16;
+    int32_t  step;
+} ggml_metal_kargs_get_rows_back;
+
 typedef struct {
     int32_t  nk0;
     int32_t  ne01;

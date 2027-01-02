@@ -590,6 +590,135 @@ kernel void kernel_get_rows_f8_e4m3(
     }
 }
 
+#define N_GET_ROWS_BACK_UNROLL 8
+
+// dst[c] = sum of column c of the listed grad rows, in list order, for N_GET_ROWS_BACK_COLS columns from c0
+template<typename T>
+static inline void get_rows_back_sum(device float * dst, device const char * src0, uint64_t nb01, device const int32_t * list, int32_t n, int32_t c0, int32_t ne00) {
+    float sum[N_GET_ROWS_BACK_COLS];
+    for (short k = 0; k < N_GET_ROWS_BACK_COLS; ++k) {
+        sum[k] = 0.0f;
+    }
+
+    // load a few rows ahead so that the loads overlap, the adds stay in order
+    // columns past the end repeat the last one
+    int32_t j = 0;
+    for (; j + N_GET_ROWS_BACK_UNROLL <= n; j += N_GET_ROWS_BACK_UNROLL) {
+        float v[N_GET_ROWS_BACK_UNROLL][N_GET_ROWS_BACK_COLS];
+        for (short u = 0; u < N_GET_ROWS_BACK_UNROLL; ++u) {
+            for (short k = 0; k < N_GET_ROWS_BACK_COLS; ++k) {
+                v[u][k] = (float) ((device const T *) (src0 + list[j + u]*nb01))[min(c0 + k, ne00 - 1)];
+            }
+        }
+        for (short u = 0; u < N_GET_ROWS_BACK_UNROLL; ++u) {
+            for (short k = 0; k < N_GET_ROWS_BACK_COLS; ++k) {
+                sum[k] += v[u][k];
+            }
+        }
+    }
+    for (; j < n; ++j) {
+        for (short k = 0; k < N_GET_ROWS_BACK_COLS; ++k) {
+            sum[k] += (float) ((device const T *) (src0 + list[j]*nb01))[min(c0 + k, ne00 - 1)];
+        }
+    }
+
+    for (short k = 0; k < N_GET_ROWS_BACK_COLS; ++k) {
+        dst[min(c0 + k, ne00 - 1)] = sum[k];
+    }
+}
+
+// stable counting sort of the grad rows by dst row, then one pass that writes every dst element once
+// the grad rows are split in np chunks of nj rows, so that the rank of a row is cheap to find
+// tmp holds: offs[np + 1][ne1], list[ne10], total
+// step 0: offs = 0
+// step 1: offs[p][r] = number of grad rows of chunk p for dst row r
+// step 2: offs[p][r] = list position of the first such row, offs[np][r] = end of the list of r
+// step 3: fill the lists
+// step 4: dst[r] = sum of the listed grad rows, added in the same order as the CPU backend
+kernel void kernel_get_rows_back(
+        constant ggml_metal_kargs_get_rows_back & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device       char * tmp,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    device int32_t    * offs  = (device int32_t *) tmp;
+    device int32_t    * list  = offs + (args.np + 1)*args.ne1;
+    device atomic_int * total = (device atomic_int *) (list + args.ne10);
+
+    const int32_t i = tgpig.x*ntg.x + tpitg.x;
+
+    switch (args.step) {
+        case 0:
+            if (i < args.np*args.ne1) {
+                offs[i] = 0;
+            } else if (i == args.np*args.ne1) {
+                atomic_store_explicit(total, 0, memory_order_relaxed);
+            }
+            break;
+        case 1:
+        case 3:
+            if (i < args.ne10) {
+                const int32_t r = *((device const int32_t *) (src1 + i*args.nb10));
+                if (r < 0 || r >= args.ne1) {
+                    break;
+                }
+
+                const int32_t p = i/args.nj;
+
+                if (args.step == 1) {
+                    atomic_fetch_add_explicit((device atomic_int *) offs + p*args.ne1 + r, 1, memory_order_relaxed);
+                    break;
+                }
+
+                // rank among the rows of the same chunk and dst row
+                int32_t pos = offs[p*args.ne1 + r];
+                for (int32_t j = p*args.nj; j < i; ++j) {
+                    pos += *((device const int32_t *) (src1 + j*args.nb10)) == r;
+                }
+
+                list[pos] = i;
+            }
+            break;
+        case 2:
+            if (i < args.ne1) {
+                int32_t n = 0;
+                for (int32_t p = 0; p < args.np; ++p) {
+                    n += offs[p*args.ne1 + i];
+                }
+
+                // the order of the lists in tmp does not matter, so no prefix sum over the dst rows is needed
+                int32_t pos = atomic_fetch_add_explicit(total, n, memory_order_relaxed);
+
+                for (int32_t p = 0; p < args.np; ++p) {
+                    const int32_t c = offs[p*args.ne1 + i];
+                    offs[p*args.ne1 + i] = pos;
+                    pos += c;
+                }
+                offs[args.np*args.ne1 + i] = pos;
+            }
+            break;
+        default:
+            if (i*N_GET_ROWS_BACK_COLS < args.ne00) {
+                const int32_t r = tgpig.y;
+
+                const int32_t j0 = offs[r];
+                const int32_t j1 = offs[args.np*args.ne1 + r];
+
+                device float * pdst = (device float *) (dst + r*args.nb1);
+
+                if (args.f16) {
+                    get_rows_back_sum<half> (pdst, src0, args.nb01, list + j0, j1 - j0, i*N_GET_ROWS_BACK_COLS, args.ne00);
+                } else {
+                    get_rows_back_sum<float>(pdst, src0, args.nb01, list + j0, j1 - j0, i*N_GET_ROWS_BACK_COLS, args.ne00);
+                }
+            }
+            break;
+    }
+}
+
 typedef decltype(kernel_get_rows_q<block_q4_0, 2, dequantize_q4_0>) get_rows_q_t;
 
 template [[host_name("kernel_get_rows_q1_0")]]    kernel get_rows_q_t kernel_get_rows_q<block_q1_0,    8, dequantize_q1_0>;
