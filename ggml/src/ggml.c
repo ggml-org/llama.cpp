@@ -5539,8 +5539,12 @@ struct ggml_tensor * ggml_arange(
         float                 stop,
         float                 step) {
     GGML_ASSERT(stop > start);
+    GGML_ASSERT(step > 0);
 
-    const int64_t steps = (int64_t) ceilf((stop - start) / step);
+    const float n_steps = ceilf((stop - start) / step);
+    GGML_ASSERT(n_steps < (float) INT64_MAX);
+
+    const int64_t steps = (int64_t) n_steps;
 
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, steps);
 
