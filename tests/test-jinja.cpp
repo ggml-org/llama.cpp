@@ -2772,6 +2772,56 @@ static void test_string_methods(testing & t) {
         "no"
     );
 
+    test_template(t, "string.startswith() with start",
+        "{{ 'abc'.startswith('a', 1) }},{{ 'abc'.startswith('b', 1) }},{{ 'abc'.startswith('b', -2) }},{{ 'abc'.startswith('a', -10) }},{{ 'abc'.startswith('b', none, 2) }},{{ 'abc'.startswith('a', none, 2) }},{{ 'abc'.startswith('b', true) }}",
+        json::object(),
+        "False,True,True,True,False,True,True"
+    );
+
+    test_template(t, "string.startswith() with start and end",
+        "{{ 'abc'.startswith('ab', 0, 1) }},{{ 'abc'.startswith('a', 0, 2) }},{{ 'abc'.startswith('a', 0, none) }},{{ 'abc'.startswith('', 3) }},{{ 'abc'.startswith('', 4) }},{{ 'abc'.startswith('', 2, 1) }},{{ 'abc'.startswith('abc', 0, 100) }}",
+        json::object(),
+        "False,True,True,True,False,False,True"
+    );
+
+    test_template(t, "string.endswith() with start and end",
+        "{{ 'abc'.endswith('b', 0, 2) }},{{ 'abc'.endswith('c', 0, 2) }},{{ 'abc'.endswith('bc', 1) }},{{ 'abc'.endswith('b', none, 2) }},{{ 'abc'.endswith('c', 1, none) }},{{ 'abc'.endswith('b', -2, -1) }},{{ 'abc'.endswith('', 1, 1) }},{{ 'abc'.endswith('', 0, 5) }},{{ 'abc'.endswith('', 4) }},{{ 'abc'.endswith('', 2, 1) }}",
+        json::object(),
+        "True,False,True,True,True,True,True,True,False,False"
+    );
+
+    test_template(t, "string.startswith() and endswith() with a tuple",
+        "{{ 'abc'.startswith(('x', 'a')) }},{{ 'abc'.startswith(('x', 'y')) }},{{ 'abc'.startswith(()) }},{{ 'abc'.startswith(('a',)) }},{{ 'abc'.startswith(('a', 1)) }},{{ 'abc'.startswith(('b', 'c'), 1, 2) }},{{ 'abc'.endswith(('c', 'z')) }},{{ 'abc'.endswith(('y', 'z')) }},{{ 'abc'.endswith(()) }},{{ 'abc'.endswith(('a', 'b'), 0, 2) }}",
+        json::object(),
+        "True,False,False,True,True,True,True,False,False,True"
+    );
+
+    test_template(t, "string.startswith() and endswith() multibyte start/end use codepoint offsets",
+        "{{ 'éa'.startswith('a', 1) }},{{ 'éa'.startswith('a', 2) }},{{ 'éa'.endswith('é', 0, 1) }}",
+        json::object(),
+        "True,False,True"
+    );
+
+    test_template_error(t, "string.startswith() rejects non-string tuple element",
+        "{{ 'abc'.startswith(('x', 1)) }}",
+        "startswith() tuple must only contain strings"
+    );
+
+    test_template_error(t, "string.startswith() rejects list prefix",
+        "{{ 'abc'.startswith(['a']) }}",
+        "startswith() first arg must be a string or a tuple of strings"
+    );
+
+    test_template_error(t, "string.startswith() rejects non-int start",
+        "{{ 'abc'.startswith('a', 1.5) }}",
+        "slice indices must be integers or None, got Float"
+    );
+
+    test_template_error(t, "string.endswith() rejects keyword argument",
+        "{{ 'abc'.endswith('c', start=0) }}",
+        "unexpected keyword argument 'start'"
+    );
+
     test_template(t, "string.split() with sep",
         "{{ s.split(',')|join('-') }}",
         {{"s", "a,b,c"}},

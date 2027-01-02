@@ -887,14 +887,78 @@ const func_builtins & value_float_t::get_builtins() const {
     return builtins;
 }
 
-static bool string_startswith(const std::string & str, const std::string & prefix) {
-    if (str.length() < prefix.length()) return false;
-    return str.compare(0, prefix.length(), prefix) == 0;
+// python slice semantics for the optional start/end arguments of startswith/endswith
+static bool string_slice_bounds(const func_args & args, const std::string & str, size_t & byte_start, size_t & byte_end) {
+    const std::optional<int64_t> raw_start = args.count() > 2 ? slice_arg_to_int(args.get_pos(2)) : std::nullopt;
+    const std::optional<int64_t> raw_end   = args.count() > 3 ? slice_arg_to_int(args.get_pos(3)) : std::nullopt;
+    if (is_ascii(str)) {
+        const int64_t n = (int64_t) str.size();
+        // start is not capped at len, unlike a slice start: 'abc'.startswith('', 4) is False
+        const int64_t start = adjust_slice_bound(raw_start, 0, n, 0, std::numeric_limits<int64_t>::max());
+        const int64_t end   = adjust_slice_bound(raw_end, n, n, 0, n);
+        if (end < start) {
+            return false;
+        }
+        byte_start = (size_t) start;
+        byte_end   = (size_t) end;
+        return true;
+    }
+    std::vector<size_t> offsets;
+    offsets.push_back(0);
+    for (size_t pos = 0; pos < str.size(); ) {
+        pos += utf8_char_size(str, pos);
+        offsets.push_back(pos);
+    }
+    const int64_t n = (int64_t) (offsets.size() - 1);
+    const int64_t start = adjust_slice_bound(raw_start, 0, n, 0, std::numeric_limits<int64_t>::max());
+    const int64_t end   = adjust_slice_bound(raw_end, n, n, 0, n);
+    if (end < start) {
+        return false;
+    }
+    byte_start = offsets[(size_t) start];
+    byte_end   = offsets[(size_t) end];
+    return true;
 }
 
-static bool string_endswith(const std::string & str, const std::string & suffix) {
-    if (str.length() < suffix.length()) return false;
-    return str.compare(str.length() - suffix.length(), suffix.length(), suffix) == 0;
+static bool string_startswith(const std::string & str, const std::string & prefix, size_t start, size_t end) {
+    if (prefix.length() > end - start) return false;
+    return str.compare(start, prefix.length(), prefix) == 0;
+}
+
+static bool string_endswith(const std::string & str, const std::string & suffix, size_t start, size_t end) {
+    if (suffix.length() > end - start) return false;
+    return str.compare(end - suffix.length(), suffix.length(), suffix) == 0;
+}
+
+static value string_affix_impl(const func_args & args, bool is_prefix) {
+    args.ensure_kwargs();
+    args.ensure_count(2, 4);
+    args.ensure_vals<value_string>();
+    std::string str = args.get_pos(0)->as_string().str();
+    size_t start = 0;
+    size_t end   = 0;
+    const bool valid_bounds = string_slice_bounds(args, str, start, end);
+    auto match = [&](const std::string & affix) {
+        return valid_bounds && (is_prefix
+            ? string_startswith(str, affix, start, end)
+            : string_endswith(str, affix, start, end));
+    };
+    value val_affix = args.get_pos(1);
+    if (is_val<value_string>(val_affix)) {
+        return mk_val<value_bool>(match(val_affix->as_string().str()));
+    }
+    if (is_val<value_tuple>(val_affix)) {
+        for (const auto & p : val_affix->as_array()) {
+            if (!is_val<value_string>(p)) {
+                throw raised_exception(args.func_name + "() tuple must only contain strings");
+            }
+            if (match(p->as_string().str())) {
+                return mk_val<value_bool>(true);
+            }
+        }
+        return mk_val<value_bool>(false);
+    }
+    throw raised_exception(args.func_name + "() first arg must be a string or a tuple of strings");
 }
 
 [[noreturn]] static value string_join_not_implemented(const func_args &) {
@@ -971,16 +1035,10 @@ const func_builtins & value_string_t::get_builtins() const {
             return mk_val<value_int>(utf8_length(str.str()));
         }},
         {"startswith", [](const func_args & args) -> value {
-            args.ensure_vals<value_string, value_string>();
-            std::string str = args.get_pos(0)->as_string().str();
-            std::string prefix = args.get_pos(1)->as_string().str();
-            return mk_val<value_bool>(string_startswith(str, prefix));
+            return string_affix_impl(args, true);
         }},
         {"endswith", [](const func_args & args) -> value {
-            args.ensure_vals<value_string, value_string>();
-            std::string str = args.get_pos(0)->as_string().str();
-            std::string suffix = args.get_pos(1)->as_string().str();
-            return mk_val<value_bool>(string_endswith(str, suffix));
+            return string_affix_impl(args, false);
         }},
         {"split", [](const func_args & args) -> value {
             args.ensure_count(1, 3);
