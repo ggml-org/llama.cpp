@@ -1493,6 +1493,9 @@ class GGUFWriter:
     def add_clean_spaces(self, value: bool) -> None:
         self.add_bool(Keys.Tokenizer.CLEAN_SPACES, value)
 
+    def add_space_join(self, value: bool) -> None:
+        self.add_bool(Keys.Tokenizer.SPACE_JOIN, value)
+
     def add_precompiled_charsmap(self, charsmap: bytes) -> None:
         self.add_array(Keys.Tokenizer.PRECOMPILED_CHARSMAP, charsmap)
 

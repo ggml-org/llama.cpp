@@ -178,6 +178,7 @@ struct llama_vocab {
     bool get_ignore_merges             () const;
     bool get_clean_spaces              () const;
     bool get_remove_extra_whitespaces  () const;
+    bool get_space_join                () const;
     bool get_escape_whitespaces        () const;
     bool get_treat_whitespace_as_suffix() const;
     enum llama_metaspace_prepend_scheme get_metaspace_prepend_scheme() const;

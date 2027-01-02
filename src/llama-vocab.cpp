@@ -2472,6 +2472,7 @@ struct llama_vocab::impl {
     bool ignore_merges              = false;
     bool clean_spaces               = false;  // clean_up_tokenization_spaces
     bool remove_extra_whitespaces   = false;
+    bool space_join                 = false;  // join rendered token pieces with a single space (HF-style detokenization)
     bool escape_whitespaces         = true;
     bool treat_whitespace_as_suffix = false;
 
@@ -3147,6 +3148,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         ml.get_key(LLM_KV_TOKENIZER_ADD_PREFIX,      add_space_prefix,         false);
         ml.get_key(LLM_KV_TOKENIZER_REMOVE_EXTRA_WS, remove_extra_whitespaces, false);
         ml.get_key(LLM_KV_TOKENIZER_CLEAN_SPACES,    clean_spaces,             false);
+        ml.get_key(LLM_KV_TOKENIZER_SPACE_JOIN,      space_join,               false);
     }
 
     const int token_idx = gguf_find_key(ctx, kv(LLM_KV_TOKENIZER_LIST).c_str());
@@ -4451,7 +4453,9 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
                     return _try_copy(token_text.data(), token_text.size());
                 }
                 if (attr & LLAMA_TOKEN_ATTR_NORMAL) {
-                    if (pre_type == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {
+                    // SOPRANO and space_join models store literal pieces and must skip llama_decode_text.
+                    // Byte-escaped BPE vocabularies (GPT-2, jina-v2-base-zh) store escaped pieces and need it.
+                    if (pre_type == LLAMA_VOCAB_PRE_TYPE_SOPRANO || space_join) {
                         return _try_copy(token_text.data(), token_text.size());
                     }
                     if (escape_whitespaces) {
@@ -4557,20 +4561,46 @@ int32_t llama_vocab::impl::detokenize(
     bool remove_first_space = (type == LLAMA_VOCAB_TYPE_BPE || type == LLAMA_VOCAB_TYPE_SPM) &&
         metaspace_prepend_scheme == LLAMA_METASPACE_PREPEND_SCHEME_FIRST;
 
+    // space_join: join rendered pieces with single spaces, like the reference tokenizer.
+    // Suppressed pieces (non-special control/unknown tokens, empty pieces) do not consume a separator.
+    // The sizing pass and the retry pass agree because the decision depends only on the token sequence.
+    bool rendered_any = false;
+
     for (int32_t i = 0; i < n_tokens; ++i) {
         GGML_ASSERT(avail >= 0);
+
+        // token_to_piece returns 0 for CONTROL/UNKNOWN tokens (unless unparsing) and negative only when a nonempty piece does not fit.
+        // So write the separator BEFORE the piece; once the piece is written it is too late.
+        const bool renders = unparse_special || !(token_get_attr(tokens[i]) & (LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_CONTROL));
+        const bool need_space = space_join && rendered_any && renders;
+
+        if (need_space) {
+            if (avail > 0) {
+                text[0] = ' ';
+                ++total;
+                ++text;
+                --avail;
+            } else {
+                ++total; // separator does not fit; count it for the retry
+            }
+        }
+
         int32_t n_chars = token_to_piece(tokens[i], text, avail, remove_space || remove_first_space, unparse_special);
         remove_space = false;
-        if (unparse_special || !(token_get_attr(tokens[i]) & (LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_CONTROL))) {
+        if (renders) {
             remove_first_space = false;
         }
         if (n_chars < 0) {
+            // the piece does not fit; account for its size so the retry writes everything.
+            // The separator was already accounted for above.
             avail = 0;
             total -= n_chars;
+            rendered_any = true;
         } else if (n_chars > 0) {
             avail -= n_chars;
             text  += n_chars;
             total += n_chars;
+            rendered_any = true;
         }
     }
 
@@ -4906,6 +4936,10 @@ bool llama_vocab::get_remove_extra_whitespaces() const {
     return pimpl->remove_extra_whitespaces;
 }
 
+bool llama_vocab::get_space_join() const {
+    return pimpl->space_join;
+}
+
 bool llama_vocab::get_escape_whitespaces() const {
     return pimpl->escape_whitespaces;
 }
@@ -5091,6 +5125,10 @@ llama_token llama_vocab_pad(const struct llama_vocab * vocab) {
 
 bool llama_vocab_get_add_bos(const struct llama_vocab * vocab) {
     return vocab->get_add_bos();
+}
+
+bool llama_vocab_get_space_join(const struct llama_vocab * vocab) {
+    return vocab->get_space_join();
 }
 
 bool llama_vocab_get_add_eos(const struct llama_vocab * vocab) {
