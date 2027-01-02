@@ -565,13 +565,10 @@ struct gdn_chunk_args {
     sycl::half *  Ph    = nullptr;  // P,  [bh][NC][C][C]
     sycl::half *  Kl    = nullptr;  // low part of the transposed decayed K, [bh][NC][S_v][C]
 
-    const float * qrow(int64_t seq, int64_t h, int64_t t) const {
-        return q + (seq / rq3) * sq3 + t * sq2 + (h % neqk1) * sq1;
-    }
-    const float * krow(int64_t seq, int64_t h, int64_t t) const {
-        return k + (seq / rq3) * sk3 + t * sk2 + (h % neqk1) * sk1;
-    }
-    const float * vrow(int64_t seq, int64_t h, int64_t t) const { return v + seq * sv3 + t * sv2 + h * sv1; }
+    // rows of one head, row t is at t * sq2, t * sk2 or t * sv2. Call once per work-group: the divisions are slow
+    const float * qhead(int64_t seq, int64_t h) const { return q + (seq / rq3) * sq3 + (h % neqk1) * sq1; }
+    const float * khead(int64_t seq, int64_t h) const { return k + (seq / rq3) * sk3 + (h % neqk1) * sk1; }
+    const float * vhead(int64_t seq, int64_t h) const { return v + seq * sv3 + h * sv1; }
     int64_t       gb(int64_t seq, int64_t h, int64_t t) const { return seq * sb3 + t * sb2 + h * sb1; }
 };
 
@@ -612,6 +609,9 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
     const int     col  = lid % S_v;
     const int     r_lo = (lid / S_v) * (C / parts);
     const int     r_hi = r_lo + C / parts;
+    const float * q0   = a.qhead(seq, h);
+    const float * k0   = a.khead(seq, h);
+    const float * v0   = a.vhead(seq, h);
     const int64_t bh   = seq * a.HS + hl;
     const int64_t base = bh * a.TP + c * C;
     float *       G    = sc;          // [C]
@@ -655,7 +655,7 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
 #pragma unroll
             for (int j = 0; j < GDN_LD; ++j) {
                 const int64_t t = c * C + r0 + j;
-                kv[j]           = t < a.n_tokens ? a.krow(seq, h, t)[col] : 0.0f;
+                kv[j]           = t < a.n_tokens ? k0[t * a.sk2 + col] : 0.0f;
             }
 #pragma unroll
             for (int j = 0; j < GDN_LD; ++j) {
@@ -674,7 +674,7 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
 #pragma unroll
                     for (int j = 0; j < GDN_LD; ++j) {
                         const int64_t t = c * C + r0 + j;
-                        qv[j]           = t < a.n_tokens ? a.qrow(seq, h, t)[col] : 0.0f;
+                        qv[j]           = t < a.n_tokens ? q0[t * a.sq2 + col] : 0.0f;
                     }
 #pragma unroll
                     for (int j = 0; j < GDN_LD; ++j) {
@@ -793,8 +793,8 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
             for (int j = 0; j < GDN_LD; ++j) {
                 const int64_t t = c * C + r0 + j;
                 const bool    in = t < a.n_tokens;
-                bv[j] = in ? a.vrow(seq, h, t)[col] : 0.0f;
-                bk[j] = in ? a.krow(seq, h, t)[col] : 0.0f;
+                bv[j] = in ? v0[t * a.sv2 + col] : 0.0f;
+                bk[j] = in ? k0[t * a.sk2 + col] : 0.0f;
             }
 #pragma unroll
             for (int j = 0; j < GDN_LD; ++j) {
@@ -847,8 +847,8 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
             for (int j = 0; j < GDN_LD; ++j) {
                 const int64_t t  = c * C + r0 + j;
                 const bool    in = t < a.n_tokens;
-                qv[j] = in ? a.qrow(seq, h, t)[col] : 0.0f;
-                kv[j] = in ? a.krow(seq, h, t)[col] : 0.0f;
+                qv[j] = in ? q0[t * a.sq2 + col] : 0.0f;
+                kv[j] = in ? k0[t * a.sk2 + col] : 0.0f;
             }
 #pragma unroll
             for (int j = 0; j < GDN_LD; ++j) {
