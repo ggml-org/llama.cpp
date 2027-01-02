@@ -6,7 +6,6 @@ import {
 	SHORTCUT_SETTINGS
 } from './keyboard-shortcuts.constants';
 import { ROUTES } from './routes.constants';
-import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants';
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
@@ -105,7 +104,6 @@ export const SYSTEM_MESSAGE_PLACEHOLDER = 'System message';
 
 /** Data attributes for app-level DOM contracts. */
 export const UI_DATA_ATTRS = {
-	...LIB_UI_DATA_ATTRS,
 	ACTIVE: 'data-active',
 	ACTIVE_TAB: 'data-active-tab',
 	/** On every item of an attachments list. */

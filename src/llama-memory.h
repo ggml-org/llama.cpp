@@ -150,6 +150,9 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    // number of layers whose K/V are in the --kv-offload-dir file
+    virtual uint32_t n_layers_in_file() const { return 0; }
+
     //
     // state write/read
     //

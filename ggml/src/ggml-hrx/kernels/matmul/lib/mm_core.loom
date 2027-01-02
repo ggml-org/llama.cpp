@@ -1,8 +1,21 @@
-// Weight type 2 is Q4_0. Weight units are 16-bit halves.
+// Weight types: 0 = F32, 1 = F16, 2 = Q4_0, 3 = BF16.
+// Weight units are 16-bit halves for Q4_0. Other types use elements.
+
+template.decl @ggml.weight.element(%wtype: index, %weight: buffer, %w_span: index, %index: index) -> (f32)
 
 template.decl @ggml.weight.block(%wtype: index) -> (index, index)
 
 template.decl @ggml.weight.values4(%wtype: index, %weight: buffer, %w_span: index, %block_base: index, %j: index) -> (vector<4xf32>)
+
+func.def inline @ggml_hrx_mm_is_quant(%wtype: index) -> (i1) {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %true = scalar.constant true : i1
+  %is_q4_0 = index.cmp eq, %wtype, %c2 : index
+  %below4 = index.cmp ult, %wtype, %c4 : index
+  %is_quant = scf.select %below4, %is_q4_0, %true : i1
+  func.return %is_quant : i1
+}
 
 // k is a multiple of 4 and below K.
 func.def inline @ggml_hrx_mm_quant4(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index) -> (vector<4xf32>) {
@@ -44,18 +57,49 @@ func.def inline @ggml_hrx_mm_input_at(%input: buffer, %x_span: index, %x_col_bas
   func.return %value : f32
 }
 
-// k is a multiple of 4. K is a multiple of the block size. Thus k < K covers all four values.
+func.def inline @ggml_hrx_mm_weight_at(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %k: index, %k_size: index) -> (f32) {
+  %zero = scalar.constant 0.0 : f32
+  %k_in = index.cmp ult, %k, %k_size : index
+  %value = scf.if %k_in -> (f32) {
+    %index = index.add %row_base, %k : index
+    %loaded = template.apply<@ggml.weight.element>(%wtype, %weight, %w_span, %index) : (index, buffer, index, index) -> (f32)
+    scf.yield %loaded : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  func.return %value : f32
+}
+
+// k is a multiple of 4, or of 32 for block types.
 func.def inline @ggml_hrx_mm_weight4(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index) -> (vector<4xf32>) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
   %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %is_quant = func.call @ggml_hrx_mm_is_quant(%wtype) : (index) -> (i1)
   %values = scf.if %row_valid -> (vector<4xf32>) {
-    %k_in = index.cmp ult, %k, %k_size : index
-    %quant_values = scf.if %k_in -> (vector<4xf32>) {
-      %decoded = func.call @ggml_hrx_mm_quant4(%wtype, %weight, %w_span, %row_base, %k) : (index, buffer, index, index, index) -> (vector<4xf32>)
-      scf.yield %decoded : vector<4xf32>
+    %row_values = scf.if %is_quant -> (vector<4xf32>) {
+      // K is a multiple of the block size. Thus k < K covers all four values.
+      %k_in = index.cmp ult, %k, %k_size : index
+      %quant_values = scf.if %k_in -> (vector<4xf32>) {
+        %decoded = func.call @ggml_hrx_mm_quant4(%wtype, %weight, %w_span, %row_base, %k) : (index, buffer, index, index, index) -> (vector<4xf32>)
+        scf.yield %decoded : vector<4xf32>
+      } else {
+        scf.yield %zero4 : vector<4xf32>
+      }
+      scf.yield %quant_values : vector<4xf32>
     } else {
-      scf.yield %zero4 : vector<4xf32>
+      %k1 = index.add %k, %c1 : index
+      %k2 = index.add %k, %c2 : index
+      %k3 = index.add %k, %c3 : index
+      %w0 = func.call @ggml_hrx_mm_weight_at(%wtype, %weight, %w_span, %row_base, %k, %k_size) : (index, buffer, index, index, index, index) -> (f32)
+      %w1 = func.call @ggml_hrx_mm_weight_at(%wtype, %weight, %w_span, %row_base, %k1, %k_size) : (index, buffer, index, index, index, index) -> (f32)
+      %w2 = func.call @ggml_hrx_mm_weight_at(%wtype, %weight, %w_span, %row_base, %k2, %k_size) : (index, buffer, index, index, index, index) -> (f32)
+      %w3 = func.call @ggml_hrx_mm_weight_at(%wtype, %weight, %w_span, %row_base, %k3, %k_size) : (index, buffer, index, index, index, index) -> (f32)
+      %plain_values = vector.from_elements %w0, %w1, %w2, %w3 : vector<4xf32>
+      scf.yield %plain_values : vector<4xf32>
     }
-    scf.yield %quant_values : vector<4xf32>
+    scf.yield %row_values : vector<4xf32>
   } else {
     scf.yield %zero4 : vector<4xf32>
   }

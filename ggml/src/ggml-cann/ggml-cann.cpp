@@ -25,6 +25,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cann/aclnn_ops.h"
 #include "ggml-cann/common.h"
+#include "ggml-cann/kernels/gdn/gdn.h"
 #include "ggml-impl.h"
 #include "ggml.h"
 
@@ -1071,25 +1072,33 @@ static void ggml_backend_cann_transform_back_q8_0(const ggml_tensor * tensor, co
 // Total is 176 bytes per 256 weights (0.6875 bytes/weight vs 0.5625 native).
 #define QK_K_GROUP 32
 
-static size_t ggml_cann_q4_k_quant_bytes(int64_t n_elems) {
+static size_t ggml_cann_int4_quant_bytes(int64_t n_elems) {
     return (size_t) n_elems / 2;
 }
 
-static size_t ggml_cann_q4_k_scale_bytes(int64_t n_elems) {
+static size_t ggml_cann_kquant_scale_bytes(int64_t n_elems) {
     return (size_t) (n_elems / QK_K_GROUP) * sizeof(uint16_t);
 }
 
 // Original super-block header (d, dmin, scales[12]) kept per 256 weights so
 // transform_back() can restore the block verbatim.
-#define Q4_K_HDR_BYTES 16
+#define KQUANT_HDR_BYTES 16
 
-static size_t ggml_cann_q4_k_hdr_bytes(int64_t n_elems) {
-    return (size_t) (n_elems / QK_K) * Q4_K_HDR_BYTES;
+static size_t ggml_cann_kquant_hdr_bytes(int64_t n_elems) {
+    return (size_t) (n_elems / QK_K) * KQUANT_HDR_BYTES;
+}
+
+// Original (d, m) header kept per 32-weight affine block (Q4_1, Q5_1) so
+// transform_back() can restore d and m verbatim.
+#define AFFINE_32_HDR_BYTES 4
+
+static size_t ggml_cann_affine32_hdr_bytes(int64_t n_elems) {
+    return (size_t) (n_elems / QK8_0) * AFFINE_32_HDR_BYTES;
 }
 
 // Unpack the two 6-bit values (scale, min) for sub-block j of a Q4_K
 // super-block. Mirrors get_scale_min_k4() in ggml-quants.c.
-static inline void ggml_cann_q4_k_scale_min(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
+static inline void ggml_cann_kquant_scale_min(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
     if (j < 4) {
         *d = q[j] & 63;
         *m = q[j + 4] & 63;
@@ -1173,8 +1182,8 @@ static inline void ggml_cann_kquant_subblock_params(
 static void ggml_backend_cann_transform_q4_k(const ggml_tensor * tensor, const void * src, void * dst) {
     const int64_t n_elems      = ggml_nelements(tensor);
     const int64_t superblocks  = n_elems / QK_K;
-    const size_t  quant_bytes  = ggml_cann_q4_k_quant_bytes(n_elems);
-    const size_t  scale_bytes  = ggml_cann_q4_k_scale_bytes(n_elems);
+    const size_t  quant_bytes  = ggml_cann_int4_quant_bytes(n_elems);
+    const size_t  scale_bytes  = ggml_cann_kquant_scale_bytes(n_elems);
 
     uint8_t *  quant_offset  = (uint8_t *) dst;
     uint16_t * scale_offset  = (uint16_t *) ((char *) dst + quant_bytes);
@@ -1191,9 +1200,9 @@ static void ggml_backend_cann_transform_q4_k(const ggml_tensor * tensor, const v
         const float dmin = ggml_fp16_to_fp32(sb->dmin);
 
         // keep d, dmin, scales[12] verbatim for an exact transform_back
-        memcpy(hdr_offset + i * Q4_K_HDR_BYTES, &sb->d, sizeof(ggml_half));
-        memcpy(hdr_offset + i * Q4_K_HDR_BYTES + 2, &sb->dmin, sizeof(ggml_half));
-        memcpy(hdr_offset + i * Q4_K_HDR_BYTES + 4, sb->scales, K_SCALE_SIZE);
+        memcpy(hdr_offset + i * KQUANT_HDR_BYTES, &sb->d, sizeof(ggml_half));
+        memcpy(hdr_offset + i * KQUANT_HDR_BYTES + 2, &sb->dmin, sizeof(ggml_half));
+        memcpy(hdr_offset + i * KQUANT_HDR_BYTES + 4, sb->scales, K_SCALE_SIZE);
 
         // Unpack 64-weight chunks (low nibbles = 0..31, high nibbles = 32..63).
         {
@@ -1213,7 +1222,7 @@ static void ggml_backend_cann_transform_q4_k(const ggml_tensor * tensor, const v
 
         for (int j = 0; j < QK_K / QK_K_GROUP; j++) {
             uint8_t sc, m;
-            ggml_cann_q4_k_scale_min(j, sb->scales, &sc, &m);
+            ggml_cann_kquant_scale_min(j, sb->scales, &sc, &m);
 
             float out_scale  = 0.0f;
             float out_offset = 0.0f;
@@ -1251,8 +1260,8 @@ static void ggml_backend_cann_transform_q4_k(const ggml_tensor * tensor, const v
 static void ggml_backend_cann_transform_back_q4_k(const ggml_tensor * tensor, const void * src, void * dst) {
     const int64_t n_elems     = ggml_nelements(tensor);
     const int64_t superblocks = n_elems / QK_K;
-    const size_t  quant_bytes = ggml_cann_q4_k_quant_bytes(n_elems);
-    const size_t  scale_bytes = ggml_cann_q4_k_scale_bytes(n_elems);
+    const size_t  quant_bytes = ggml_cann_int4_quant_bytes(n_elems);
+    const size_t  scale_bytes = ggml_cann_kquant_scale_bytes(n_elems);
 
     const uint8_t * quant_offset = (const uint8_t *) src;
     const uint8_t * hdr_offset   = (const uint8_t *) src + quant_bytes + 2 * scale_bytes;
@@ -1261,9 +1270,9 @@ static void ggml_backend_cann_transform_back_q4_k(const ggml_tensor * tensor, co
         block_q4_K * sb = (block_q4_K *) ((char *) dst + i * sizeof(block_q4_K));
 
         // d, dmin and the packed 6-bit scales come back verbatim.
-        memcpy(&sb->d, hdr_offset + i * Q4_K_HDR_BYTES, sizeof(ggml_half));
-        memcpy(&sb->dmin, hdr_offset + i * Q4_K_HDR_BYTES + 2, sizeof(ggml_half));
-        memcpy(sb->scales, hdr_offset + i * Q4_K_HDR_BYTES + 4, K_SCALE_SIZE);
+        memcpy(&sb->d, hdr_offset + i * KQUANT_HDR_BYTES, sizeof(ggml_half));
+        memcpy(&sb->dmin, hdr_offset + i * KQUANT_HDR_BYTES + 2, sizeof(ggml_half));
+        memcpy(sb->scales, hdr_offset + i * KQUANT_HDR_BYTES + 4, K_SCALE_SIZE);
 
         uint8_t q_unsigned[QK_K];
         for (int l = 0; l < QK_K / 2; l++) {
@@ -1315,7 +1324,7 @@ static void ggml_backend_cann_transform_q5_k(const ggml_tensor * tensor, const v
     const int64_t n_elems     = ggml_nelements(tensor);
     const int64_t superblocks = n_elems / QK_K;
     const size_t  quant_bytes = ggml_cann_int8_quant_bytes(n_elems);
-    const size_t  scale_bytes = ggml_cann_q4_k_scale_bytes(n_elems);
+    const size_t  scale_bytes = ggml_cann_kquant_scale_bytes(n_elems);
 
     int8_t *   quant_offset  = (int8_t *) dst;
     uint16_t * scale_offset  = (uint16_t *) ((char *) dst + quant_bytes);
@@ -1330,9 +1339,9 @@ static void ggml_backend_cann_transform_q5_k(const ggml_tensor * tensor, const v
         const float d    = ggml_fp16_to_fp32(sb->d);
         const float dmin = ggml_fp16_to_fp32(sb->dmin);
 
-        memcpy(hdr_offset + i * Q4_K_HDR_BYTES, &sb->d, sizeof(ggml_half));
-        memcpy(hdr_offset + i * Q4_K_HDR_BYTES + 2, &sb->dmin, sizeof(ggml_half));
-        memcpy(hdr_offset + i * Q4_K_HDR_BYTES + 4, sb->scales, K_SCALE_SIZE);
+        memcpy(hdr_offset + i * KQUANT_HDR_BYTES, &sb->d, sizeof(ggml_half));
+        memcpy(hdr_offset + i * KQUANT_HDR_BYTES + 2, &sb->dmin, sizeof(ggml_half));
+        memcpy(hdr_offset + i * KQUANT_HDR_BYTES + 4, sb->scales, K_SCALE_SIZE);
 
         // Unpack 5-bit quants: low nibble from qs, 5th bit from qh. Bit index
         // walks u1=1,u2=2 shifted left by 2 per 64-weight chunk.
@@ -1357,7 +1366,7 @@ static void ggml_backend_cann_transform_q5_k(const ggml_tensor * tensor, const v
 
         for (int j = 0; j < QK_K / QK_K_GROUP; j++) {
             uint8_t sc, m;
-            ggml_cann_q4_k_scale_min(j, sb->scales, &sc, &m);
+            ggml_cann_kquant_scale_min(j, sb->scales, &sc, &m);
 
             float out_scale  = 0.0f;
             float out_offset = 0.0f;
@@ -1378,7 +1387,7 @@ static void ggml_backend_cann_transform_back_q5_k(const ggml_tensor * tensor, co
     const int64_t n_elems     = ggml_nelements(tensor);
     const int64_t superblocks = n_elems / QK_K;
     const size_t  quant_bytes = ggml_cann_int8_quant_bytes(n_elems);
-    const size_t  scale_bytes = ggml_cann_q4_k_scale_bytes(n_elems);
+    const size_t  scale_bytes = ggml_cann_kquant_scale_bytes(n_elems);
 
     const int8_t *  quant_offset = (const int8_t *) src;
     const uint8_t * hdr_offset   = (const uint8_t *) src + quant_bytes + 2 * scale_bytes;
@@ -1386,9 +1395,9 @@ static void ggml_backend_cann_transform_back_q5_k(const ggml_tensor * tensor, co
     for (int64_t i = 0; i < superblocks; i++) {
         block_q5_K * sb = (block_q5_K *) ((char *) dst + i * sizeof(block_q5_K));
 
-        memcpy(&sb->d, hdr_offset + i * Q4_K_HDR_BYTES, sizeof(ggml_half));
-        memcpy(&sb->dmin, hdr_offset + i * Q4_K_HDR_BYTES + 2, sizeof(ggml_half));
-        memcpy(sb->scales, hdr_offset + i * Q4_K_HDR_BYTES + 4, K_SCALE_SIZE);
+        memcpy(&sb->d, hdr_offset + i * KQUANT_HDR_BYTES, sizeof(ggml_half));
+        memcpy(&sb->dmin, hdr_offset + i * KQUANT_HDR_BYTES + 2, sizeof(ggml_half));
+        memcpy(sb->scales, hdr_offset + i * KQUANT_HDR_BYTES + 4, K_SCALE_SIZE);
 
         uint8_t q_unsigned[QK_K];
         for (int l = 0; l < QK_K; l++) {
@@ -1432,7 +1441,7 @@ static void ggml_backend_cann_transform_iq4_xs(const ggml_tensor * tensor, const
     const int64_t n_elems     = ggml_nelements(tensor);
     const int64_t superblocks = n_elems / QK_K;
     const size_t  quant_bytes = ggml_cann_int8_quant_bytes(n_elems);
-    const size_t  scale_bytes = ggml_cann_q4_k_scale_bytes(n_elems);
+    const size_t  scale_bytes = ggml_cann_kquant_scale_bytes(n_elems);
 
     int8_t *   quant_offset = (int8_t *) dst;
     uint16_t * scale_offset = (uint16_t *) ((char *) dst + quant_bytes);
@@ -1468,7 +1477,7 @@ static void ggml_backend_cann_transform_back_iq4_xs(const ggml_tensor * tensor, 
     const int64_t n_elems     = ggml_nelements(tensor);
     const int64_t superblocks = n_elems / QK_K;
     const size_t  quant_bytes = ggml_cann_int8_quant_bytes(n_elems);
-    const size_t  scale_bytes = ggml_cann_q4_k_scale_bytes(n_elems);
+    const size_t  scale_bytes = ggml_cann_kquant_scale_bytes(n_elems);
 
     const int8_t *  quant_offset = (const int8_t *) src;
     const uint8_t * hdr_offset   = (const uint8_t *) src + quant_bytes + scale_bytes;
@@ -1560,6 +1569,212 @@ static void ggml_backend_cann_transform_back_iq4_nl(const ggml_tensor * tensor, 
     }
 }
 
+// Q4_1: affine per-32 4-bit (w = d*q + m, q in 0..15). Stored as int4 s = q - 8.
+// Layout: [ int4 n/2 ][ f16 scale n/32*2 ][ f16 offset n/32*2 ][ 4B (d, m) hdr n/32*4 ]
+// Total is 24 bytes per 32 weights (0.75 B/w vs 0.625 B/w native).
+static void ggml_backend_cann_transform_q4_1(const ggml_tensor * tensor, const void * src, void * dst) {
+    const int64_t n_elems     = ggml_nelements(tensor);
+    const int64_t blocks      = n_elems / QK4_1;
+    const size_t  quant_bytes = ggml_cann_int4_quant_bytes(n_elems);
+    const size_t  scale_bytes = ggml_cann_kquant_scale_bytes(n_elems);
+
+    uint8_t *  quant_offset  = (uint8_t *) dst;
+    uint16_t * scale_offset  = (uint16_t *) ((char *) dst + quant_bytes);
+    uint16_t * offset_offset = (uint16_t *) ((char *) dst + quant_bytes + scale_bytes);
+    uint8_t *  hdr_offset    = (uint8_t *) dst + quant_bytes + 2 * scale_bytes;
+
+    for (int64_t i = 0; i < blocks; i++) {
+        const block_q4_1 * b = (const block_q4_1 *) ((const char *) src + i * sizeof(block_q4_1));
+
+        memcpy(hdr_offset + i * AFFINE_32_HDR_BYTES, &b->d, sizeof(ggml_half));
+        memcpy(hdr_offset + i * AFFINE_32_HDR_BYTES + 2, &b->m, sizeof(ggml_half));
+
+        uint8_t q_unsigned[QK4_1];
+        for (int j = 0; j < QK4_1 / 2; j++) {
+            q_unsigned[j]              = b->qs[j] & 0x0F;
+            q_unsigned[j + QK4_1 / 2]  = b->qs[j] >> 4;
+        }
+
+        float out_scale  = 0.0f;
+        float out_offset = 0.0f;
+        // Native Q4_1 is w = d*q + m; pass dm = -m to match w = scale*q - dm.
+        ggml_cann_kquant_subblock_params(ggml_fp16_to_fp32(b->d), -ggml_fp16_to_fp32(b->m), 8.0f, 8,
+                                         q_unsigned, &out_scale, &out_offset);
+
+        scale_offset[i]  = ggml_fp32_to_fp16(out_scale);
+        offset_offset[i] = ggml_fp32_to_fp16(out_offset);
+
+        uint8_t * out = quant_offset + i * (QK4_1 / 2);
+        for (int l = 0; l < QK4_1 / 2; l++) {
+            out[l] = (uint8_t) (((q_unsigned[2 * l] & 0x0F) | (q_unsigned[2 * l + 1] << 4)) ^ 0x88);
+        }
+    }
+}
+
+static void ggml_backend_cann_transform_back_q4_1(const ggml_tensor * tensor, const void * src, void * dst) {
+    const int64_t n_elems     = ggml_nelements(tensor);
+    const int64_t blocks      = n_elems / QK4_1;
+    const size_t  quant_bytes = ggml_cann_int4_quant_bytes(n_elems);
+    const size_t  scale_bytes = ggml_cann_kquant_scale_bytes(n_elems);
+
+    const uint8_t * quant_offset = (const uint8_t *) src;
+    const uint8_t * hdr_offset   = (const uint8_t *) src + quant_bytes + 2 * scale_bytes;
+
+    for (int64_t i = 0; i < blocks; i++) {
+        block_q4_1 * b = (block_q4_1 *) ((char *) dst + i * sizeof(block_q4_1));
+
+        memcpy(&b->d, hdr_offset + i * AFFINE_32_HDR_BYTES, sizeof(ggml_half));
+        memcpy(&b->m, hdr_offset + i * AFFINE_32_HDR_BYTES + 2, sizeof(ggml_half));
+
+        uint8_t q_unsigned[QK4_1];
+        for (int l = 0; l < QK4_1 / 2; l++) {
+            const uint8_t packed  = quant_offset[i * (QK4_1 / 2) + l] ^ 0x88;
+            q_unsigned[2 * l]     = packed & 0x0F;
+            q_unsigned[2 * l + 1] = packed >> 4;
+        }
+
+        for (int j = 0; j < QK4_1 / 2; j++) {
+            b->qs[j] = (uint8_t) ((q_unsigned[j] & 0x0F) | (q_unsigned[j + QK4_1 / 2] << 4));
+        }
+    }
+}
+
+// Q5_0: symmetric per-32 5-bit (w = d*(q - 16), q in 0..31). Stored as int8 s = q - 16.
+// Layout: [ int8 n ][ f16 scale n/32*2 ] (34 B per 32 weights = 1.0625 B/w, no header needed).
+static void ggml_backend_cann_transform_q5_0(const ggml_tensor * tensor, const void * src, void * dst) {
+    const int64_t n_elems     = ggml_nelements(tensor);
+    const int64_t blocks      = n_elems / QK5_0;
+    const size_t  quant_bytes = ggml_cann_int8_quant_bytes(n_elems);
+
+    int8_t *   quant_offset = (int8_t *) dst;
+    uint16_t * scale_offset = (uint16_t *) ((char *) dst + quant_bytes);
+
+    for (int64_t i = 0; i < blocks; i++) {
+        const block_q5_0 * b = (const block_q5_0 *) ((const char *) src + i * sizeof(block_q5_0));
+
+        memcpy(&scale_offset[i], &b->d, sizeof(uint16_t));
+
+        uint32_t qh;
+        memcpy(&qh, b->qh, sizeof(qh));
+
+        int8_t * out = quant_offset + i * QK5_0;
+        for (int j = 0; j < QK5_0 / 2; j++) {
+            const uint8_t xh_0 = (uint8_t) (((qh >> (j + 0)) << 4) & 0x10);
+            const uint8_t xh_1 = (uint8_t) ((qh >> (j + 12)) & 0x10);
+            out[j]              = (int8_t) (((b->qs[j] & 0x0F) | xh_0) - 16);
+            out[j + QK5_0 / 2]  = (int8_t) (((b->qs[j] >> 4) | xh_1) - 16);
+        }
+    }
+}
+
+static void ggml_backend_cann_transform_back_q5_0(const ggml_tensor * tensor, const void * src, void * dst) {
+    const int64_t n_elems     = ggml_nelements(tensor);
+    const int64_t blocks      = n_elems / QK5_0;
+    const size_t  quant_bytes = ggml_cann_int8_quant_bytes(n_elems);
+
+    const int8_t *   quant_offset = (const int8_t *) src;
+    const uint16_t * scale_offset = (const uint16_t *) ((const char *) src + quant_bytes);
+
+    for (int64_t i = 0; i < blocks; i++) {
+        block_q5_0 * b = (block_q5_0 *) ((char *) dst + i * sizeof(block_q5_0));
+        memcpy(&b->d, &scale_offset[i], sizeof(uint16_t));
+
+        const int8_t * in = quant_offset + i * QK5_0;
+        uint32_t       qh = 0;
+        for (int j = 0; j < QK5_0 / 2; j++) {
+            const uint8_t u0 = (uint8_t) ((int) in[j] + 16);
+            const uint8_t u1 = (uint8_t) ((int) in[j + QK5_0 / 2] + 16);
+            b->qs[j] = (uint8_t) ((u0 & 0x0F) | ((u1 & 0x0F) << 4));
+            if (u0 & 0x10) {
+                qh |= (1u << j);
+            }
+            if (u1 & 0x10) {
+                qh |= (1u << (j + QK5_0 / 2));
+            }
+        }
+        memcpy(b->qh, &qh, sizeof(qh));
+    }
+}
+
+// Q5_1: affine per-32 5-bit (w = d*q + m, q in 0..31). Stored as int8 s = q - 16.
+// Layout: [ int8 n ][ f16 scale n/32*2 ][ f16 offset n/32*2 ][ 4B (d, m) hdr n/32*4 ]
+// Total is 40 bytes per 32 weights (1.25 B/w vs 0.75 B/w native).
+static void ggml_backend_cann_transform_q5_1(const ggml_tensor * tensor, const void * src, void * dst) {
+    const int64_t n_elems     = ggml_nelements(tensor);
+    const int64_t blocks      = n_elems / QK5_1;
+    const size_t  quant_bytes = ggml_cann_int8_quant_bytes(n_elems);
+    const size_t  scale_bytes = ggml_cann_kquant_scale_bytes(n_elems);
+
+    int8_t *   quant_offset  = (int8_t *) dst;
+    uint16_t * scale_offset  = (uint16_t *) ((char *) dst + quant_bytes);
+    uint16_t * offset_offset = (uint16_t *) ((char *) dst + quant_bytes + scale_bytes);
+    uint8_t *  hdr_offset    = (uint8_t *) dst + quant_bytes + 2 * scale_bytes;
+
+    for (int64_t i = 0; i < blocks; i++) {
+        const block_q5_1 * b = (const block_q5_1 *) ((const char *) src + i * sizeof(block_q5_1));
+
+        memcpy(hdr_offset + i * AFFINE_32_HDR_BYTES, &b->d, sizeof(ggml_half));
+        memcpy(hdr_offset + i * AFFINE_32_HDR_BYTES + 2, &b->m, sizeof(ggml_half));
+
+        uint32_t qh;
+        memcpy(&qh, b->qh, sizeof(qh));
+
+        uint8_t q_unsigned[QK5_1];
+        for (int j = 0; j < QK5_1 / 2; j++) {
+            const uint8_t xh_0 = (uint8_t) (((qh >> (j + 0)) << 4) & 0x10);
+            const uint8_t xh_1 = (uint8_t) ((qh >> (j + 12)) & 0x10);
+            q_unsigned[j]             = (uint8_t) ((b->qs[j] & 0x0F) | xh_0);
+            q_unsigned[j + QK5_1 / 2] = (uint8_t) ((b->qs[j] >> 4) | xh_1);
+        }
+
+        float out_scale  = 0.0f;
+        float out_offset = 0.0f;
+        // Native Q5_1 is w = d*q + m; pass dm = -m to match w = scale*q - dm.
+        ggml_cann_kquant_subblock_params(ggml_fp16_to_fp32(b->d), -ggml_fp16_to_fp32(b->m), 16.0f, 16,
+                                         q_unsigned, &out_scale, &out_offset);
+
+        scale_offset[i]  = ggml_fp32_to_fp16(out_scale);
+        offset_offset[i] = ggml_fp32_to_fp16(out_offset);
+
+        int8_t * out = quant_offset + i * QK5_1;
+        for (int l = 0; l < QK5_1; l++) {
+            out[l] = (int8_t) ((int) q_unsigned[l] - 16);
+        }
+    }
+}
+
+static void ggml_backend_cann_transform_back_q5_1(const ggml_tensor * tensor, const void * src, void * dst) {
+    const int64_t n_elems     = ggml_nelements(tensor);
+    const int64_t blocks      = n_elems / QK5_1;
+    const size_t  quant_bytes = ggml_cann_int8_quant_bytes(n_elems);
+    const size_t  scale_bytes = ggml_cann_kquant_scale_bytes(n_elems);
+
+    const int8_t *  quant_offset = (const int8_t *) src;
+    const uint8_t * hdr_offset   = (const uint8_t *) src + quant_bytes + 2 * scale_bytes;
+
+    for (int64_t i = 0; i < blocks; i++) {
+        block_q5_1 * b = (block_q5_1 *) ((char *) dst + i * sizeof(block_q5_1));
+
+        memcpy(&b->d, hdr_offset + i * AFFINE_32_HDR_BYTES, sizeof(ggml_half));
+        memcpy(&b->m, hdr_offset + i * AFFINE_32_HDR_BYTES + 2, sizeof(ggml_half));
+
+        const int8_t * in = quant_offset + i * QK5_1;
+        uint32_t       qh = 0;
+        for (int j = 0; j < QK5_1 / 2; j++) {
+            const uint8_t u0 = (uint8_t) ((int) in[j] + 16);
+            const uint8_t u1 = (uint8_t) ((int) in[j + QK5_1 / 2] + 16);
+            b->qs[j] = (uint8_t) ((u0 & 0x0F) | ((u1 & 0x0F) << 4));
+            if (u0 & 0x10) {
+                qh |= (1u << j);
+            }
+            if (u1 & 0x10) {
+                qh |= (1u << (j + QK5_1 / 2));
+            }
+        }
+        memcpy(b->qh, &qh, sizeof(qh));
+    }
+}
+
 
 // Types that cannot use the antiquant path (per-16 scales, or codebook formats)
 // are dequantised to f16 at upload and use the ordinary fp matmul. Exact, at
@@ -1646,22 +1861,20 @@ static void ggml_backend_cann_transform(const ggml_tensor * tensor, const void *
         case GGML_TYPE_IQ4_NL:
             ggml_backend_cann_transform_iq4_nl(tensor, src, dst);
             break;
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_IQ3_S:
         case GGML_TYPE_Q4_1:
+            ggml_backend_cann_transform_q4_1(tensor, src, dst);
+            break;
         case GGML_TYPE_Q5_0:
+            ggml_backend_cann_transform_q5_0(tensor, src, dst);
+            break;
         case GGML_TYPE_Q5_1:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS:
-            ggml_backend_cann_transform_dequant_f16(tensor, src, dst);
+            ggml_backend_cann_transform_q5_1(tensor, src, dst);
             break;
         default:
+            if (ggml_cann_quant_kind_of(tensor->type) == cann_quant_kind::DEQUANT_F16 &&
+                ggml_cann_dequant_f16_enabled()) {
+                ggml_backend_cann_transform_dequant_f16(tensor, src, dst);
+            }
             break;
     }
 }
@@ -1670,8 +1883,8 @@ static void ggml_backend_cann_transform(const ggml_tensor * tensor, const void *
  * @brief Transform CANN processed data back into tensor data based on its type.
  *
  * This function transforms CANN processed data back into tensor data based on
- * its quantization type for Q4.0 and Q8.0 formats. It dispatches the
- * transformation based on the tensor's type to specialized functions.
+ * its quantization type. It dispatches the transformation based on the
+ * tensor's type to specialized functions.
  *
  * @param tensor Pointer to the tensor information.
  * @param src Pointer to the source data containing CANN processed data.
@@ -1698,22 +1911,20 @@ static void ggml_backend_cann_transform_back(const ggml_tensor * tensor, void * 
         case GGML_TYPE_IQ4_NL:
             ggml_backend_cann_transform_back_iq4_nl(tensor, src, dst);
             break;
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_IQ3_S:
         case GGML_TYPE_Q4_1:
+            ggml_backend_cann_transform_back_q4_1(tensor, src, dst);
+            break;
         case GGML_TYPE_Q5_0:
+            ggml_backend_cann_transform_back_q5_0(tensor, src, dst);
+            break;
         case GGML_TYPE_Q5_1:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS:
-            ggml_backend_cann_transform_back_dequant_f16(tensor, src, dst);
+            ggml_backend_cann_transform_back_q5_1(tensor, src, dst);
             break;
         default:
+            if (ggml_cann_quant_kind_of(tensor->type) == cann_quant_kind::DEQUANT_F16 &&
+                ggml_cann_dequant_f16_enabled()) {
+                ggml_backend_cann_transform_back_dequant_f16(tensor, src, dst);
+            }
             break;
     }
 }
@@ -1728,30 +1939,9 @@ static void ggml_backend_cann_transform_back(const ggml_tensor * tensor, void * 
  * @return true if transformation is needed, false otherwise.
  */
 static bool need_transform(ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q8_0:
-        case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
-        case GGML_TYPE_IQ4_XS:
-        case GGML_TYPE_IQ4_NL:
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_Q4_1:
-        case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q5_1:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS:
-            return true;
-        default:
-            return false;
-    }
+    const cann_quant_kind kind = ggml_cann_quant_kind_of(type);
+    return ggml_cann_quant_is_antiquant(kind) ||
+           (kind == cann_quant_kind::DEQUANT_F16 && ggml_cann_dequant_f16_enabled());
 }
 
 /**
@@ -1759,8 +1949,9 @@ static bool need_transform(ggml_type type) {
  *
  * Q4_0 and Q8_0 transform to their native sizes. Q4_K adds an offset array and
  * 16-byte super-block header, totaling 176 bytes per 256 weights (0.6875
- * bytes/weight vs 0.5625 native). Returns 0 for types that are not
- * transformed.
+ * bytes/weight vs 0.5625 native). Q4_1 and Q5_1 add a 4-byte (d, m) header per
+ * 32 weights (0.75 and 1.25 bytes/weight). Q5_0 needs no header (1.0625
+ * bytes/weight). Returns 0 for types that are not transformed.
  */
 static size_t ggml_cann_transformed_size(ggml_type type, int64_t n_elems) {
     switch (type) {
@@ -1769,37 +1960,39 @@ static size_t ggml_cann_transformed_size(ggml_type type, int64_t n_elems) {
         case GGML_TYPE_Q8_0:
             return (size_t) n_elems + (size_t) (n_elems / QK8_0) * sizeof(uint16_t);
         case GGML_TYPE_Q4_K:
-            return ggml_cann_q4_k_quant_bytes(n_elems) + 2 * ggml_cann_q4_k_scale_bytes(n_elems) +
-                   ggml_cann_q4_k_hdr_bytes(n_elems);
+            return ggml_cann_int4_quant_bytes(n_elems) + 2 * ggml_cann_kquant_scale_bytes(n_elems) +
+                   ggml_cann_kquant_hdr_bytes(n_elems);
         case GGML_TYPE_Q5_K:
             // int8 quants + f16 scale + f16 offset + 16B header per super-block
-            return ggml_cann_int8_quant_bytes(n_elems) + 2 * ggml_cann_q4_k_scale_bytes(n_elems) +
-                   ggml_cann_q4_k_hdr_bytes(n_elems);
+            return ggml_cann_int8_quant_bytes(n_elems) + 2 * ggml_cann_kquant_scale_bytes(n_elems) +
+                   ggml_cann_kquant_hdr_bytes(n_elems);
         case GGML_TYPE_IQ4_XS:
             // int8 quants + f16 scale (no offset: symmetric) + 8B header
-            return ggml_cann_int8_quant_bytes(n_elems) + ggml_cann_q4_k_scale_bytes(n_elems) +
+            return ggml_cann_int8_quant_bytes(n_elems) + ggml_cann_kquant_scale_bytes(n_elems) +
                    (size_t) (n_elems / QK_K) * IQ4_XS_HDR_BYTES;
         case GGML_TYPE_IQ4_NL:
             // int8 quants + f16 scale; scale is d itself so no header needed
             return ggml_cann_int8_quant_bytes(n_elems) +
                    (size_t) (n_elems / QK4_NL) * sizeof(uint16_t);
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_IQ3_S:
         case GGML_TYPE_Q4_1:
+            // int4 quants + f16 scale + f16 offset + 4B (d, m) header per 32 weights
+            return ggml_cann_int4_quant_bytes(n_elems) + 2 * ggml_cann_kquant_scale_bytes(n_elems) +
+                   ggml_cann_affine32_hdr_bytes(n_elems);
         case GGML_TYPE_Q5_0:
+            // int8 quants + f16 scale; no offset and no header needed
+            return ggml_cann_int8_quant_bytes(n_elems) +
+                   (size_t) (n_elems / QK5_0) * sizeof(uint16_t);
         case GGML_TYPE_Q5_1:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS:
-            // dequantised f16 + the original blocks kept for exact readback
-            return ggml_cann_f16_bytes(n_elems) +
-                   (size_t) (n_elems / ggml_blck_size(type)) * ggml_type_size(type);
+            // int8 quants + f16 scale + f16 offset + 4B (d, m) header per 32 weights
+            return ggml_cann_int8_quant_bytes(n_elems) + 2 * ggml_cann_kquant_scale_bytes(n_elems) +
+                   ggml_cann_affine32_hdr_bytes(n_elems);
         default:
+            if (ggml_cann_quant_kind_of(type) == cann_quant_kind::DEQUANT_F16 &&
+                ggml_cann_dequant_f16_enabled()) {
+                // dequantised f16 + the original blocks kept for exact readback
+                return ggml_cann_f16_bytes(n_elems) +
+                       (size_t) (n_elems / ggml_blck_size(type)) * ggml_type_size(type);
+            }
             return 0;
     }
 }
@@ -1945,6 +2138,12 @@ static void weight_format_to_nz(ggml_tensor * tensor, int device) {
  * @param offset Offset in the source data from where to start copying.
  * @param size Size of the data to be copied, in bytes.
  */
+static bool is_nz_weight(const ggml_tensor * tensor) {
+    static const bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
+    return weight_to_nz && !ggml_is_quantized(tensor->type) && tensor->type != GGML_TYPE_BF16 &&
+           is_matmul_weight(tensor);
+}
+
 static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *         tensor,
                                                 const void *          data,
@@ -1954,12 +2153,8 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     ggml_cann_set_device(ctx->device);
 
-    // Only check env once.
-    static bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
-
     bool is_quantized = need_transform(tensor->type);
-    bool is_nz        = !is_quantized && tensor->type != GGML_TYPE_BF16 && weight_to_nz &&
-                 is_matmul_weight((const ggml_tensor *) tensor);
+    bool is_nz        = is_nz_weight(tensor);
 
     // Plain tensor (not quantized, not NZ): direct copy, no tracking needed
     if (!is_quantized && !is_nz) {
@@ -2251,26 +2446,18 @@ static size_t ggml_backend_cann_buffer_type_get_alloc_size(ggml_backend_buffer_t
     size_t  size = ggml_nbytes(tensor);
     int64_t ne0  = tensor->ne[0];
 
-    // Only check env once.
-    static bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
-
-    // last line must bigger than 32, because every single op deal at
-    // least 32 bytes.
-    // TODO: quantized type?
-    // int64_t line_size = ne0 * ggml_element_size(tensor);
-    // int64_t line_size_align_32 = (line_size + 31) & ~31;
-    // size += (line_size_align_32 - line_size);
     if (ggml_is_quantized(tensor->type)) {
         if (ne0 % MATRIX_ROW_PADDING != 0) {
             size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
         }
-        // Types whose transformed layout is larger than native (Q4_K) would
-        // otherwise overrun the allocation during set_tensor.
-        const size_t padded_elems = (size_t) size / ggml_type_size(tensor->type) * ggml_blck_size(tensor->type);
-        const size_t transformed  = ggml_cann_transformed_size(tensor->type, (int64_t) padded_elems);
-        size = std::max(size, transformed);
-    } else if (weight_to_nz && tensor->type != GGML_TYPE_BF16
-               && is_matmul_weight((const ggml_tensor *) tensor)) {
+        if (need_transform(tensor->type)) {
+            // Types whose transformed layout is larger than native would
+            // otherwise overrun the allocation during set_tensor.
+            const size_t padded_elems = (size_t) size / ggml_type_size(tensor->type) * ggml_blck_size(tensor->type);
+            const size_t transformed  = ggml_cann_transformed_size(tensor->type, (int64_t) padded_elems);
+            size = std::max(size, transformed);
+        }
+    } else if (is_nz_weight(tensor)) {
         // NZ format weight are not support quantized yet.
         // If ND tensor transform to NZ, size may changed.
         int64_t shape[] = { tensor->ne[1], tensor->ne[0] };
@@ -2713,6 +2900,11 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
         case GGML_OP_GATED_LINEAR_ATTN:
             ggml_cann_gated_linear_attn(ctx, dst);
             break;
+#ifdef GGML_CANN_CUSTOM_KERNELS
+        case GGML_OP_GATED_DELTA_NET:
+            ggml_cann_gated_delta_net(ctx, dst);
+            break;
+#endif
         case GGML_OP_SSM_CONV:
             ggml_cann_ssm_conv(ctx, dst);
             break;
@@ -2842,7 +3034,9 @@ static bool ggml_backend_cann_cpy_tensor_async(ggml_backend_t      backend_src,
                                                ggml_tensor *       dst) {
     GGML_ASSERT(ggml_backend_is_cann(backend_src) || ggml_backend_is_cann(backend_dst));
 
-    GGML_ASSERT(!is_matmul_weight((const ggml_tensor *) src));
+    // Only NZ-reformatted weights change memory layout across shapes; quantized
+    // tensors store transformed bytes in the buffer and can be copied directly.
+    GGML_ASSERT(!is_nz_weight(src) && !is_nz_weight(dst));
 
     if (!ggml_backend_buft_is_cann(src->buffer->buft) || !ggml_backend_buft_is_cann(dst->buffer->buft)) {
         return false;
@@ -2879,6 +3073,7 @@ static bool ggml_backend_cann_cpy_tensor_async(ggml_backend_t      backend_src,
         }
 
         // need open both directions for memcpyasync between devices.
+        ggml_cann_set_device(cann_ctx_dst->device);
         ACL_CHECK(aclrtDeviceEnablePeerAccess(cann_ctx_src->device, 0));
         ggml_cann_set_device(cann_ctx_src->device);
         ACL_CHECK(aclrtDeviceEnablePeerAccess(cann_ctx_dst->device, 0));
@@ -2899,6 +3094,7 @@ static bool ggml_backend_cann_cpy_tensor_async(ggml_backend_t      backend_src,
         ACL_CHECK(aclrtSynchronizeStream(cann_ctx_src->stream()));
     } else {
         // src and dst are on the same backend
+        ggml_cann_set_device(cann_ctx_dst->device);
         ACL_CHECK(aclrtMemcpyAsync(dst->data, copy_size, src->data, copy_size, ACL_MEMCPY_DEVICE_TO_DEVICE,
                                    cann_ctx_dst->stream()));
     }
@@ -3177,44 +3373,34 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                         // only support contiguous for quantized types.
                         return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
 #endif
-                    case GGML_TYPE_Q6_K:
-                    case GGML_TYPE_Q3_K:
-                    case GGML_TYPE_IQ3_S:
-                    case GGML_TYPE_Q4_1:
-                    case GGML_TYPE_Q5_0:
-                    case GGML_TYPE_Q5_1:
-                    case GGML_TYPE_Q2_K:
-                    case GGML_TYPE_IQ1_S:
-                    case GGML_TYPE_IQ1_M:
-                    case GGML_TYPE_IQ2_XXS:
-                    case GGML_TYPE_IQ2_XS:
-                    case GGML_TYPE_IQ2_S:
-                    case GGML_TYPE_IQ3_XXS:
+                    default: {
 #ifdef ASCEND_310P
                         return false;
 #else
-                        // Upload-time f16 dequant path uses 2D aclnnMm without batch broadcast.
-                        // BF16 src1 is not verified with FP16 weights or native antiquant cast.
-                        return op->src[1]->type != GGML_TYPE_BF16 &&
-                               ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
-                               op->src[0]->ne[0] % ggml_blck_size(op->src[0]->type) == 0 &&
-                               op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
-                               op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
-                               op->ne[2] == 1 && op->ne[3] == 1;
-#endif
-                    case GGML_TYPE_Q4_K:
-                    case GGML_TYPE_Q5_K:
-                    case GGML_TYPE_IQ4_XS:
-                    case GGML_TYPE_IQ4_NL:
-#ifdef ASCEND_310P
+                        const cann_quant_kind kind = ggml_cann_quant_kind_of(op->src[0]->type);
+                        if (ggml_cann_quant_is_antiquant(kind)) {
+                            // Transformed planar layouts cannot be sliced by a view without parent offsets.
+                            // BF16 src1 is not verified with native antiquant cast.
+                            return op->src[0]->view_src == nullptr &&
+                                   op->src[1]->type != GGML_TYPE_BF16 &&
+                                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                                   op->src[0]->ne[0] % ggml_blck_size(op->src[0]->type) == 0;
+                        }
+                        if (kind == cann_quant_kind::DEQUANT_F16) {
+                            // Upload-time f16 dequant path uses 2D aclnnMm without batch broadcast.
+                            // BF16 src1 is not verified with FP16 weights.
+                            return ggml_cann_dequant_f16_enabled() &&
+                                   op->src[0]->view_src == nullptr &&
+                                   op->src[1]->type != GGML_TYPE_BF16 &&
+                                   ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+                                   op->src[0]->ne[0] % ggml_blck_size(op->src[0]->type) == 0 &&
+                                   op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
+                                   op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+                                   op->ne[2] == 1 && op->ne[3] == 1;
+                        }
                         return false;
-#else
-                        return op->src[1]->type != GGML_TYPE_BF16 &&
-                               ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
-                               op->src[0]->ne[0] % ggml_blck_size(op->src[0]->type) == 0;
 #endif
-                    default:
-                        return false;
+                    }
                 }
             }
         case GGML_OP_MUL_MAT_ID:
@@ -3406,6 +3592,12 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
         case GGML_OP_COUNT_EQUAL:
         case GGML_OP_GATED_LINEAR_ATTN:
             return true;
+        case GGML_OP_GATED_DELTA_NET:
+#ifdef GGML_CANN_CUSTOM_KERNELS
+            return ggml_cann_gdn_supported(op);
+#else
+            return false;
+#endif
         case GGML_OP_OUT_PROD:
             {
 #ifdef ASCEND_310P

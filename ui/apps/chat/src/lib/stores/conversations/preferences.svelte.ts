@@ -11,7 +11,10 @@
  * rows these options persist onto.
  */
 
-import { REASONING_EFFORT_DEFAULT_LOCALSTORAGE_KEY } from '#lib/constants/index.ts';
+import {
+	DEFAULT_REASONING_EFFORT,
+	REASONING_EFFORT_DEFAULT_LOCALSTORAGE_KEY
+} from '#lib/constants/index.ts';
 import { MessageRole, ReasoningEffort, ToolPermissionMode, ToolSource } from '#lib/enums/index.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -24,16 +27,16 @@ import type {
 	ToolGroup
 } from '#lib/types/index.ts';
 
-/** Load reasoning effort default from localStorage, DEFAULT defers to the server */
+/** Load reasoning effort default from localStorage, Medium unless the user chose another level */
 function loadReasoningEffortDefault(): ReasoningEffort {
-	if (typeof globalThis.localStorage === 'undefined') return ReasoningEffort.DEFAULT;
+	if (typeof globalThis.localStorage === 'undefined') return DEFAULT_REASONING_EFFORT;
 
 	try {
 		const raw = localStorage.getItem(REASONING_EFFORT_DEFAULT_LOCALSTORAGE_KEY);
 
-		return (raw as ReasoningEffort) || ReasoningEffort.DEFAULT;
+		return (raw as ReasoningEffort) || DEFAULT_REASONING_EFFORT;
 	} catch {
-		return ReasoningEffort.DEFAULT;
+		return DEFAULT_REASONING_EFFORT;
 	}
 }
 

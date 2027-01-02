@@ -21,6 +21,7 @@ struct unicode_cpt_flags {
         UPPERCASE       = 0x0400,  // regex: \p{Lu}
         NFD             = 0x0800,
         TITLECASE       = 0x1000,  // regex: \p{Lt}
+        DECIMAL         = 0x2000,  // regex: \p{Nd}
     };
 
     // codepoint type
@@ -38,6 +39,7 @@ struct unicode_cpt_flags {
     uint16_t is_uppercase   : 1;  // regex: \p{Lu}
     uint16_t is_nfd         : 1;
     uint16_t is_titlecase   : 1;  // regex: \p{Lt}
+    uint16_t is_decimal     : 1;  // regex: \p{Nd}
 
     // decode from uint16
     inline unicode_cpt_flags(const uint16_t flags = 0) {
@@ -57,6 +59,7 @@ struct unicode_cpt_flags {
         is_uppercase   = (flags & UPPERCASE)   ? 1 : 0;
         is_nfd         = (flags & NFD)         ? 1 : 0;
         is_titlecase   = (flags & TITLECASE)   ? 1 : 0;
+        is_decimal     = (flags & DECIMAL)     ? 1 : 0;
 #else
 #error Unexpected or undefined __BYTE_ORDER__
 #endif
@@ -80,6 +83,7 @@ struct unicode_cpt_flags {
             + is_uppercase   * UPPERCASE
             + is_nfd         * NFD
             + is_titlecase   * TITLECASE
+            + is_decimal     * DECIMAL
             ;
 
         return result;
@@ -123,7 +127,6 @@ std::vector<size_t> unicode_split_k2_horizon (const std::vector<uint32_t> & cpts
 std::vector<size_t> unicode_split_qwen2      (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
 std::vector<size_t> unicode_split_qwen35     (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
 std::vector<size_t> unicode_split_kimi_k2    (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
-std::vector<size_t> unicode_split_afmoe      (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
 std::vector<size_t> unicode_split_newlines   (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
 std::vector<size_t> unicode_split_raon       (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);
 std::vector<size_t> unicode_split_digits     (const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets);

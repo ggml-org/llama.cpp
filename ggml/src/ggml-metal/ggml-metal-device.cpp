@@ -1002,7 +1002,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
 
-    const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
+    const bool aligned = ggml_metal_tensor_is_aligned(op->src[0]) &&
+        ggml_metal_tensor_is_aligned(op->src[1]);
+    const bool bc_inp = op->src[0]->ne[0] % 32 != 0 || !aligned;
 
     constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
     constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
@@ -1027,7 +1029,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const int16_t r2   = (int16_t) (ne12 / op->src[0]->ne[2]);
     const int16_t r3   = (int16_t) (ne13 / op->src[0]->ne[3]);
 
-    const bool use_tensor = has_tensor && !prec_f32;
+    const bool use_tensor = has_tensor && !prec_f32 && aligned;
 
     // src0 in the operand type can wrap device memory directly, which requires aligned rows
     const bool direct = use_tensor &&
@@ -1118,7 +1120,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     nr0 = 2;
                     nr1 = 1;
                     smem = 32*sizeof(float)*nr0;
-                    suffix = ne00 % 4 == 0 ? "_4" : "";
+                    suffix = ne00 % 4 == 0 &&
+                        ggml_metal_tensor_is_aligned(op->src[0]) &&
+                        ggml_metal_tensor_is_aligned(op->src[1]) ? "_4" : "";
                 }
             } break;
         case GGML_TYPE_Q1_0:
@@ -1387,9 +1391,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
 
-    const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
+    const bool aligned = ggml_metal_tensor_is_aligned(op->src[0]) &&
+        ggml_metal_tensor_is_aligned(op->src[1]);
+    const bool bc_inp = op->src[0]->ne[0] % 32 != 0 || !aligned;
 
-    const bool use_tensor = props_dev->has_tensor && !prec_f32;
+    const bool use_tensor = props_dev->has_tensor && !prec_f32 && aligned;
 
     const char * infix = use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
@@ -1442,7 +1448,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = 2;
                 nr1 = 1;
                 smem = 32*sizeof(float)*nr0;
-                suffix = ne00 % 4 == 0 ? "_4" : "";
+                suffix = ne00 % 4 == 0 &&
+                    ggml_metal_tensor_is_aligned(op->src[0]) &&
+                    ggml_metal_tensor_is_aligned(op->src[1]) ? "_4" : "";
             } break;
         case GGML_TYPE_Q1_0:
             {

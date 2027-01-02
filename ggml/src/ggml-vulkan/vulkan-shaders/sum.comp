@@ -1,0 +1,33 @@
+#version 450
+
+#include "types.glsl"
+#include "generic_unary_head.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+
+shared FLOAT_TYPE tmp[BLOCK_SIZE];
+
+void main() {
+    const uint col = gl_LocalInvocationID.x;
+    const uint a_offset = get_aoffset();
+
+    FLOAT_TYPE acc = FLOAT_TYPE(0.0);
+    for (uint i = col; i < p.ne; i += BLOCK_SIZE) {
+        acc += FLOAT_TYPE(data_a[a_offset + src0_idx(i)]);
+    }
+    tmp[col] = acc;
+
+    barrier();
+    [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
+        if (col < s) {
+            tmp[col] += tmp[col + s];
+        }
+        barrier();
+    }
+
+    if (col == 0) {
+        data_d[get_doffset()] = D_TYPE(tmp[0]);
+    }
+}

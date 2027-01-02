@@ -56,14 +56,12 @@ layout (constant_id = 6) const uint subgroup_size = 32;
 
 #ifdef MULMAT_QUANT
 
-uint mm_quant_k() {
-    // Use ternary expressions instead of a switch to keep qk as a specialization-constant expression.
-    return (MmTypeA == GGML_TYPE_Q1_0) ? 128u :
-           (MmTypeA == GGML_TYPE_Q2_0) ?  64u :
-          ((MmTypeA == GGML_TYPE_Q4_0 || MmTypeA == GGML_TYPE_Q4_1 ||
-            MmTypeA == GGML_TYPE_Q5_0 || MmTypeA == GGML_TYPE_Q5_1 ||
-            MmTypeA == GGML_TYPE_Q8_0) ? 32u : 256u);
-}
+// Use ternary expressions instead of a switch to keep qk as a specialization-constant expression.
+#define mm_quant_k() ((MmTypeA == GGML_TYPE_Q1_0) ? 128u :                       \
+                      (MmTypeA == GGML_TYPE_Q2_0) ?  64u :                       \
+                     ((MmTypeA == GGML_TYPE_Q4_0 || MmTypeA == GGML_TYPE_Q4_1 || \
+                       MmTypeA == GGML_TYPE_Q5_0 || MmTypeA == GGML_TYPE_Q5_1 || \
+                       MmTypeA == GGML_TYPE_Q8_0) ? 32u : 256u))
 #endif
 
 #ifndef MUL_MAT_ID
@@ -162,14 +160,14 @@ layout (binding = 3) writeonly buffer S {float data_s[];};
 #endif
 #endif
 
-#if defined(DATA_D_BF16) && !defined(MUL_MAT_ID)
+#if defined(DATA_D_BF16) && !defined(DATA_B_F8_E4M3) && !defined(MUL_MAT_ID)
 layout (binding = 4) readonly buffer SCALE {float data_scale[];};
 #endif
-#if defined(DATA_D_BF16) && defined(MUL_MAT_ID)
+#if defined(DATA_D_BF16) && !defined(DATA_B_F8_E4M3) && defined(MUL_MAT_ID)
 layout (binding = 5) readonly buffer SCALE {float data_scale[];};
 #endif
 
-#if defined(DATA_D_BF16)
+#if defined(DATA_D_BF16) && !defined(DATA_B_F8_E4M3)
 #if defined(MUL_MAT_ID)
 // Expert of the current tile, read by apply_weight_scale in the per-element store
 uint scale_expert_idx;
@@ -338,7 +336,7 @@ float activation_scale(const uint b_row) {
 }
 
 #ifdef MUL_MAT_ID
-D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t row_base, const in uint32_t expert)
+float scaleElemOp(const in uint32_t r, const in uint32_t c, const in float elem, const in uint32_t row_base, const in uint32_t expert)
 {
     const uint dr = row_base + r;
     if (dr >= p.M) {
@@ -351,7 +349,7 @@ D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE ele
 // The e4m3 products are scaled by the activation row's scale and the weight row's scale.
 #define APPLY_SCALES(mat) coopMatPerElementNV(mat, mat, scaleElemOp, row_base, expert_idx)
 #else
-D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE elem, const in uint32_t m0, const in uint32_t n0, const in uint32_t b_offset)
+float scaleElemOp(const in uint32_t r, const in uint32_t c, const in float elem, const in uint32_t m0, const in uint32_t n0, const in uint32_t b_offset)
 {
     const uint m = m0 + r;
     const uint n = n0 + c;
@@ -362,9 +360,9 @@ D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE ele
     const float weight_scale = p.stride_scale != ~0u ? data_scale[m * p.stride_scale] : 1.0;
     return elem * activation_scale(b_offset + n * p.stride_b) * weight_scale;
 }
-// The e4m3 products are scaled by the activation row's scale and the weight row's scale. With split K or Stream-K,
-// the scales are applied after the partial sums are combined.
-#define APPLY_SCALES(mat) if (!stream_k && p.k_split == p.K) { coopMatPerElementNV(mat, mat, scaleElemOp, row_base, ic * BN, pos_b * 16); }
+// The e4m3 products are scaled by the activation row's scale and the weight row's scale.
+// Partial sums are scaled when they are combined.
+#define APPLY_SCALES(mat) if (start_k == 0 && end_k == p.K) { coopMatPerElementNV(mat, mat, scaleElemOp, row_base, ic * BN, pos_b * 16); }
 #endif
 #else
 #define APPLY_SCALES(mat)
@@ -395,7 +393,7 @@ void main() {
         return;
     }
     const uint expert_idx = data_row_map[1 + 2 * tile_idx];
-#if defined(DATA_D_BF16)
+#if defined(DATA_D_BF16) && !defined(DATA_B_F8_E4M3)
     scale_expert_idx = expert_idx;
 #endif
     const uint row_begin = tile_idx * BN;

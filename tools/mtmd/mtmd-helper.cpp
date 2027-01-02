@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <numeric>
 #include <cinttypes>
 #include <vector>
@@ -33,6 +34,7 @@
 #define MA_NO_NODE_GRAPH
 #define MA_NO_ENGINE
 #define MA_NO_GENERATION
+#define MA_NO_THREADING // Haiku does not export pthread_attr_setinheritsched
 #define MA_API static
 #include "miniaudio/miniaudio.h"
 
@@ -416,8 +418,11 @@ static std::vector<float> resample_sinc(const std::vector<float> & pcm, int rate
     return out;
 }
 
+static constexpr int32_t MTMD_HELPER_DEFAULT_AUDIO_MAX_SECONDS = 3600;
+
 // returns true if the buffer is a valid audio file
-static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int target_sampler_rate, std::vector<float> & pcmf32_mono, bool use_sinc = false) {
+static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int target_sampler_rate, std::vector<float> & pcmf32_mono,
+                                  bool use_sinc) {
     ma_result result;
     const int channels = 1;
     // 0: the source rate, resampled below
@@ -433,6 +438,19 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
     ma_uint64 frames_read;
     result = ma_decoder_get_length_in_pcm_frames(&decoder, &frame_count);
     if (result != MA_SUCCESS) {
+        ma_decoder_uninit(&decoder);
+        return false;
+    }
+
+    const int32_t output_rate = (int32_t) decoder.outputSampleRate;
+    if (output_rate <= 0) {
+        ma_decoder_uninit(&decoder);
+        return false;
+    }
+    const int32_t limit_seconds = MTMD_HELPER_DEFAULT_AUDIO_MAX_SECONDS;
+    // the resampler rounds the output length up by one frame
+    if (frame_count > (ma_uint64) limit_seconds * (ma_uint64) output_rate + 1) {
+        LOG_ERR("%s: audio is longer than the limit of %d s\n", __func__, limit_seconds);
         ma_decoder_uninit(&decoder);
         return false;
     }
@@ -473,6 +491,11 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
 
 std::vector<float> mtmd_helper_resample_sinc(const std::vector<float> & pcm, int32_t rate, int32_t target) {
     return audio_helpers::resample_sinc(pcm, rate, target);
+}
+
+bool mtmd_helper_decode_audio(const unsigned char * buf, size_t len, int32_t target_rate,
+                              std::vector<float> & pcmf32, bool use_sinc) {
+    return audio_helpers::decode_audio_from_buf(buf, len, target_rate, pcmf32, use_sinc);
 }
 
 struct mtmd_helper_resampler {
@@ -543,6 +566,16 @@ int64_t mtmd_helper_resampler_process(mtmd_helper_resampler * ctx, const float *
     return (int64_t) n_done_out;
 }
 
+static constexpr uint64_t MTMD_HELPER_MAX_IMAGE_PIXELS = 64ULL * 1024 * 1024;
+
+static bool validate_image_dimensions(int64_t nx, int64_t ny) {
+    if (nx <= 0 || ny <= 0 || nx > INT32_MAX || ny > INT32_MAX) {
+        return false;
+    }
+    const uint64_t n_pixels = (uint64_t) nx * (uint64_t) ny;
+    return n_pixels <= MTMD_HELPER_MAX_IMAGE_PIXELS && n_pixels <= SIZE_MAX / 4;
+}
+
 static bool is_webp_file(const unsigned char * buf, size_t len) {
     // WEBP ref: https://developers.google.com/speed/webp/docs/riff_container
     return len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0;
@@ -586,9 +619,18 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
     }
 
     // otherwise, we assume it's an image
-    int nx, ny;
+    int nx = 0;
+    int ny = 0;
+    if (wuffs_image_info_from_memory(buf, len, &nx, &ny) &&
+        !validate_image_dimensions(nx, ny)) {
+        return {nullptr, nullptr};
+    }
     auto * data = wuffs_image_load_rgb_from_memory(buf, len, &nx, &ny);
     if (data) {
+        if (!validate_image_dimensions(nx, ny)) {
+            wuffs_image_free(data);
+            return {nullptr, nullptr};
+        }
         auto * result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
         wuffs_image_free(data);
@@ -1040,6 +1082,9 @@ static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * pa
     if (!ctx) {
         return nullptr;
     }
+    if (!validate_image_dimensions(src.width, src.height)) {
+        return nullptr;
+    }
 
     if (src.n_frames <= 0 && src.duration > 0.0f && src.fps > 0.0f) {
         // containers like WebM/VP9-in-MP4 may omit nb_frames while providing stream/format duration
@@ -1067,6 +1112,9 @@ static mtmd_bitmap * decode_still_image(const char * path, const unsigned char *
     mtmd_helper_video_stream_info src;
     auto vctx = video_open(path, buf, len, still_params, src);
     if (!vctx) {
+        return nullptr;
+    }
+    if (!validate_image_dimensions(src.width, src.height)) {
         return nullptr;
     }
     if (placeholder) {

@@ -21,9 +21,10 @@ def _service(*args, check=True):
 @pytest.fixture
 def router(monkeypatch):
     server = ServerPreset.router()
-    with tempfile.TemporaryDirectory(prefix="llama-", dir=None if os.name == "nt" else "/tmp") as config:
-        monkeypatch.setenv("XDG_CONFIG_HOME", config)
-        monkeypatch.setenv("APPDATA", config)
+    with tempfile.TemporaryDirectory(prefix="llama-", dir=None if os.name == "nt" else "/tmp") as home:
+        monkeypatch.setenv("XDG_CONFIG_HOME", home)
+        monkeypatch.setenv("APPDATA", home)
+        monkeypatch.setenv("LLAMA_HOME", home)
         monkeypatch.setenv("LLAMA_ARG_PORT", str(server.server_port))
         monkeypatch.setenv("LLAMA_CACHE", os.path.abspath(os.environ.get("LLAMA_CACHE", "tmp")))
         monkeypatch.delenv("LLAMA_API_KEY", raising=False)
@@ -33,7 +34,7 @@ def router(monkeypatch):
         finally:
             _service("stop")
             if os.name == "nt":
-                log = Path(config) / "llama.cpp" / "service.log"
+                log = Path(home) / "service.log"
                 deadline = time.monotonic() + 10
                 while True:
                     try:
@@ -120,3 +121,19 @@ def test_llama_service_restart_and_options(router):
 
     _service("stop")
     assert _service("status", check=False).returncode == 1
+
+
+def test_llama_serve_without_model_runs_the_service(router):
+    proc = subprocess.Popen([LLAMA, "serve"])
+    try:
+        deadline = time.monotonic() + 60
+        while _service("status", check=False).returncode != 0:
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.2)
+        assert f"pid {proc.pid}" in _service("status").stdout
+        _service("stop")
+        assert proc.wait(timeout=30) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)

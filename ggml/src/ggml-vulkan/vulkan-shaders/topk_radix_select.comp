@@ -11,8 +11,9 @@
 
 layout(constant_id = 0) const int BLOCK_SIZE = 1024;
 layout(constant_id = 1) const int QSA = 0; // 1: fuse the qwen4 QSA indexer gather + f16 mask
+layout(constant_id = 2) const int COPIES = 1; // histogram copies, power of two
 #if USE_SUBGROUPS
-layout(constant_id = 2) const int SUBGROUP_SIZE = 32;
+layout(constant_id = 3) const int SUBGROUP_SIZE = 32;
 
 const uint NUM_SUBGROUPS = BLOCK_SIZE / SUBGROUP_SIZE;
 #endif
@@ -38,7 +39,7 @@ layout (push_constant) uniform parameter {
 #define UNROLL 4
 #define RADIX_SIZE (1 << RADIX_BITS)
 
-shared uint histo[RADIX_SIZE];
+shared uint histo[RADIX_SIZE * COPIES];
 shared uint sh_bucket;
 shared uint sh_above;
 shared uint sh_tied;
@@ -93,9 +94,11 @@ void topk(const uint row) {
 
     uint prefix  = 0;     // fixed high bits of the threshold key
     uint desired = p.k;   // count still needed from the candidate range
+    uint key_mask = 0;    // bits of the key that the threshold covers
+    bool all_ties = false;
 
     [[unroll]] for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
-        for (uint i = tid; i < RADIX_SIZE; i += BLOCK_SIZE) {
+        for (uint i = tid; i < RADIX_SIZE * COPIES; i += BLOCK_SIZE) {
             histo[i] = 0;
         }
         barrier();
@@ -117,7 +120,7 @@ void topk(const uint row) {
                     const uint b = (key >> uint(shift)) & (RADIX_SIZE - 1);
                     if (b != run_b) {
                         if (run_n != 0) {
-                            atomicAdd(histo[run_b], run_n);
+                            atomicAdd(histo[run_b * COPIES + (tid & (COPIES - 1))], run_n);
                         }
                         run_b = b;
                         run_n = 0;
@@ -127,7 +130,7 @@ void topk(const uint row) {
             }
         }
         if (run_n != 0) {
-            atomicAdd(histo[run_b], run_n);
+            atomicAdd(histo[run_b * COPIES + (tid & (COPIES - 1))], run_n);
         }
         barrier();
 
@@ -135,7 +138,9 @@ void topk(const uint row) {
 #if USE_SUBGROUPS
         uint c = 0, incl = 0;
         if (tid < RADIX_SIZE) {
-            c = histo[RADIX_SIZE - 1 - tid];
+            [[unroll]] for (uint h = 0; h < COPIES; ++h) {
+                c += histo[(RADIX_SIZE - 1 - tid) * COPIES + h];
+            }
             incl = subgroupInclusiveAdd(c);
             if (gl_SubgroupInvocationID == gl_SubgroupSize - 1) {
                 sg_tied[gl_SubgroupID] = incl;
@@ -156,7 +161,9 @@ void topk(const uint row) {
 #else
         uint c = 0;
         if (tid < RADIX_SIZE) {
-            c = histo[RADIX_SIZE - 1 - tid];
+            [[unroll]] for (uint h = 0; h < COPIES; ++h) {
+                c += histo[(RADIX_SIZE - 1 - tid) * COPIES + h];
+            }
             tie_scan[tid] = c;
         }
         barrier();
@@ -180,13 +187,19 @@ void topk(const uint row) {
         barrier();
 #endif
 
-        prefix  |= sh_bucket << uint(shift);
-        desired -= sh_above;
+        prefix   |= sh_bucket << uint(shift);
+        desired  -= sh_above;
+        key_mask  = 0xFFFFFFFFu << uint(shift);
+        all_ties  = sh_tied == desired;
         barrier();
+
+        // the whole bucket is selected, lower digits cannot change the result
+        if (all_ties) {
+            break;
+        }
     }
 
     const uint threshold = prefix;
-    const bool all_ties  = sh_tied == desired;
 
     if (tid == 0) {
         out_count = 0;
@@ -195,7 +208,7 @@ void topk(const uint row) {
 
     if (all_ties) {
         for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
-            if (f2ui(load(row, i, false)) >= threshold) {
+            if ((f2ui(load(row, i, false)) & key_mask) >= threshold) {
                 data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
             }
         }

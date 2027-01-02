@@ -24,7 +24,7 @@ enum cat : uint32_t {
     CAT_P     = 1u << 5,
     CAT_S     = 1u << 6,
     CAT_SPACE = 1u << 7,  // White_Space property
-    CAT_DIGIT = 1u << 8,  // ASCII digits only
+    CAT_DIGIT = 1u << 8,  // \p{Nd}
     CAT_WORD  = 1u << 9,  // letter, mark, number or '_', for \b
     CAT_HAN   = 1u << 10,
     CAT_LT    = 1u << 11,

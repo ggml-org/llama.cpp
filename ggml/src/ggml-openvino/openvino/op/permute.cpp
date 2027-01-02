@@ -4,6 +4,7 @@
 #include "ggml-openvino/ggml-openvino-extra.h"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <openvino/core/node.hpp>
 #include <openvino/op/add.hpp>
@@ -20,6 +21,18 @@ namespace ov {
 namespace frontend {
 namespace ggml {
 namespace op {
+
+// The VIEW of Q only splits the tokens into streams: [1, n_tokens, n_heads, head_size] -> [n_stream, n_tokens / n_stream, n_heads, head_size]
+static bool is_stream_split_view(const NodeContext & context) {
+    if (context.get_view_input_size(0) != 1) {
+        return false;
+    }
+    const auto src = context.get_view_input_src_ggml_shape(0, 0);
+    const auto view = context.get_view_input_ggml_shape(0, 0);
+    return src.size() == 4 && view.size() == 4 && src[0] == 1 && view[0] * view[1] == src[1] && view[2] == src[2] &&
+           view[3] == src[3] && context.get_view_input_offset(0, 0) == context.get_view_input_src_offset(0, 0) &&
+           context.get_view_input_stride(0, 0)[1] == context.get_view_input_src_stride(0, 0)[1];
+}
 
 OutputVector translate_permute(const NodeContext & context) {
     num_inputs_check(context, 1, 1);
@@ -42,6 +55,9 @@ OutputVector translate_permute(const NodeContext & context) {
         return quantized_kv ? dequantize_kv_rows(rows, kv_type) : rows;
     };
     if (op_case == 3 || op_case == 4 || op_case == 5 || op_case == 6) {
+        src = context.get_input(0);
+    } else if (op_case == 2 && !context.is_stateful() && is_stream_split_view(context)) {
+        // The number of active streams can change after the compilation, so the reshape below splits the tokens.
         src = context.get_input(0);
     } else {
         src = process_view_input_new(context, 0);
@@ -176,7 +192,8 @@ OutputVector translate_permute(const NodeContext & context) {
             seq_active_end = context.get_input("seq_active_end");
         } else {
             int64_t n_seq_active = output_shape[0];
-            size_t offset = *((size_t *) context.get_input_op_params(0));
+            size_t offset;
+            std::memcpy(&offset, context.get_input_op_params(0), sizeof(offset));
             int64_t seq_active_start_val = offset / context.get_input_stride(0)[0];
             int64_t seq_active_end_val = seq_active_start_val + n_seq_active;
             seq_active_start = ov::op::v0::Constant::create(ov::element::i64, {1}, {seq_active_start_val});

@@ -88,6 +88,19 @@ class _PhononTensors(ModelBase):
 class PhononTTSModel(_PhononTensors, PocketTTSModel):
     model_arch = gguf.MODEL_ARCH.POCKETTTS
 
+    def set_vocab(self):
+        super().set_vocab()
+        # the text preparation of the checkpoint, its language is the default of a single-language checkpoint
+        template_path = Path(__file__).parent.parent / "models" / "templates" / "gradium-Phonon-tts.jinja"
+        with open(template_path, "r", encoding="utf-8") as f:
+            template = f.read()
+        languages = self.hparams.get("languages") or []
+        if len(languages) == 1:
+            default = '{%- set default_language = "" -%}'
+            assert default in template
+            template = template.replace(default, f'{{%- set default_language = "{languages[0]}" -%}}')
+        self.gguf_writer.add_chat_template([{"name": "tts", "template": template}])
+
     def _embd_table(self, embed: Tensor) -> Tensor:
         table = super()._embd_table(embed)
         # the last row is <|audio_bos|>, it gets the condition like the generated latents

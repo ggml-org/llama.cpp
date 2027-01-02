@@ -1,0 +1,151 @@
+#pragma once
+
+#include <hggc_runtime.h>
+#include <acblas_v2.h>
+#include <hggc_bf16.h>
+#include <hggc_fp16.h>
+#include <cstdint>
+
+#ifdef __HGGC_ARCH__
+#define __CUDA_ARCH__ 1300 // GGML_CUDA_CC_RUBIN
+#endif // __HGGC_ARCH__
+
+typedef uint32_t ggml_cuda_thread_mask_t;
+
+#define CUDART_CB HGGCRT_CB
+
+#define CUBLAS_COMPUTE_16F ACBLAS_COMPUTE_16F
+#define CUBLAS_COMPUTE_32F ACBLAS_COMPUTE_32F
+#define CUBLAS_COMPUTE_32F_FAST_16F ACBLAS_COMPUTE_32F_FAST_16F
+#define CUBLAS_GEMM_DEFAULT ACBLAS_GEMM_DEFAULT
+#define CUBLAS_GEMM_DEFAULT_TENSOR_OP ACBLAS_GEMM_DEFAULT
+#define CUBLAS_OP_N ACBLAS_OP_N
+#define CUBLAS_OP_T ACBLAS_OP_T
+#define CUBLAS_POINTER_MODE_DEVICE ACBLAS_POINTER_MODE_DEVICE
+#define CUBLAS_POINTER_MODE_HOST ACBLAS_POINTER_MODE_HOST
+#define CUBLAS_DEFAULT_MATH ACBLAS_DEFAULT_MATH
+#define CUBLAS_SIDE_RIGHT ACBLAS_SIDE_RIGHT
+#define CUBLAS_FILL_MODE_UPPER ACBLAS_FILL_MODE_UPPER
+#define CUBLAS_DIAG_NON_UNIT ACBLAS_DIAG_NON_UNIT
+#define CUBLAS_STATUS_SUCCESS ACBLAS_STATUS_SUCCESS
+#define CUBLAS_TF32_TENSOR_OP_MATH ACBLAS_TF32_TENSOR_OP_MATH
+#define CUDA_R_16F HGGC_R_16F
+#define CUDA_R_16BF HGGC_R_16BF
+#define CUDA_R_32F HGGC_R_32F
+
+#define cublasStrsmBatched acblasStrsmBatched
+#define cublasComputeType_t acblasComputeType_t
+#define cublasCreate acblasCreate
+#define cublasDestroy acblasDestroy
+#define cublasGemmEx acblasGemmEx
+#define cublasGemmBatchedEx acblasGemmBatchedEx
+#define cublasGemmStridedBatchedEx acblasGemmStridedBatchedEx
+#define cublasHandle_t acblasHandle_t
+#define cublasSetMathMode acblasSetMathMode
+#define cublasSetPointerMode acblasSetPointerMode
+#define cublasSetStream acblasSetStream
+#define cublasSgemm acblasSgemm
+#define cublasSgemmBatched acblasSgemmBatched
+#define cublasSgemmStridedBatched acblasSgemmStridedBatched
+#define cublasStatus_t acblasStatus_t
+#define cublasOperation_t acblasOperation_t
+#define cublasGetStatusString acblasGetStatusString
+
+#define cudaDataType_t hggcDataType_t
+#define cudaDevAttrCooperativeLaunch hggcDevAttrCooperativeLaunch
+#define cudaDeviceCanAccessPeer hggcDeviceCanAccessPeer
+#define cudaDeviceDisablePeerAccess hggcDeviceDisablePeerAccess
+#define cudaDeviceEnablePeerAccess hggcDeviceEnablePeerAccess
+#define cudaDeviceGetAttribute hggcDeviceGetAttribute
+#define cudaDeviceGetPCIBusId hggcDeviceGetPCIBusId
+#define cudaDeviceProp hggcDeviceProp
+#define cudaDeviceScheduleSpin hggcDeviceScheduleSpin
+#define cudaDeviceSynchronize hggcDeviceSynchronize
+#define cudaError_t hggcError_t
+#define cudaErrorGraphExecUpdateFailure hggcErrorGraphExecUpdateFailure
+#define cudaErrorInvalidDeviceFunction hggcErrorInvalidDeviceFunction
+#define cudaErrorMemoryAllocation hggcErrorMemoryAllocation
+#define cudaErrorNotReady hggcErrorNotReady
+#define cudaErrorPeerAccessAlreadyEnabled hggcErrorPeerAccessAlreadyEnabled
+#define cudaErrorPeerAccessNotEnabled hggcErrorPeerAccessNotEnabled
+#define cudaEventCreateWithFlags hggcEventCreateWithFlags
+#define cudaEventDisableTiming hggcEventDisableTiming
+#define cudaEventRecord hggcEventRecord
+#define cudaEventSynchronize hggcEventSynchronize
+#define cudaEvent_t hggcEvent_t
+#define cudaEventDestroy hggcEventDestroy
+#define cudaFuncAttributeMaxDynamicSharedMemorySize hggcFuncAttributeMaxDynamicSharedMemorySize
+#define cudaFuncSetAttribute hggcFuncSetAttribute
+#define cudaFree hggcFree
+#define cudaFreeHost hggcFreeHost
+#define cudaGetDevice hggcGetDevice
+#define cudaGetDeviceCount hggcGetDeviceCount
+#define cudaGetDeviceProperties hggcGetDeviceProperties
+#define cudaGetErrorString hggcGetErrorString
+#define cudaGetLastError hggcGetLastError
+#define cudaGraphDestroy hggcGraphDestroy
+#define cudaGraphExecDestroy hggcGraphExecDestroy
+#define cudaGraphExec_t hggcGraphExec_t
+#define cudaGraphExecUpdate hggcGraphExecUpdate
+#define cudaGraphExecUpdateResult hggcGraphExecUpdateResult
+#define cudaGraphGetNodes hggcGraphGetNodes
+#define cudaGraphInstantiate hggcGraphInstantiate
+#define cudaGraphKernelNodeGetParams hggcGraphKernelNodeGetParams
+#define cudaGraphKernelNodeSetParams hggcGraphKernelNodeSetParams
+#define cudaGraphLaunch hggcGraphLaunch
+#define cudaGraphNodeGetType hggcGraphNodeGetType
+#define cudaGraphNode_t hggcGraphNode_t
+#define cudaGraphNodeType hggcGraphNodeType
+#define cudaGraphNodeTypeKernel hggcGraphNodeTypeKernel
+#define cudaGraph_t hggcGraph_t
+#define cudaKernelNodeParams hggcKernelNodeParams
+#define cudaHostAlloc hggcHostAlloc
+#define cudaHostAllocMapped hggcHostAllocMapped
+#define cudaHostAllocPortable hggcHostAllocPortable
+#define cudaHostGetDevicePointer hggcHostGetDevicePointer
+#define cudaHostRegister hggcHostRegister
+#define cudaHostRegisterMapped hggcHostRegisterMapped
+#define cudaHostRegisterPortable hggcHostRegisterPortable
+#define cudaHostRegisterReadOnly hggcHostRegisterReadOnly
+#define cudaHostUnregister hggcHostUnregister
+#define cudaLaunchCooperativeKernel hggcLaunchCooperativeKernel
+#define cudaLaunchHostFunc hggcLaunchHostFunc
+#define cudaMalloc hggcMalloc
+#define cudaMallocHost hggcMallocHost
+#define cudaMallocManaged hggcMallocManaged
+#define cudaMemcpy hggcMemcpy
+#define cudaMemcpyAsync hggcMemcpyAsync
+#define cudaMemcpyPeerAsync hggcMemcpyPeerAsync
+#define cudaMemcpy2DAsync hggcMemcpy2DAsync
+#define cudaMemcpyDeviceToDevice hggcMemcpyDeviceToDevice
+#define cudaMemcpyDeviceToHost hggcMemcpyDeviceToHost
+#define cudaMemcpyHostToDevice hggcMemcpyHostToDevice
+#define cudaMemcpyKind hggcMemcpyKind
+#define cudaMemoryTypeHost hggcMemoryTypeHost
+#define cudaPointerAttributes hggcPointerAttributes
+#define cudaPointerGetAttributes hggcPointerGetAttributes
+#define cudaMemset hggcMemset
+#define cudaMemsetAsync hggcMemsetAsync
+#define cudaMemGetInfo hggcMemGetInfo
+#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hggcOccupancyMaxActiveBlocksPerMultiprocessor
+#define cudaOccupancyMaxPotentialBlockSize hggcOccupancyMaxPotentialBlockSize
+#define cudaSetDevice hggcSetDevice
+#define cudaSetDeviceFlags hggcSetDeviceFlags
+#define cudaStreamBeginCapture hggcStreamBeginCapture
+#define cudaStreamCaptureModeRelaxed hggcStreamCaptureModeRelaxed
+#define cudaStreamCaptureStatus hggcStreamCaptureStatus
+#define cudaStreamCaptureStatusNone hggcStreamCaptureStatusNone
+#define cudaStreamCreateWithFlags hggcStreamCreateWithFlags
+#define cudaStreamDestroy hggcStreamDestroy
+#define cudaStreamEndCapture hggcStreamEndCapture
+#define cudaStreamIsCapturing hggcStreamIsCapturing
+#define cudaStreamNonBlocking hggcStreamNonBlocking
+#define cudaStreamPerThread hggcStreamPerThread
+#define cudaStreamQuery hggcStreamQuery
+#define cudaStreamSynchronize hggcStreamSynchronize
+#define cudaStreamWaitEvent hggcStreamWaitEvent
+#define cudaStream_t hggcStream_t
+#define cudaSuccess hggcSuccess
+
+typedef __ppu_bfloat16 nv_bfloat16;
+typedef __ppu_bfloat162 nv_bfloat162;

@@ -6,9 +6,10 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
+#include <unordered_set>
 
 #if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
+#include <emmintrin.h>
 #elif defined(_M_ARM64)
 #include <intrin.h>
 #endif
@@ -882,11 +883,14 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
     CUDA_CHECK(cudaEventRecord(as.event_call, side));
 
 #if CUDART_VERSION >= 13040
-    // the runtime spins while it waits for the copy, the function starts a few us earlier than with cudaLaunchHostFunc
-    CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
-#else
-    CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
+    // cudaLaunchHostFunc_v2 needs a CUDA 13.1 driver (cuLaunchHostFunc_v13010), and the driver can be older than the toolkit
+    if (ggml_cuda_info().driver_version >= 13010) {
+        // the runtime spins while it waits for the copy, the function starts a few us earlier than with cudaLaunchHostFunc
+        CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
+        return;
+    }
 #endif // CUDART_VERSION >= 13040
+    CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
 }
 
 // grid: [rows, chunks of a row]
@@ -1076,6 +1080,233 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 #else
     GGML_UNUSED_VARS(ctx, node);
     return false;
+#endif
+}
+
+void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_CACHE_OVERLAP");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || cgraph == nullptr || cgraph->n_nodes <= 1) {
+        return;
+    }
+
+    auto base_tensor = [](const ggml_tensor * t) {
+        while (t != nullptr && t->view_src != nullptr) {
+            t = t->view_src;
+        }
+        return t;
+    };
+
+    auto is_async_op = [](const ggml_tensor * t, const char * target) {
+        const char * id = ggml_internal_op_id(t);
+        return id != nullptr && strcmp(id, target) == 0;
+    };
+
+    auto reads_any = [](const ggml_tensor * node, const std::vector<const ggml_tensor *> & open) {
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            for (const ggml_tensor * src = node->src[j]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
+                if (std::find(open.begin(), open.end(), src) != open.end()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    auto is_mutating_op = [](const ggml_tensor * t) {
+        if (t->op == GGML_OP_CPY || t->op == GGML_OP_SET || t->op == GGML_OP_SET_ROWS ||
+            t->op == GGML_OP_FILL || t->op == GGML_OP_CUSTOM || t->op == GGML_OP_NONE) {
+            return true;
+        }
+        if (t->view_src != nullptr && !ggml_cuda_is_view_or_noop(t)) {
+            return true; // in-place op
+        }
+        return false;
+    };
+
+    std::vector<const ggml_tensor *> open_fills;
+    std::vector<const ggml_tensor *> open_calls;
+
+    int i = 0;
+    while (i < cgraph->n_nodes) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_cuda_is_view_or_noop(node)) {
+            i++;
+            continue;
+        }
+        if (cache_is_fill(node)) {
+            open_fills.push_back(node);
+            i++;
+            continue;
+        }
+        if (is_async_op(node, "ggml_internal_host_call")) {
+            open_calls.push_back(node);
+            i++;
+            continue;
+        }
+
+        const bool joins_fill = !open_fills.empty() && reads_any(node, open_fills);
+        const bool joins_call = !open_calls.empty() && reads_any(node, open_calls);
+        if (!joins_fill && !joins_call) {
+            i++;
+            continue;
+        }
+
+        // node at index i is the first compute node that joins an open fill or host call.
+        // Scan forward past i for an independent pure parallel branch (e.g. MoE shared expert FFN)
+        // that merges back into the blocked chain, and hoist its backward slice to just before i.
+        constexpr int max_lookahead = 64;
+        const int scan_end = std::min(cgraph->n_nodes, i + max_lookahead);
+
+        std::unordered_set<const ggml_tensor *> blocked;
+        std::unordered_set<const ggml_tensor *> cand_set;
+        std::unordered_set<const ggml_tensor *> mutated_bases;
+        std::vector<int> cand_indices;
+        const ggml_tensor * merge_node = nullptr;
+
+        auto mark_mutated = [&](const ggml_tensor * t) {
+            if (const ggml_tensor * b = base_tensor(t)) {
+                mutated_bases.insert(b);
+            }
+        };
+
+        blocked.insert(node);
+        if (is_mutating_op(node)) {
+            mark_mutated(node);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                mark_mutated(node->src[j]);
+            }
+        }
+
+        for (int k = i + 1; k < scan_end; ++k) {
+            ggml_tensor * cand = cgraph->nodes[k];
+            if (is_async_op(cand, "ggml_internal_cache_assign") ||
+                cache_is_fill(cand) ||
+                is_async_op(cand, "ggml_internal_cache_book") ||
+                is_async_op(cand, "ggml_internal_host_call")) {
+                break;
+            }
+
+            if (is_mutating_op(cand)) {
+                blocked.insert(cand);
+                mark_mutated(cand);
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    mark_mutated(cand->src[j]);
+                }
+                continue;
+            }
+
+            bool can_hoist = (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+            if (can_hoist &&
+                ((!open_fills.empty() && reads_any(cand, open_fills)) ||
+                 (!open_calls.empty() && reads_any(cand, open_calls)))) {
+                can_hoist = false;
+            }
+            if (can_hoist && cand->view_src != nullptr) {
+                if (blocked.count(cand->view_src) || mutated_bases.count(base_tensor(cand->view_src))) {
+                    can_hoist = false;
+                }
+            }
+            for (int j = 0; j < GGML_MAX_SRC && can_hoist; ++j) {
+                const ggml_tensor * s = cand->src[j];
+                if (s == nullptr) {
+                    continue;
+                }
+                if (blocked.count(s) || mutated_bases.count(base_tensor(s))) {
+                    can_hoist = false;
+                }
+            }
+
+            if (can_hoist) {
+                cand_indices.push_back(k);
+                cand_set.insert(cand);
+            } else {
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (cand->src[j] != nullptr && cand_set.count(cand->src[j])) {
+                        merge_node = cand;
+                        break;
+                    }
+                }
+                if (merge_node != nullptr) {
+                    break;
+                }
+                blocked.insert(cand);
+            }
+        }
+
+        if (merge_node != nullptr && !cand_indices.empty()) {
+            // Keep only the backward slice of cand_set that feeds merge_node.
+            std::unordered_set<const ggml_tensor *> needed;
+            std::vector<const ggml_tensor *> stack;
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (merge_node->src[j] != nullptr && cand_set.count(merge_node->src[j])) {
+                    if (needed.insert(merge_node->src[j]).second) {
+                        stack.push_back(merge_node->src[j]);
+                    }
+                }
+            }
+            while (!stack.empty()) {
+                const ggml_tensor * cur = stack.back();
+                stack.pop_back();
+                if (cur->view_src != nullptr && cand_set.count(cur->view_src) && needed.insert(cur->view_src).second) {
+                    stack.push_back(cur->view_src);
+                }
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (cur->src[j] != nullptr && cand_set.count(cur->src[j]) && needed.insert(cur->src[j]).second) {
+                        stack.push_back(cur->src[j]);
+                    }
+                }
+            }
+
+            std::vector<int> hoist_indices;
+            bool has_compute = false;
+            for (int idx : cand_indices) {
+                const ggml_tensor * t = cgraph->nodes[idx];
+                if (needed.count(t)) {
+                    hoist_indices.push_back(idx);
+                    if (!ggml_cuda_is_view_or_noop(t)) {
+                        has_compute = true;
+                    }
+                }
+            }
+
+            if (has_compute && !hoist_indices.empty()) {
+                const int end = hoist_indices.back() + 1;
+                std::vector<ggml_tensor *> reordered;
+                reordered.reserve(end - i);
+                size_t hi = 0;
+                for (int idx = i; idx < end; ++idx) {
+                    if (hi < hoist_indices.size() && hoist_indices[hi] == idx) {
+                        reordered.push_back(cgraph->nodes[idx]);
+                        hi++;
+                    }
+                }
+                hi = 0;
+                for (int idx = i; idx < end; ++idx) {
+                    if (hi < hoist_indices.size() && hoist_indices[hi] == idx) {
+                        hi++;
+                    } else {
+                        reordered.push_back(cgraph->nodes[idx]);
+                    }
+                }
+                std::copy(reordered.begin(), reordered.end(), cgraph->nodes + i);
+                i += (int) hoist_indices.size();
+            }
+        }
+
+        if (joins_fill) {
+            open_fills.clear();
+        }
+        if (joins_call) {
+            open_calls.clear();
+        }
+        i++;
+    }
+#else
+    GGML_UNUSED(cgraph);
 #endif
 }
 

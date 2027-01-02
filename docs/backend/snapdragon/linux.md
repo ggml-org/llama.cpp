@@ -3,7 +3,14 @@
 The cross-compilation is performed using the Snapdragon Linux Docker toolchain image (see
 [github.com/snapdragon-toolchain](https://github.com/snapdragon-toolchain)):
 
-* **Linux toolchain**: `ghcr.io/snapdragon-toolchain/arm64-linux:v0.8`
+* **Linux toolchain**: the digest-pinned `targets.linux.image` in `ggml/src/ggml-hexagon/toolchain.json`.
+
+`linux`, `lnx`, and `ubuntu` select the same ARM64 Linux build profile. The manifest selects Hexagon SDK and Tools versions shared with the other platforms; Linux does not require an Android NDK. Inspect the image or validate an installed SDK with:
+
+```bash
+python3 ggml/src/ggml-hexagon/toolchain.py image --target linux
+python3 ggml/src/ggml-hexagon/toolchain.py validate --target linux
+```
 
 The unified build utility (`scripts/snapdragon/build.py`) automatically pulls
 and orchestrates this container to perform target compilation. You only need to
@@ -18,10 +25,12 @@ The easiest way to build llama.cpp is by using the `scripts/snapdragon/build.py`
 launches the correct compilation Docker container, builds the libraries and tools,
 installs them, and optionally pushes them to your target device.
 
-Build and deploy for a Linux target (using SSH deployment alias `lnx` or `linux`):
+Build and deploy for a Linux target (using SSH deployment alias `lnx`, `linux`, or `ubuntu`):
 ```
 $ ./scripts/snapdragon/build.py --target lnx:user@host --push
 ```
+
+`--toolchain-version` and `--toolchain-url` override container selection. The Linux preset enables Hexagon and disables OpenCL; add `--hex-only` to build only the Hexagon backend and skeletons. For both backends, configure the Linux preset with `-DGGML_OPENCL=ON`, then build and install all targets. `--opencl-only` enables OpenCL and disables Hexagon without validating the Hexagon manifest. `--stub` also skips Hexagon SDK validation. Native builds with `--no-docker` require a configured ARM64 Linux compiler environment and the selected SDK/Tools.
 
 ### Manual CMake Build
 
@@ -29,7 +38,7 @@ Alternatively, you can build llama.cpp manually by entering the cross-compilatio
 
 ```bash
 # Start the cross-compilation container manually:
-~/src/llama.cpp$ docker run -it --rm -u $(id -u):$(id -g) --volume $(pwd):/workspace --platform linux/amd64 ghcr.io/snapdragon-toolchain/arm64-linux:v0.8
+~/src/llama.cpp$ docker run -it --rm -u $(id -u):$(id -g) --volume $(pwd):/workspace --platform linux/amd64 "$(python3 ggml/src/ggml-hexagon/toolchain.py image --target linux)"
 
 # Inside the container, build the project using presets:
 [d]/workspace> cp docs/backend/snapdragon/CMakeUserPresets.json .

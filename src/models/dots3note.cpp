@@ -194,7 +194,8 @@ llama_memory_i * llama_model_dots3note::create_memory(const llama_memory_params 
             cparams.n_ubatch,
             filter_mla,
             filter_lid,
-            nullptr);
+            nullptr,
+            cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 
 llama_rope_params llama_model_dots3note::get_rope_params(const llama_cparams & cparams, int il) const {

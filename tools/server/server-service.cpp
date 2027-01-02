@@ -21,8 +21,74 @@
 #include <unistd.h>
 #endif
 
+// server_service_running() holds the mutex for an instant, only a service still holds it after the retries
+static bool acquire_service_mutex(common_file_lock & mutex) {
+    int n_retries = 2;
+    return mutex.acquire([&]() { return n_retries-- > 0; });
+}
+
+// true only when an existing lock file is held by another process (errors return false)
+static bool is_service_mutex_held(const std::filesystem::path & lock_path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(lock_path, ec)) {
+        return false;
+    }
+    common_file_lock probe(lock_path.string());
+    for (int i = 0; i <= 2; i++) {
+        switch (probe.try_lock()) {
+            case common_file_lock::status::acquired:
+            case common_file_lock::status::error:
+                return false;
+            case common_file_lock::status::busy:
+                if (i == 2) {
+                    return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                break;
+        }
+    }
+    return false;
+}
+
+static std::optional<std::filesystem::path> legacy_service_dir() {
+    if (!common_get_env("LLAMA_HOME").empty()) {
+        return std::nullopt;
+    }
+    try {
+        const auto legacy = fs_get_legacy_config_directory();
+        if (is_service_mutex_held(legacy / "service.lock")) {
+            return legacy;
+        }
+    } catch (const std::exception &) {
+        // ignore missing $HOME / %APPDATA% and fall through to fs_get_data_directory()
+    }
+    return std::nullopt;
+}
+
+static void create_private_dir(const std::filesystem::path & dir) {
+    std::error_code ec;
+    const bool existed = std::filesystem::exists(dir, ec);
+    ec.clear();
+    common_create_directories(dir, ec);
+#if !defined(_WIN32)
+    if (!existed && !ec) {
+        std::filesystem::permissions(dir, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, ec);
+    }
+#else
+    (void) existed;
+#endif
+}
+
 std::filesystem::path server_service_dir() {
-    return fs_get_config_directory();
+    // a service of an older build keeps its files in the old config directory until it stops
+    if (auto legacy = legacy_service_dir()) {
+        return *legacy;
+    }
+    return fs_get_data_directory();
+}
+
+void server_service_create_dir() {
+    create_private_dir(server_service_dir());
 }
 
 std::filesystem::path server_service_lock_path() {
@@ -49,15 +115,11 @@ int server_service_current_pid() {
 #endif
 }
 
-// server_service_running() holds the mutex for an instant, only a service still holds it after the retries
-static bool acquire_service_mutex(common_file_lock & mutex) {
-    int n_retries = 2;
-    return mutex.acquire([&]() { return n_retries-- > 0; });
-}
-
 bool server_service_running() {
-    common_file_lock probe(server_service_mutex_path().string());
-    return !acquire_service_mutex(probe);
+    if (legacy_service_dir().has_value()) {
+        return true;
+    }
+    return is_service_mutex_held(fs_get_data_directory() / "service.lock");
 }
 
 void server_service_pid_kill(int pid) {
@@ -98,8 +160,7 @@ std::optional<server_service_lock> server_service_lock::read() {
 }
 
 void server_service_lock::write() const {
-    std::error_code ec;
-    common_create_directories(server_service_dir(), ec);
+    server_service_create_dir();
     json data = {
         {"pid",   pid},
         {"port",  port},
@@ -108,7 +169,8 @@ void server_service_lock::write() const {
         {"build", build},
         {"args",  args},
     };
-    fs_write_atomic(server_service_lock_path(), data.dump(2));
+    // the args can hold an API key
+    fs_write_atomic(server_service_lock_path(), data.dump(2), /* owner_only */ true);
 }
 
 void server_service_lock::remove(bool force) {
@@ -233,8 +295,15 @@ bool server_service::init(const common_params & params,
         return false;
     }
 
-    // the mutex makes this process the only service of the config directory before anything binds
-    mutex = std::make_unique<common_file_lock>(server_service_mutex_path().string());
+    // the mutex makes this process the only service of the data directory before anything binds
+    if (legacy_service_dir().has_value()) {
+        auto lock = server_service_lock::read();
+        SRV_ERR("a service is already running with pid %d\n", lock.has_value() ? lock->pid : 0);
+        return false;
+    }
+    const auto dir = fs_get_data_directory();
+    create_private_dir(dir);
+    mutex = std::make_unique<common_file_lock>((dir / "service.lock").string());
     if (!acquire_service_mutex(*mutex)) {
         auto lock = server_service_lock::read();
         SRV_ERR("a service is already running with pid %d\n", lock.has_value() ? lock->pid : 0);

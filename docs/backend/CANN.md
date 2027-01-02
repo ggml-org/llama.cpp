@@ -156,12 +156,33 @@ lspci -n | grep -Eo '19e5:d[0-9a-f]{3}' | cut -d: -f2
 
 ## DataType Supports
 
-| DataType               | 910B    | 310P    |
-|:----------------------:|:-------:|:-------:|
+| DataType               | 910B (Atlas A2) / 910C (Atlas A3) | 310P    |
+|:----------------------:|:---------------------------------:|:-------:|
 | FP16                   | Support | Support |
 | Q8_0                   | Support | Partial |
 | Q4_0                   | Support | Partial |
 | BF16                   | Support |    No   |
+| Q4_K                   | Support |    No   |
+| Q5_K                   | Support |    No   |
+| Q4_1                   | Support |    No   |
+| Q5_0                   | Support |    No   |
+| Q5_1                   | Support |    No   |
+| IQ4_XS                 | Support |    No   |
+| IQ4_NL                 | Support |    No   |
+| Q6_K                   | Support |    No   |
+| Q3_K                   | Support |    No   |
+| Q2_K                   | Support |    No   |
+| IQ3_S                  | Support |    No   |
+| IQ1_S                  | Support |    No   |
+| IQ1_M                  | Support |    No   |
+| IQ2_XXS                | Support |    No   |
+| IQ2_XS                 | Support |    No   |
+| IQ2_S                  | Support |    No   |
+| IQ3_XXS                | Support |    No   |
+
+> **910B (Atlas A2) / 910C (Atlas A3) note**
+> - Native antiquant (`aclnnWeightQuantBatchMatmulV2`): `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_XS`, `IQ4_NL`.
+> - Upload-time FP16 dequant (`aclnnMm`, 2D only, controlled by `GGML_CANN_QUANT_DEQUANT_F16`): `Q6_K`, `Q3_K`, `Q2_K`, `IQ3_S`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`.
 
 > **310P note**
 > - `Q8_0`: data transform / buffer path is implemented, and `GET_ROWS` is supported, but quantized `MUL_MAT` / `MUL_MAT_ID` are not supported.
@@ -274,7 +295,8 @@ cmake --build build --config release
 
     **Notes**:
 
-      - On 910B the CANN backend supports FP16, BF16 and Q4_0/Q8_0 models. On 310P, BF16 is not
+      - On 910B (Atlas A2) / 910C (Atlas A3) the CANN backend supports FP16, BF16, and quantized models (`Q4_0`, `Q8_0`,
+        `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`-`Q6_K`, and `IQ1`-`IQ4` formats). On 310P, BF16 is not
         supported and quantized `MUL_MAT` / `MUL_MAT_ID` are not implemented, so only FP16 models
         are supported (see [DataType Supports](#datatype-supports)).
 
@@ -361,3 +383,7 @@ Enable operator fusion during computation, default is false. This option fuses c
 ### GGML_CANN_NO_PINNED
 
 Disable pinned (host-locked) host buffers. When it is set (any value), `aclrtMallocHost` is not called: the CANN host buffer type allocates regular CPU memory instead and the backend reports no `host_buffer` capability, so host-side staging uses pageable memory. Use it when pinned host allocation fails, or when the pinned memory is needed by other processes on the host.
+
+### GGML_CANN_QUANT_DEQUANT_F16
+
+Controls upload-time FP16 dequantization for quantized formats that cannot use the native antiquant path (`Q6_K`, `Q3_K`, `Q2_K`, `IQ3_S`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`). Enabled (`on`) by default. Set to `off` (or `0`) to disable the upload-time FP16 dequant path (avoiding the `2 + native` bytes/weight device memory overhead) and fall back to CPU for those formats.

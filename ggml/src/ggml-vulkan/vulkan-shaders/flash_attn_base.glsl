@@ -23,6 +23,10 @@ layout (constant_id = 15) const uint32_t FaBlockBytesV = 2;
 layout (constant_id = 16) const uint32_t BiasBins = 0;
 // GQA path: query tokens per row tile; 1 = one token per tile
 layout (constant_id = 17) const uint32_t GQA_TOK = 1;
+// Native fp8 FA variants: K dimension of the fp8 coopmat MMA (16 or 32)
+layout (constant_id = 18) const uint32_t FP8_K = 16;
+// Head count per token for folded rows and grouped tile reuse.
+layout (constant_id = 19) const uint32_t GQA_RATIO = 1;
 
 const bool USE_MASK_OPT    = (Flags & 1) != 0;
 const bool MASK_ENABLE     = (Flags & 2) != 0;
@@ -114,7 +118,11 @@ layout (binding = 9) readonly buffer BI {int32_t data_bias_idx[];};
 
 #include "fa_types.glsl"
 
-#if defined(BFLOAT16)
+#if defined(FA_FP8_O_F32)
+// Native fp8 PV variant: the PV accumulator runs in f32
+#define O_TYPE float
+#define O_TYPEV4 vec4
+#elif defined(BFLOAT16)
 #define O_TYPE float
 #define O_TYPEV4 vec4
 #else
@@ -172,7 +180,10 @@ uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
 
 #ifdef FA_KV_ROWS_SHMEM
 const uint32_t kv_rows_sh_size = !USE_KV_ROWS ? 4 : (Bc >= 128 ? Bc : 128);
-shared uint32_t kv_rows_sh[kv_rows_sh_size];
+#ifndef FA_KV_ROWS_SH_EXTRA
+#define FA_KV_ROWS_SH_EXTRA 0
+#endif
+shared uint32_t kv_rows_sh[kv_rows_sh_size + FA_KV_ROWS_SH_EXTRA];
 uint32_t kv_rows_sh_base = 0x80000000u;
 const uint32_t FA_KV_ROW_INVALID = 0xFFFFFFFFu;
 #endif
@@ -255,12 +266,12 @@ void init_indices()
     }
 }
 
-// GQA_TOK > 1: tile row r holds token gqa_iq1 * GQA_TOK + r / gqa_ratio and head iq2 + r % gqa_ratio
+// For folded rows and grouped tile reuse, tile row r holds token gqa_iq1 * GQA_TOK + r / gqa_ratio and head iq2 + r % gqa_ratio
 uint32_t row_tok(const in uint32_t r) {
-    return gqa_iq1 * GQA_TOK + r / p.gqa_ratio;
+    return gqa_iq1 * GQA_TOK + r / GQA_RATIO;
 }
 uint32_t row_head(const in uint32_t r) {
-    return iq2 + r % p.gqa_ratio;
+    return iq2 + r % GQA_RATIO;
 }
 bool row_valid(const in uint32_t r) {
     return r < N && row_tok(r) < p.ne2;
@@ -337,6 +348,12 @@ bool fa_mask_index(uint lin, out uint mask_col) {
 // Bias applied to softmax to stay in fp16 range.
 // Based on ggml-cuda issue https://github.com/ggml-org/llama.cpp/issues/18606
 const float FATTN_KQ_MAX_OFFSET = 3.0f*0.6931f;
+
+const float E4M3_MAX = 448.0f;
+// fp8 P: exp(S - M) <= exp(-FATTN_KQ_MAX_OFFSET) = 0.125, so P * FA_FP8_P_SCALE must stay below E4M3_MAX
+const float FA_FP8_P_SCALE     = 2048.0f;
+const float FA_FP8_P_RSCALE    = 1.0f / FA_FP8_P_SCALE;
+const float FA_FP8_P_SCALE_LOG = 7.6246189861593985f; // ln(FA_FP8_P_SCALE)
 
 // Store the output when doing grouped query attention.
 // Rows index by Q's dimension 2, and the first N rows are valid.

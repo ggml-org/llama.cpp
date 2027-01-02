@@ -54,11 +54,17 @@ struct server_decision_context {
     // max questions and options in one prompt, see llama_n_spans_max(), set after init()
     uint32_t n_spans_max = 0;
 
+    // attention of the context, set after init(): a non-causal prompt must be read whole in one ubatch
+    bool causal_attn = true;
+
     // read the "<arch>.decision.*" metadata, type stays NONE if the model has none
     void init(const llama_model * model);
 
     // true if the questions of a request start with the same tokens, and the model can continue from them
     bool can_share_prompt() const {
+        if (!causal_attn) {
+            return false;
+        }
         switch (type) {
             case COMMON_DECISION_TYPE_OPENJEV:
             case COMMON_DECISION_TYPE_GRANITE_SWITCH:
@@ -82,6 +88,11 @@ struct server_decision_context {
 
     bool is_lfm3_d1() const {
         return type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI;
+    }
+
+    // true if the model reads videos given in "videos" (or as video_url parts of chat messages)
+    bool can_use_videos() const {
+        return type == COMMON_DECISION_TYPE_VLLM_D3;
     }
 
     // true if the prompt of the model has a place for images

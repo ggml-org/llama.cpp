@@ -2244,19 +2244,16 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
     // Matrix multiplication uses HW dims.
     // HC is regarded as batch.
     // weight need transpose.
-    const bool is_int4 = (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K);
-    float      weight_elem_size;
-    if (is_int4) {
-        weight_elem_size = float(sizeof(uint8_t)) / 2;
-    } else if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL) {
-        weight_elem_size = float(sizeof(uint8_t));
-    } else {
-        GGML_ABORT("Only support Q4_0, Q8_0, Q4_K, Q5_K, IQ4_XS and IQ4_NL MUL_MAT");
+    const cann_quant_kind kind = ggml_cann_quant_kind_of(type);
+    if (!ggml_cann_quant_is_antiquant(kind)) {
+        GGML_ABORT("Unsupported quantized type for MUL_MAT");
     }
 
+    const bool is_int4 = ggml_cann_quant_is_int4(kind);
+    float      weight_elem_size = is_int4 ? (float(sizeof(uint8_t)) / 2) : float(sizeof(uint8_t));
+
     // Affine formats carry an antiquant offset array after the scales.
-    // Symmetric types (Q4_0, Q8_0, IQ4_XS, IQ4_NL) pass nullptr for the offset.
-    const bool has_antiquant_offset = (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K);
+    const bool has_antiquant_offset = ggml_cann_quant_has_offset(kind);
     float  weight_nb[]   = { src0->ne[0] * weight_elem_size, weight_elem_size };
     size_t weight_stride = is_int4 ? ((size_t) src0->ne[1] * ((size_t) src0->ne[0] / 2))
                                    : ((size_t) src0->ne[1] * (size_t) src0->ne[0]);
@@ -2306,7 +2303,7 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
     size_t               output_stride = dst->ne[0] * dst->ne[1] * output_elem_size;
 
     // aclnn
-    int64_t              max_elem_size = 65535;
+    int64_t              max_elem_size = GGML_CANN_MATMUL_MAX_ELEM_SIZE;
     int64_t              split_size    = (src0->ne[1] + max_elem_size - 1) / max_elem_size;
     ggml_cann_pool_alloc workspace_allocator(ctx.pool());
     for (int64_t n1 = 0; n1 < src1->ne[3]; n1++) {
@@ -2484,32 +2481,17 @@ void ggml_cann_mul_mat(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
 #endif
             ggml_cann_mat_mul_fp(ctx, dst);
             break;
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q8_0:
-        case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
-        case GGML_TYPE_IQ4_XS:
-        case GGML_TYPE_IQ4_NL:
-            ggml_cann_mul_mat_quant(ctx, dst, type);
+        default: {
+            const cann_quant_kind kind = ggml_cann_quant_kind_of(type);
+            if (ggml_cann_quant_is_antiquant(kind)) {
+                ggml_cann_mul_mat_quant(ctx, dst, type);
+            } else if (kind == cann_quant_kind::DEQUANT_F16 && ggml_cann_dequant_f16_enabled()) {
+                ggml_cann_mul_mat_dequant_f16(ctx, dst);
+            } else {
+                GGML_ABORT("Unsupported type for mul_mat");
+            }
             break;
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_Q4_1:
-        case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q5_1:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS:
-            ggml_cann_mul_mat_dequant_f16(ctx, dst);
-            break;
-        default:
-            GGML_ABORT("Unsupported type for mul_mat");
-            break;
+        }
     }
 }
 

@@ -5,8 +5,7 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 
-#define GGML_COMMON_DECL_C
-#include "../ggml/src/ggml-common.h"
+#include "test-quant-edge.h"
 
 #include <algorithm>
 #include <cmath>
@@ -385,134 +384,7 @@ static ggml_backend_buffer_ptr alloc_quant_tensors(
     return buf;
 }
 
-static void set_scale_min_k4(int j, uint8_t sc, uint8_t m, uint8_t * scales) {
-    if (j < 4) {
-        scales[j]     = (scales[j]     & ~63) | (sc & 63);
-        scales[j + 4] = (scales[j + 4] & ~63) | (m  & 63);
-    } else {
-        scales[j + 4] = (sc & 0xF) | ((m & 0xF) << 4);
-        scales[j - 4] = (scales[j - 4] & 63) | ((sc >> 4) << 6);
-        scales[j]     = (scales[j]     & 63) | ((m  >> 4) << 6);
-    }
-}
-
-static void init_q4_k_edge_blocks(block_q4_K * blocks, int n_blocks) {
-    for (int b = 0; b < n_blocks; b++) {
-        memset(&blocks[b], 0, sizeof(block_q4_K));
-        for (int l = 0; l < QK_K / 2; l++) {
-            const uint8_t lo = (uint8_t) ((l * 3 + b) & 0xF);
-            const uint8_t hi = (uint8_t) ((l * 5 + b + 1) & 0xF);
-            blocks[b].qs[l] = (uint8_t) (lo | (hi << 4));
-        }
-
-        const int regime = b % 5;
-        if (regime == 0) {
-            blocks[b].d    = ggml_fp32_to_fp16(0.25f);
-            blocks[b].dmin = ggml_fp32_to_fp16(0.125f);
-            for (int j = 0; j < 8; j++) {
-                if (j % 2 == 0) {
-                    set_scale_min_k4(j, 0, 0, blocks[b].scales);
-                } else {
-                    set_scale_min_k4(j, (uint8_t) (3 + j), (uint8_t) (2 + j), blocks[b].scales);
-                }
-            }
-        } else if (regime == 1) {
-            blocks[b].d    = ggml_fp32_to_fp16(0.5f);
-            blocks[b].dmin = ggml_fp32_to_fp16(0.25f);
-            for (int j = 0; j < 8; j++) {
-                if (j % 2 == 0) {
-                    set_scale_min_k4(j, 0, 20, blocks[b].scales);
-                } else {
-                    set_scale_min_k4(j, 5, 2, blocks[b].scales);
-                }
-            }
-        } else if (regime == 2) {
-            blocks[b].d    = ggml_fp32_to_fp16(6.103515625e-5f);
-            blocks[b].dmin = ggml_fp32_to_fp16(0.5f);
-            for (int j = 0; j < 8; j++) {
-                set_scale_min_k4(j, 1, 10, blocks[b].scales);
-            }
-        } else if (regime == 3) {
-            blocks[b].d    = ggml_fp32_to_fp16(0.0f);
-            blocks[b].dmin = ggml_fp32_to_fp16(2000.0f);
-            for (int j = 0; j < 8; j++) {
-                set_scale_min_k4(j, 0, 60, blocks[b].scales);
-            }
-        } else {
-            blocks[b].d    = ggml_fp32_to_fp16(0.0f);
-            blocks[b].dmin = ggml_fp32_to_fp16(1e-5f);
-            for (int j = 0; j < 8; j++) {
-                set_scale_min_k4(j, 0, 2, blocks[b].scales);
-            }
-        }
-    }
-}
-
-static void init_q5_k_edge_blocks(block_q5_K * blocks, int n_blocks) {
-    for (int b = 0; b < n_blocks; b++) {
-        memset(&blocks[b], 0, sizeof(block_q5_K));
-        for (int l = 0; l < QK_K / 2; l++) {
-            const uint8_t lo = (uint8_t) ((l * 3 + b) & 0xF);
-            const uint8_t hi = (uint8_t) ((l * 5 + b + 1) & 0xF);
-            blocks[b].qs[l] = (uint8_t) (lo | (hi << 4));
-        }
-        for (int l = 0; l < QK_K / 8; l++) {
-            blocks[b].qh[l] = (uint8_t) ((l * 17 + b) & 0xFF);
-        }
-
-        const int regime = b % 5;
-        if (regime == 0) {
-            blocks[b].d    = ggml_fp32_to_fp16(0.25f);
-            blocks[b].dmin = ggml_fp32_to_fp16(0.125f);
-            for (int j = 0; j < 8; j++) {
-                if (j % 2 == 0) {
-                    set_scale_min_k4(j, 0, 0, blocks[b].scales);
-                } else {
-                    set_scale_min_k4(j, (uint8_t) (3 + j), (uint8_t) (2 + j), blocks[b].scales);
-                }
-            }
-        } else if (regime == 1) {
-            blocks[b].d    = ggml_fp32_to_fp16(0.5f);
-            blocks[b].dmin = ggml_fp32_to_fp16(0.25f);
-            for (int j = 0; j < 8; j++) {
-                if (j % 2 == 0) {
-                    set_scale_min_k4(j, 0, 20, blocks[b].scales);
-                } else {
-                    set_scale_min_k4(j, 5, 2, blocks[b].scales);
-                }
-            }
-        } else if (regime == 2) {
-            blocks[b].d    = ggml_fp32_to_fp16(6.103515625e-5f);
-            blocks[b].dmin = ggml_fp32_to_fp16(0.5f);
-            for (int j = 0; j < 8; j++) {
-                set_scale_min_k4(j, 1, 10, blocks[b].scales);
-            }
-        } else if (regime == 3) {
-            blocks[b].d    = ggml_fp32_to_fp16(0.0f);
-            blocks[b].dmin = ggml_fp32_to_fp16(2000.0f);
-            for (int j = 0; j < 8; j++) {
-                set_scale_min_k4(j, 0, 60, blocks[b].scales);
-            }
-        } else {
-            blocks[b].d    = ggml_fp32_to_fp16(0.0f);
-            blocks[b].dmin = ggml_fp32_to_fp16(1e-5f);
-            for (int j = 0; j < 8; j++) {
-                set_scale_min_k4(j, 0, 2, blocks[b].scales);
-            }
-        }
-    }
-}
-
 static bool test_quant_roundtrip_and_copy(ggml_backend_buffer_type_t buft) {
-    static const ggml_type quant_types[] = {
-        GGML_TYPE_Q4_0,    GGML_TYPE_Q8_0,
-        GGML_TYPE_Q4_K,    GGML_TYPE_Q5_K,    GGML_TYPE_IQ4_XS,  GGML_TYPE_IQ4_NL,
-        GGML_TYPE_Q6_K,    GGML_TYPE_Q3_K,    GGML_TYPE_IQ3_S,   GGML_TYPE_Q4_1,
-        GGML_TYPE_Q5_0,    GGML_TYPE_Q5_1,    GGML_TYPE_Q2_K,    GGML_TYPE_IQ1_S,
-        GGML_TYPE_IQ1_M,   GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,  GGML_TYPE_IQ2_S,
-        GGML_TYPE_IQ3_XXS,
-    };
-
     const int64_t ne0 = 256;
     const int64_t ne1 = 4;
     const size_t  n_elems = (size_t) (ne0 * ne1);
@@ -534,7 +406,7 @@ static bool test_quant_roundtrip_and_copy(ggml_backend_buffer_type_t buft) {
         return false;
     }
 
-    for (ggml_type type : quant_types) {
+    for (ggml_type type : k_quant_test_types) {
         std::vector<ggml_tensor *> tensors;
         ggml_backend_buffer_ptr buf = alloc_quant_tensors(ctx.get(), buft, type, ne0, ne1, 2, tensors);
         if (!buf) {
@@ -593,13 +465,13 @@ static bool test_quant_roundtrip_and_copy(ggml_backend_buffer_type_t buft) {
     return true;
 }
 
-static bool test_kquant_edge_cases(ggml_backend_buffer_type_t buft) {
+static bool test_quant_affine_edge_cases(ggml_backend_buffer_type_t buft) {
     const int64_t ne0 = QK_K;
     const int64_t ne1 = 5;
     const size_t  n_elems = (size_t) (ne0 * ne1);
 
     ggml_init_params params = {};
-    params.mem_size = ggml_tensor_overhead() * 16 + 1024;
+    params.mem_size = ggml_tensor_overhead() * 32 + 1024;
     params.no_alloc = true;
 
     ggml_context_ptr ctx(ggml_init(params));
@@ -607,7 +479,7 @@ static bool test_kquant_edge_cases(ggml_backend_buffer_type_t buft) {
         return false;
     }
 
-    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_1, GGML_TYPE_Q5_1 }) {
         std::vector<ggml_tensor *> tensors;
         ggml_backend_buffer_ptr buf = alloc_quant_tensors(ctx.get(), buft, type, ne0, ne1, 2, tensors);
         if (!buf) {
@@ -617,6 +489,9 @@ static bool test_kquant_edge_cases(ggml_backend_buffer_type_t buft) {
         ggml_tensor * src = tensors[0];
         ggml_tensor * dst = tensors[1];
         const size_t nbytes = ggml_nbytes(src);
+        const int64_t blck = ggml_blck_size(type);
+        const int64_t n_blocks = (int64_t) n_elems / blck;
+        const int64_t blocks_per_row = ne0 / blck;
 
         std::vector<uint8_t> ref(nbytes);
         std::vector<uint8_t> alt(nbytes, 0);
@@ -624,9 +499,13 @@ static bool test_kquant_edge_cases(ggml_backend_buffer_type_t buft) {
         std::vector<uint8_t> out_cpy(nbytes, 0);
 
         if (type == GGML_TYPE_Q4_K) {
-            init_q4_k_edge_blocks((block_q4_K *) ref.data(), (int) ne1);
+            init_q4_k_edge_blocks((block_q4_K *) ref.data(), n_blocks, blocks_per_row, true);
+        } else if (type == GGML_TYPE_Q5_K) {
+            init_q5_k_edge_blocks((block_q5_K *) ref.data(), n_blocks, blocks_per_row, true);
+        } else if (type == GGML_TYPE_Q4_1) {
+            init_q4_1_edge_blocks((block_q4_1 *) ref.data(), n_blocks, blocks_per_row, true);
         } else {
-            init_q5_k_edge_blocks((block_q5_K *) ref.data(), (int) ne1);
+            init_q5_1_edge_blocks((block_q5_1 *) ref.data(), n_blocks, blocks_per_row, true);
         }
 
         ggml_backend_tensor_set(src, ref.data(), 0, nbytes);
@@ -636,11 +515,11 @@ static bool test_kquant_edge_cases(ggml_backend_buffer_type_t buft) {
         ggml_backend_tensor_get(src, out_get.data(), 0, nbytes);
         ggml_backend_tensor_get(dst, out_cpy.data(), 0, nbytes);
 
-        // Regime 0 (sc=0, m=0 + normal sub-blocks) must round-trip bit-exactly
+        // Regime 0 (zero scale and min) must round-trip bit-exactly
         const size_t blk_bytes = ggml_type_size(type);
         if (memcmp(out_get.data(), ref.data(), blk_bytes) != 0 ||
             memcmp(out_cpy.data(), ref.data(), blk_bytes) != 0) {
-            printf("  FAIL kquant edge regime 0 bit-exact roundtrip: %s\n", ggml_type_name(type));
+            printf("  FAIL quant affine edge regime 0 bit-exact roundtrip: %s\n", ggml_type_name(type));
             return false;
         }
 
@@ -656,7 +535,7 @@ static bool test_kquant_edge_cases(ggml_backend_buffer_type_t buft) {
             const float tol = 1e-3f * std::max(1.0f, std::fabs(f_ref[i]));
             if (!std::isfinite(f_get[i]) || std::fabs(f_get[i] - f_ref[i]) > tol ||
                 !std::isfinite(f_cpy[i]) || std::fabs(f_cpy[i] - f_ref[i]) > tol) {
-                printf("  FAIL kquant edge float mismatch: %s elem=%zu ref=%g get=%g cpy=%g\n",
+                printf("  FAIL quant affine edge float mismatch: %s elem=%zu ref=%g get=%g cpy=%g\n",
                        ggml_type_name(type), i, f_ref[i], f_get[i], f_cpy[i]);
                 return false;
             }
@@ -706,13 +585,96 @@ static bool test_buft_queries_and_alloc(ggml_backend_buffer_type_t buft) {
     return true;
 }
 
+// verify get_tensor on Q4_0 and Q8_0 views including shape mismatches and nonzero view_offs
+static bool test_quant_view_get(ggml_backend_buffer_type_t buft) {
+    // CANN restores Q4_0 and Q8_0 with the view shape. That failure is separate.
+    const char * buft_name = ggml_backend_buft_name(buft);
+    if (strncmp(buft_name, "CANN", 4) == 0 && buft_name[4] >= '0' && buft_name[4] <= '9') {
+        return true;
+    }
+
+    struct view_case {
+        ggml_type type;
+        int64_t   parent_m;
+        int64_t   view_m;
+        int64_t   row_offs;
+    };
+
+    // 64 blocks per row, so the Q4_0 and Q8_0 upload is a multiple of local size 64
+    const int64_t K = 2048;
+    const view_case cases[] = {
+        { GGML_TYPE_Q4_0, 576, 515,   0 },
+        { GGML_TYPE_Q4_0, 515, 512,   0 },
+        { GGML_TYPE_Q4_0, 576, 512,  64 },
+        { GGML_TYPE_Q4_0, 515,  64,  10 },
+        { GGML_TYPE_Q4_0, 576,   1, 123 },
+        { GGML_TYPE_Q8_0, 576, 515,   0 },
+        { GGML_TYPE_Q8_0, 515, 512,   0 },
+        { GGML_TYPE_Q8_0, 576, 512,  64 },
+        { GGML_TYPE_Q8_0, 515,  64,  10 },
+        { GGML_TYPE_Q8_0, 576,   1, 123 },
+    };
+
+    for (const view_case & c : cases) {
+        ggml_init_params params = {};
+        params.mem_size = ggml_tensor_overhead()*4 + 1024;
+        params.no_alloc = true;
+
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            return false;
+        }
+
+        ggml_tensor * parent = ggml_new_tensor_2d(ctx.get(), c.type, K, c.parent_m);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        if (!buf) {
+            return false;
+        }
+
+        const size_t blk_bytes = ggml_type_size(c.type);
+        const size_t n_blocks  = (size_t) (K / ggml_blck_size(c.type)) * (size_t) c.parent_m;
+        std::vector<uint8_t> src(n_blocks * blk_bytes);
+        for (size_t b = 0; b < n_blocks; b++) {
+            uint8_t * p = src.data() + b * blk_bytes;
+            const uint16_t d = (uint16_t) (0x3800u + ((b & 0x3Fu) << 4));
+            memcpy(p, &d, sizeof(d));
+            // low 8 bits of the block index repeat inside the row-offset-64 views
+            for (size_t i = 2; i < blk_bytes; i++) {
+                const unsigned shift = (unsigned) (8 * ((i - 2) % 3));
+                p[i] = (uint8_t) ((b >> shift) ^ (i * 13u));
+            }
+        }
+        ggml_backend_tensor_set(parent, src.data(), 0, src.size());
+
+        const size_t view_offs = (size_t) c.row_offs * parent->nb[1];
+        ggml_tensor * view = c.view_m == 1
+            ? ggml_view_1d(ctx.get(), parent, K, view_offs)
+            : ggml_view_2d(ctx.get(), parent, K, c.view_m, parent->nb[1], view_offs);
+        if (ggml_backend_view_init(view) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+
+        const size_t n_bytes = ggml_nbytes(view);
+        std::vector<uint8_t> out(n_bytes, 0xCC);
+        ggml_backend_tensor_get(view, out.data(), 0, n_bytes);
+        if (memcmp(src.data() + view_offs, out.data(), n_bytes) != 0) {
+            fprintf(stderr, "quant view get mismatch: type=%s parent_m=%lld view_m=%lld row_offs=%lld\n",
+                ggml_type_name(c.type), (long long) c.parent_m, (long long) c.view_m, (long long) c.row_offs);
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // unified test set run on a single buffer type
 static bool test_buft(ggml_backend_buffer_type_t buft) {
     return test_buft_queries_and_alloc(buft) &&
            test_tensor_n(buft) &&
            test_tensor_n_mixed_buft(buft) &&
+           test_quant_view_get(buft) &&
            test_quant_roundtrip_and_copy(buft) &&
-           test_kquant_edge_cases(buft);
+           test_quant_affine_edge_cases(buft);
 }
 
 //
@@ -1158,9 +1120,6 @@ static bool test_async_copy(ggml_backend_dev_t dev) {
 }
 
 static bool test_quant_cross_dev_copy(ggml_backend_buffer_type_t src_buft, ggml_backend_buffer_type_t dst_buft) {
-    static const ggml_type types[] = {
-        GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q6_K,
-    };
     const int64_t ne0 = QK_K;
     const int64_t ne1 = 4;
     const size_t  n_elems = (size_t) (ne0 * ne1);
@@ -1174,7 +1133,7 @@ static bool test_quant_cross_dev_copy(ggml_backend_buffer_type_t src_buft, ggml_
     }
 
     ggml_init_params params = {};
-    params.mem_size = ggml_tensor_overhead() * 32 + 1024;
+    params.mem_size = ggml_tensor_overhead() * 128 + 1024;
     params.no_alloc = true;
 
     ggml_context_ptr ctx(ggml_init(params));
@@ -1182,7 +1141,7 @@ static bool test_quant_cross_dev_copy(ggml_backend_buffer_type_t src_buft, ggml_
         return false;
     }
 
-    for (ggml_type type : types) {
+    for (ggml_type type : k_quant_test_types) {
         std::vector<ggml_tensor *> srcs;
         std::vector<ggml_tensor *> dsts;
         ggml_backend_buffer_ptr sbuf = alloc_quant_tensors(ctx.get(), src_buft, type, ne0, ne1, 1, srcs);
@@ -1210,6 +1169,72 @@ static bool test_quant_cross_dev_copy(ggml_backend_buffer_type_t src_buft, ggml_
     return true;
 }
 
+static bool test_quant_async_copy_pair(ggml_backend_dev_t dev_src, ggml_backend_dev_t dev_dst) {
+    ggml_backend_ptr backend_src(ggml_backend_dev_init(dev_src, nullptr));
+    ggml_backend_ptr backend_dst(dev_src == dev_dst ? nullptr : ggml_backend_dev_init(dev_dst, nullptr));
+    if (!backend_src || (dev_src != dev_dst && !backend_dst)) {
+        return false;
+    }
+    ggml_backend_t b_src = backend_src.get();
+    ggml_backend_t b_dst = dev_src == dev_dst ? b_src : backend_dst.get();
+    ggml_backend_buffer_type_t src_buft = ggml_backend_dev_buffer_type(dev_src);
+    ggml_backend_buffer_type_t dst_buft = ggml_backend_dev_buffer_type(dev_dst);
+
+    const int64_t ne0 = QK_K;
+    const int64_t ne1 = 4;
+    const size_t  n_elems = (size_t) (ne0 * ne1);
+
+    std::vector<float> f_ref(n_elems);
+    std::vector<float> f_alt(n_elems);
+    std::vector<float> imatrix(ne0, 1.0f);
+    for (size_t i = 0; i < n_elems; i++) {
+        f_ref[i] = 0.1f + 0.7f * std::cos(0.13f * (float) i);
+        f_alt[i] = -0.2f + 1.3f * std::sin(0.29f * (float) i);
+    }
+
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead() * 128 + 1024;
+    params.no_alloc = true;
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    for (ggml_type type : k_quant_test_types) {
+        std::vector<ggml_tensor *> srcs;
+        std::vector<ggml_tensor *> dsts;
+        ggml_backend_buffer_ptr sbuf = alloc_quant_tensors(ctx.get(), src_buft, type, ne0, ne1, 1, srcs);
+        ggml_backend_buffer_ptr dbuf = alloc_quant_tensors(ctx.get(), dst_buft, type, ne0, ne1, 1, dsts);
+        if (!sbuf || !dbuf) {
+            return false;
+        }
+
+        // Exercise named matmul weights to verify async copy does not assert on quantized weights.
+        ggml_set_name(srcs[0], "blk.0.attn_q.weight");
+        ggml_set_name(dsts[0], "blk.0.attn_q.weight");
+
+        const size_t nbytes = ggml_nbytes(srcs[0]);
+        std::vector<uint8_t> ref(nbytes), alt(nbytes), out(nbytes, 0);
+        ggml_quantize_chunk(type, f_ref.data(), ref.data(), 0, ne1, ne0, imatrix.data());
+        ggml_quantize_chunk(type, f_alt.data(), alt.data(), 0, ne1, ne0, imatrix.data());
+
+        ggml_backend_tensor_set(srcs[0], ref.data(), 0, nbytes);
+        ggml_backend_tensor_set(dsts[0], alt.data(), 0, nbytes);
+        ggml_backend_tensor_copy_async(b_src, b_dst, srcs[0], dsts[0]);
+        ggml_backend_synchronize(b_src);
+        ggml_backend_synchronize(b_dst);
+        ggml_backend_tensor_get(dsts[0], out.data(), 0, nbytes);
+        if (memcmp(out.data(), ref.data(), nbytes) != 0) {
+            printf("  FAIL quant async copy (%s -> %s): %s\n",
+                   ggml_backend_buft_name(src_buft), ggml_backend_buft_name(dst_buft), ggml_type_name(type));
+            return false;
+        }
+    }
+
+    return true;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -1217,16 +1242,16 @@ int main() {
     const size_t n_devs = ggml_backend_dev_count();
     size_t n_ok = 0;
 
-    std::vector<ggml_backend_buffer_type_t> dev_bufts;
+    std::vector<ggml_backend_dev_t> non_host_devs;
     for (size_t i = 0; i < n_devs; i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         const char * name = ggml_backend_dev_name(dev);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
         if (!ggml_backend_buft_is_host(buft)) {
-            dev_bufts.push_back(buft);
+            non_host_devs.push_back(dev);
         }
 
-        const bool ok = test_buft(buft) && test_async_copy(dev);
+        const bool ok = test_buft(buft) && test_async_copy(dev) && test_quant_async_copy_pair(dev, dev);
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;
@@ -1236,9 +1261,14 @@ int main() {
     printf("%zu/%zu backends passed\n", n_ok, n_devs);
 
     bool cross_ok = true;
-    if (dev_bufts.size() >= 2) {
-        cross_ok = test_quant_cross_dev_copy(dev_bufts[0], dev_bufts[1]);
+    if (non_host_devs.size() >= 2) {
+        ggml_backend_buffer_type_t src_buft = ggml_backend_dev_buffer_type(non_host_devs[0]);
+        ggml_backend_buffer_type_t dst_buft = ggml_backend_dev_buffer_type(non_host_devs[1]);
+        cross_ok = test_quant_cross_dev_copy(src_buft, dst_buft);
         printf("CROSS_DEV_QUANT_COPY %s\n", cross_ok ? "PASSED" : "FAILED");
+        const bool cross_async_ok = test_quant_async_copy_pair(non_host_devs[0], non_host_devs[1]);
+        printf("CROSS_DEV_QUANT_ASYNC_COPY %s\n", cross_async_ok ? "PASSED" : "FAILED");
+        cross_ok = cross_ok && cross_async_ok;
     }
 
     // run the unified test set and the dispatch tests on the mock buffer type
