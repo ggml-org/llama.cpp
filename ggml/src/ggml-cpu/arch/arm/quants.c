@@ -812,6 +812,59 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     *s = sumf;
 }
 
+void ggml_vec_dot_mxfp6_e2m3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_MXFP6 == 0);
+    static_assert(QK_MXFP6 == QK8_0, "QK_MXFP6 and QK8_0 must be the same");
+
+    const block_mxfp6_e2m3 * GGML_RESTRICT x = vx;
+    const block_q8_0       * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_MXFP6;
+
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    const int8x16x4_t values = vld1q_s8_x4(kvalues_mxfp6_e2m3);
+    // each 16-bit lane gets the 2 bytes that hold 2 codes, 4 bits too high in the odd lanes
+    static const uint8_t idx_lo[16] = {  0,  1,  1,  2,  3,  4,  4,  5,  6,  7,  7,  8,  9, 10, 10, 11 };
+    static const uint8_t idx_hi[16] = { 12, 13, 13, 14, 15, 16, 16, 17, 18, 19, 19, 20, 21, 22, 22, 23 };
+    static const int16_t shifts[8]  = { 0, -4, 0, -4, 0, -4, 0, -4 };
+    const uint8x16_t ilo = vld1q_u8(idx_lo);
+    const uint8x16_t ihi = vld1q_u8(idx_hi);
+    const int16x8_t  sh  = vld1q_s16(shifts);
+    const uint16x8_t m0  = vdupq_n_u16(0x003F);
+    const uint16x8_t m1  = vdupq_n_u16(0x3F00);
+
+    float sumf = 0;
+    for (int ib = 0; ib < nb; ++ib) {
+        uint8x16x2_t raw;
+        raw.val[0] = vld1q_u8(x[ib].qs);
+        raw.val[1] = vcombine_u8(vld1_u8(x[ib].qs + 16), vdup_n_u8(0));
+
+        // one code per byte, then the int8 values
+        int8x16_t q6[2];
+        for (int h = 0; h < 2; ++h) {
+            const uint16x8_t u = vshlq_u16(vreinterpretq_u16_u8(vqtbl2q_u8(raw, h == 0 ? ilo : ihi)), sh);
+            const uint16x8_t c = vorrq_u16(vandq_u16(u, m0), vandq_u16(vshlq_n_u16(u, 2), m1));
+            q6[h] = vqtbl4q_s8(values, vreinterpretq_u8_u16(c));
+        }
+
+        const int32x4_t p = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), q6[0], vld1q_s8(y[ib].qs)), q6[1], vld1q_s8(y[ib].qs + 16));
+
+        sumf += GGML_CPU_MXFP6_E2M3_SCALE(x[ib].e) * GGML_CPU_FP16_TO_FP32(y[ib].d) * vaddvq_s32(p);
+    }
+    *s = sumf;
+#else
+    UNUSED(nb);
+    UNUSED(x);
+    UNUSED(y);
+    ggml_vec_dot_mxfp6_e2m3_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

@@ -63,6 +63,10 @@ void quantize_row_mxfp4(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, i
     quantize_row_mxfp4_ref(x, y, k);
 }
 
+void quantize_row_mxfp6_e2m3(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_mxfp6_e2m3_ref(x, y, k);
+}
+
 void quantize_row_nvfp4(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_nvfp4_ref(x, y, k);
 }
@@ -331,6 +335,39 @@ void ggml_vec_dot_mxfp4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, 
             sumi2 += y[ib].qs[j + QK_MXFP4/2] * kvalues_mxfp4[x[ib].qs[j] >>  4];
         }
         sumf += d * (sumi1 + sumi2);
+    }
+    *s = sumf;
+}
+
+void ggml_vec_dot_mxfp6_e2m3_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_MXFP6 == 0);
+    static_assert(QK_MXFP6 == QK8_0, "QK_MXFP6 and QK8_0 must be the same");
+
+    const block_mxfp6_e2m3 * GGML_RESTRICT x = vx;
+    const block_q8_0       * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_MXFP6;
+
+    float sumf = 0;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d = GGML_CPU_FP16_TO_FP32(y[ib].d)*GGML_CPU_MXFP6_E2M3_SCALE(x[ib].e);
+
+        int sumi = 0;
+        for (int j = 0; j < QK_MXFP6/4; ++j) {
+            const uint8_t * q = x[ib].qs + 3*j;
+            const uint32_t  u = (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16);
+            sumi += y[ib].qs[4*j + 0] * kvalues_mxfp6_e2m3[(u >>  0) & 0x3F];
+            sumi += y[ib].qs[4*j + 1] * kvalues_mxfp6_e2m3[(u >>  6) & 0x3F];
+            sumi += y[ib].qs[4*j + 2] * kvalues_mxfp6_e2m3[(u >> 12) & 0x3F];
+            sumi += y[ib].qs[4*j + 3] * kvalues_mxfp6_e2m3[(u >> 18) & 0x3F];
+        }
+        sumf += d * sumi;
     }
     *s = sumf;
 }

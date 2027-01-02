@@ -5595,3 +5595,7 @@ blk.35.attn_k.weight q8_0
 blk.35.attn_output.weight q8_0
 blk.35.attn_q.weight q8_0
 blk.35.attn_v.weight q8_0
+
+[MXFP6_E2M3] mxfp6_e2m3
+output.weight q8_0
+token_embd.weight q8_0

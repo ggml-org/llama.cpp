@@ -817,6 +817,27 @@ struct test_mul_mat_id_skip_all : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT with a different scale in every block of a (uniform values give the blocks of a block-scaled type about the same scale)
+struct test_mul_mat_block_exp : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+    std::string vars() override { return test_mul_mat::vars() + ",block_exp=4"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -1.0f, 1.0f, strcmp(t->name, "a") == 0 ? 4 : 0);
+        }
+    }
+};
+
+// MUL_MAT_ID with a different scale in every block of as
+struct test_mul_mat_id_block_exp : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",block_exp=4"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "as"), -1.0f, 1.0f, 4);
+    }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -1256,6 +1277,7 @@ static const ggml_type other_types[] = {
     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+    GGML_TYPE_MXFP6_E2M3,
     GGML_TYPE_BF16,
 };
 
@@ -1410,6 +1432,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (int64_t n : {1, 2, 4, 8, 9, 16}) {
             test_cases.emplace_back(new test_mul_mat_strided_b(type_a, 64, n, 256, 512));
         }
+    }
+
+    // MXFP6 with a different scale in every block, also with K not a multiple of 256
+    for (int64_t n : {1, 8, 32}) {
+        test_cases.emplace_back(new test_mul_mat_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 256, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32,  96, n,  800, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 8, 2, false, 256, n, 1024));
     }
 
     // small K at batch > 8, e.g. LoRA B matrices with K = rank
@@ -2514,6 +2543,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 256, 16, 16, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 32, 13, 17, {2, 2}, {2, 1}, true, true));
     // a transposed b with one column (k = 1) or one row (n = 1) has equal strides
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 32, 13, 1, {2, 2}, {2, 1}, true));
