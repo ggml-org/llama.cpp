@@ -110,12 +110,11 @@ float op_gelu_erf(float a) {
     const float a5_erf = 1.061405429f;
 
     const float SQRT_2_INV = 0.70710678118654752440084436210484f;
-    const float a_div_sqr2 = a * SQRT_2_INV;
-    const float sign_x = sign(a_div_sqr2);
-    const float x = abs(a_div_sqr2);
+    const float x = abs(a * SQRT_2_INV);
     const float t = 1.0f / (1.0f + p_erf * x);
-    const float y = 1.0f - (((((a5_erf * t + a4_erf) * t) + a3_erf) * t + a2_erf) * t + a1_erf) * t * exp(-x * x);
-    return 0.5f * a * (1.0f + sign_x * y);
+    // e is erfc(|a| / sqrt(2)). For a < 0, 1 + erf(a / sqrt(2)) is e: use it directly, not 1 - (1 - e)
+    const float e = (((((a5_erf * t + a4_erf) * t) + a3_erf) * t + a2_erf) * t + a1_erf) * t * exp(-x * x);
+    return 0.5f * a * (a < 0.0f ? e : 2.0f - e);
 }
 
 float op_floor(float x) {
