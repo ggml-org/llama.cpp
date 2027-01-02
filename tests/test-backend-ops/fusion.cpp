@@ -4805,6 +4805,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
 
+    // non-multiple-of-32 channel counts for single-token decode
+    for (int64_t d_conv : {4, 7}) {
+        for (int64_t d_inner : {1, 17, 37}) {
+            test_cases.emplace_back(new test_ssm_conv_bias_silu(
+                GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}, false));
+        }
+    }
+
     for (bool use_silu : {false, true}) {
         for (bool has_state_cpy : {false, true}) {
             for (int64_t n_t : {1, 2, 64, 200}) {
