@@ -4,6 +4,30 @@
 #include <climits>
 #include <initializer_list>
 
+// Copy with a kernel so a graph recording can hold it (it holds NDRange kernels only).
+static void ggml_cl_copy_to_scratch(ggml_backend_opencl_context * backend_ctx, cl_mem src, cl_ulong src_off,
+                                    cl_mem dst, size_t bytes) {
+    cl_kernel k = backend_ctx->cpy.kernel_cpy_f32_f32_flat;
+    if (k == nullptr || bytes % sizeof(float) != 0) {
+        CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, src, dst, src_off, 0, bytes, 0, NULL, NULL));
+        return;
+    }
+    const cl_ulong nelem   = (cl_ulong) (bytes / sizeof(float));
+    const cl_ulong n4      = nelem / 4;
+    const cl_ulong dst_off = 0;
+    CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem),   &src));
+    CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_ulong), &src_off));
+    CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem),   &dst));
+    CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &dst_off));
+    CL_CHECK(clSetKernelArg(k, 4, sizeof(cl_ulong), &nelem));
+    CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_ulong), &n4));
+    const size_t items = (size_t) n4 + ((nelem % 4) ? 1 : 0);
+    const size_t lsz   = MIN((size_t) 64, backend_ctx->max_workgroup_size);
+    size_t global_work_size[] = { ((items + lsz - 1) / lsz) * lsz, 1, 1 };
+    size_t local_work_size[]  = { lsz, 1, 1 };
+    backend_ctx->enqueue_ndrange_kernel(k, 1, global_work_size, local_work_size, nullptr);
+}
+
 void ggml_cl_moe_combine_fused(ggml_backend_t backend, const ggml_tensor * mul, const ggml_tensor * dst) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
     const ggml_tensor * experts = mul->src[0];
@@ -29,8 +53,7 @@ void ggml_cl_moe_combine_fused(ggml_backend_t backend, const ggml_tensor * mul, 
     // copy them into a private scratch so the fused kernel never reads aliased memory.
     const size_t w_bytes = ggml_nbytes(weights);
     backend_ctx->prealloc_moe_combine_w.allocate(backend_ctx->context, w_bytes);
-    CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, ew->data_device, backend_ctx->prealloc_moe_combine_w.buffer,
-                                 off_w, 0, w_bytes, 0, NULL, NULL));
+    ggml_cl_copy_to_scratch(backend_ctx, ew->data_device, off_w, backend_ctx->prealloc_moe_combine_w.buffer, w_bytes);
     cl_mem   w_dev = backend_ctx->prealloc_moe_combine_w.buffer;
     cl_ulong w_off = 0;
 
@@ -163,8 +186,7 @@ void ggml_cl_moe_bias_combine_fused(ggml_backend_t backend, const ggml_tensor * 
 
     const size_t w_bytes = ggml_nbytes(weights);
     backend_ctx->prealloc_moe_combine_w.allocate(backend_ctx->context, w_bytes);
-    CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, ew->data_device, backend_ctx->prealloc_moe_combine_w.buffer,
-                                 off_w, 0, w_bytes, 0, NULL, NULL));
+    ggml_cl_copy_to_scratch(backend_ctx, ew->data_device, off_w, backend_ctx->prealloc_moe_combine_w.buffer, w_bytes);
     cl_mem w_dev = backend_ctx->prealloc_moe_combine_w.buffer;
     cl_ulong w_off = 0;
 
