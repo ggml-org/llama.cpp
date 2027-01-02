@@ -223,7 +223,7 @@ export class MCPService {
 			console.log(`[MCPService][${serverName}] Creating transport...`);
 		}
 
-		const { Client } = await this.loadSdk();
+		const { McpClient } = await this.loadSdk();
 		// a server reached without an Authorization header of the user's own may ask for a sign-in
 		const authProvider = this.createOAuthProvider(serverName, serverConfig, (message) =>
 			onPhase?.(
@@ -265,7 +265,7 @@ export class MCPService {
 		const negotiatesProtocol = transportType === MCPTransportType.STREAMABLE_HTTP;
 		const handshakeTimeoutMs =
 			serverConfig.handshakeTimeoutMs ?? MCP_CLIENT_DEFAULTS.connectionTimeoutMs;
-		const client = new Client(
+		const client = new McpClient(
 			{
 				name: effectiveClientInfo.name,
 				version: effectiveClientInfo.version ?? MCP_CLIENT_DEFAULTS.clientInfo.version
