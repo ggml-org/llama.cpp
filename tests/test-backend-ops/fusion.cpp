@@ -4705,6 +4705,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
 
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 1536, 1, 1, 1 }, 1e-6f, false, false, true));
+    for (auto ne : std::vector<std::array<int64_t, 4>>{ {2048, 1, 1, 1}, {2048, 7, 1, 1}, {2048, 512, 1, 1}, {4096, 3, 2, 1}, {64, 5, 4, 3} }) {
+        test_cases.emplace_back(new test_add_rms_norm_mul(ne));
+    }
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 1, 1 }, 1e-6f, false, false, true));
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 3, 2 }, 1e-6f, false, false, true));
     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 3, 2 }, 1e-6f, false, false, true, false, 1));
@@ -5202,6 +5205,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_moe_router_prec_f32(128, 64, n_tok, 8));
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q4_0, 128, 256, n_tok));
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q8_0, 128, 256, n_tok));
+    }
+
+    // Single-token gate/up + GLU on FFN widths that are a multiple of 64 but not of 128, at a
+    // size where backends switch to their large-weight decode kernels.
+    for (auto [rows, k] : std::vector<std::pair<int64_t, int64_t>>{ {2112, 2048}, {10944, 4096} }) {
+        for (ggml_glu_op glu_op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
+            test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, glu_op, 1, rows, k,
+                false, 1, 1, false, false, true, false, { 1, 1 }));
+        }
     }
 
     for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS}) {
