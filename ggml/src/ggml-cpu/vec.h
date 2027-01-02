@@ -992,8 +992,15 @@ static const float GELU_QUICK_COEF = -1.702f;
 static const float SQRT_2_OVER_PI  = 0.79788456080286535587989211986876f;
 static const float SQRT_2_INV      = 0.70710678118654752440084436210484f;
 
+// 1.0f + tanhf(u) loses digits for x < 0: 30% off at x = -5, 0 below about -5.16.
+// The sigmoid form has no subtraction, so it is taken below -3.
 inline static float ggml_gelu_f32(float x) {
-    return 0.5f*x*(1.0f + tanhf(SQRT_2_OVER_PI*x*(1.0f + GELU_COEF_A*x*x)));
+    const float u = SQRT_2_OVER_PI*x*(1.0f + GELU_COEF_A*x*x);
+    if (x < -3.0f) {
+        const float e = expf(2.0f*u);
+        return x*e/(1.0f + e);
+    }
+    return 0.5f*x*(1.0f + tanhf(u));
 }
 
 inline static void ggml_vec_gelu_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
@@ -1009,10 +1016,10 @@ inline static void ggml_vec_gelu_bf16(const int n, ggml_bf16_t * y, const ggml_b
     }
 }
 
-// 1.0f + erff(x) cancels below about -5.54 and the result collapses to 0.
-// erfcf(-x) has no subtraction but costs more, so it is only taken there.
+// 1.0f + erff(x) loses digits for x < 0: 57% off at x = -5.5, 0 below about -5.54.
+// erfcf(-x) has no subtraction but costs more, so it is only taken below -3.
 inline static float ggml_gelu_erf_f32(float x) {
-    if (x < -5.5f) {
+    if (x < -3.0f) {
         return 0.5f*x*erfcf(-x*SQRT_2_INV);
     }
     return 0.5f*x*(1.0f + erff(x*SQRT_2_INV));
