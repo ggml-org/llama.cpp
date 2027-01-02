@@ -108,7 +108,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		string,
 		{ content: string; extras?: DatabaseMessageExtra[] }
 	>();
-	private preEncodeAbortController: AbortController | null = null;
+	private preEncodeControllers = new Map<string, AbortController>();
+	private preEncodeGenerationByConversation = new Map<string, number>();
 	/** Conversations whose send waited for a compaction: it goes out without measuring again. */
 	private sendsAfterCompaction = new Set<string>();
 
@@ -261,11 +262,26 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			console.error('Failed to add system prompt:', error);
 		}
 	}
-	cancelPreEncode(): void {
-		if (this.preEncodeAbortController) {
-			this.preEncodeAbortController.abort();
-			this.preEncodeAbortController = null;
+	cancelPreEncode(convId?: string): void {
+		if (convId) {
+			this.preEncodeControllers.get(convId)?.abort();
+			this.preEncodeControllers.delete(convId);
+			this.preEncodeGenerationByConversation.set(
+				convId,
+				(this.preEncodeGenerationByConversation.get(convId) ?? 0) + 1
+			);
+
+			return;
 		}
+
+		for (const [id, controller] of this.preEncodeControllers) {
+			controller.abort();
+			this.preEncodeGenerationByConversation.set(
+				id,
+				(this.preEncodeGenerationByConversation.get(id) ?? 0) + 1
+			);
+		}
+		this.preEncodeControllers.clear();
 	}
 	/**
 	 * Whether the branch holds a step to summarize before the steps a
@@ -813,8 +829,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		// a conversation at its threshold is compacted first, and the message goes out after it
 		if (activeConv && (await this.compactBeforeSend(activeConv.id, content, extras))) return;
 
-		// Cancel any in-flight pre-encode request
-		this.cancelPreEncode();
+		// Cancel only this conversation's pre-encode request.
+		if (activeConv) this.cancelPreEncode(activeConv.id);
 
 		// Attachments an extension holds outside the form go with this message, and are cleared at their source
 		const pendingExtras = extensions
@@ -1054,7 +1070,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			resolvedModel = n;
 			const idx = conversationsStore.findMessageIndex(currentMessageId);
 
-			conversationsStore.updateMessageAtIndex(idx, { model: n });
+			if (conversationsStore.activeConversation?.id === convId && idx >= 0)
+				conversationsStore.updateMessageAtIndex(idx, { model: n });
 
 			if (persistImmediately && !modelPersisted) {
 				modelPersisted = true;
@@ -1073,16 +1090,21 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			completionIdRecorded = true;
 			const idx = conversationsStore.findMessageIndex(currentMessageId);
 
-			conversationsStore.updateMessageAtIndex(idx, { completionId: id });
+			if (conversationsStore.activeConversation?.id === convId && idx >= 0)
+				conversationsStore.updateMessageAtIndex(idx, { completionId: id });
+
 			DatabaseService.updateMessage(currentMessageId, { completionId: id }).catch(() => {
 				completionIdRecorded = false;
 			});
 		};
 		const updateStreamingUI = () => {
 			this.setChatStreaming(convId, streamedContent, currentMessageId, effectiveModel);
+
+			if (conversationsStore.activeConversation?.id !== convId) return;
+
 			const idx = conversationsStore.findMessageIndex(currentMessageId);
 
-			conversationsStore.updateMessageAtIndex(idx, { content: streamedContent });
+			if (idx >= 0) conversationsStore.updateMessageAtIndex(idx, { content: streamedContent });
 		};
 		const cleanupStreamingState = () => {
 			this.setChatLoading(convId, false);
@@ -1188,7 +1210,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				// is displayed; otherwise persist the node move straight to the db so a
 				// foreign conv's currNode stays untouched
 				if (conversationsStore.activeConversation?.id === convId) {
-					conversationsStore.updateMessageAtIndex(idx, uiUpdate);
+					if (idx >= 0) conversationsStore.updateMessageAtIndex(idx, uiUpdate);
+
 					await conversationsStore.updateCurrentNode(currentMessageId);
 				} else {
 					await DatabaseService.updateCurrentNode(convId, currentMessageId);
@@ -1197,7 +1220,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			onChunk: (chunk: string) => {
 				streamedContent += chunk;
 				updateStreamingUI();
-				this.setChatReasoning(convId, false);
+
+				if (conversationsStore.activeConversation?.id === convId)
+					this.setChatReasoning(convId, false);
 			},
 			onCompletionId: (id: string) => recordCompletionId(id),
 			onError: async (error: Error) => {
@@ -1243,7 +1268,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				if (finalTimings) {
 					const idx = conversationsStore.findMessageIndex(assistantMessage.id);
 
-					conversationsStore.updateMessageAtIndex(idx, { timings: finalTimings });
+					if (conversationsStore.activeConversation?.id === convId && idx >= 0)
+						conversationsStore.updateMessageAtIndex(idx, { timings: finalTimings });
+
 					DatabaseService.updateMessage(assistantMessage.id, {
 						timings: finalTimings
 					}).catch(console.error);
@@ -1267,10 +1294,14 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				this.setChatStreaming(convId, streamedContent, currentMessageId, effectiveModel);
 				const idx = conversationsStore.findMessageIndex(currentMessageId);
 
-				conversationsStore.updateMessageAtIndex(idx, {
-					reasoningContent: streamedReasoningContent
-				});
-				this.setChatReasoning(convId, true);
+				if (conversationsStore.activeConversation?.id === convId && idx >= 0) {
+					conversationsStore.updateMessageAtIndex(idx, {
+						reasoningContent: streamedReasoningContent
+					});
+				}
+
+				if (conversationsStore.activeConversation?.id === convId)
+					this.setChatReasoning(convId, true);
 			},
 			onTimings: (timings?: ChatMessageTimings, promptProgress?: ChatMessagePromptProgress) => {
 				this.processing.applyStreamTimings(timings, promptProgress, convId);
@@ -1278,15 +1309,19 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			onToolCallsStreaming: (toolCalls) => {
 				const idx = conversationsStore.findMessageIndex(currentMessageId);
 
-				conversationsStore.updateMessageAtIndex(idx, {
-					toolCalls: JSON.stringify(toolCalls)
-				});
+				if (conversationsStore.activeConversation?.id === convId && idx >= 0) {
+					conversationsStore.updateMessageAtIndex(idx, {
+						toolCalls: JSON.stringify(toolCalls)
+					});
+				}
 			},
 			onTurnComplete: (intermediateTimings: ChatMessageTimings) => {
 				// Update the first assistant message with cumulative agentic timings
 				const idx = conversationsStore.findMessageIndex(assistantMessage.id);
 
-				conversationsStore.updateMessageAtIndex(idx, { timings: intermediateTimings });
+				if (conversationsStore.activeConversation?.id === convId && idx >= 0) {
+					conversationsStore.updateMessageAtIndex(idx, { timings: intermediateTimings });
+				}
 			},
 			prepareTurn: async (lastTimings?: ChatMessageTimings) => {
 				// the first step's request was measured before the send
@@ -1299,8 +1334,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				// the next step's message goes under the node, and its request reads from it
 				lastCreatedInFlow = node.id;
 
+				const allMessages = await conversationsStore.getConversationMessages(convId);
+
 				return ChatService.normalizeMessagesForApi(
-					sliceAtLastCompaction([...conversationsStore.activeMessages]),
+					sliceAtLastCompaction([...filterByLeafNodeId(allMessages, lastCreatedInFlow, false)]),
 					effectiveModel
 				);
 			},
@@ -1413,8 +1450,14 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 					if (resolvedModel) uiUpdate.model = resolvedModel;
 
-					conversationsStore.updateMessageAtIndex(idx, uiUpdate);
-					await conversationsStore.updateCurrentNode(currentMessageId);
+					if (conversationsStore.activeConversation?.id === convId) {
+						if (idx >= 0) conversationsStore.updateMessageAtIndex(idx, uiUpdate);
+
+						await conversationsStore.updateCurrentNode(currentMessageId);
+					} else {
+						await DatabaseService.updateCurrentNode(convId, currentMessageId);
+					}
+
 					cleanupStreamingState();
 
 					// Pre-encode conversation in KV cache for faster next turn
@@ -2088,15 +2131,23 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		model?: string | null,
 		summaryTimings?: ChatMessageCompactionTimings
 	): Promise<void> {
-		this.cancelPreEncode();
-		this.preEncodeAbortController = new AbortController();
+		this.cancelPreEncode(convId);
+		const controller = new AbortController();
 
-		const signal = this.preEncodeAbortController.signal;
+		this.preEncodeControllers.set(convId, controller);
+		const signal = controller.signal;
+		const generation = (this.preEncodeGenerationByConversation.get(convId) ?? 0) + 1;
+
+		this.preEncodeGenerationByConversation.set(convId, generation);
 
 		try {
 			const allIdle = await ChatService.areAllSlotsIdle(model, signal);
 
-			if (!allIdle || signal.aborted) {
+			if (
+				!allIdle ||
+				signal.aborted ||
+				generation !== this.preEncodeGenerationByConversation.get(convId)
+			) {
 				if (!signal.aborted) {
 					console.warn('[ChatStore] Compaction pre-encode skipped: slots busy');
 				}
@@ -2106,7 +2157,11 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 			const timings = await this.preEncodeBranch(convId, nodeId, model, signal);
 
-			if (!timings || signal.aborted) {
+			if (
+				!timings ||
+				signal.aborted ||
+				generation !== this.preEncodeGenerationByConversation.get(convId)
+			) {
 				if (!signal.aborted) {
 					console.warn('[ChatStore] Compaction pre-encode returned no timings');
 				}
@@ -2118,6 +2173,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			// size of the context it left behind (timings), so the second is
 			// nested under the first instead of overwriting it.
 			const stamped = summaryTimings ? { ...timings, compaction: summaryTimings } : timings;
+
+			if (generation !== this.preEncodeGenerationByConversation.get(convId)) return;
 
 			await DatabaseService.updateMessage(nodeId, { timings: stamped });
 
@@ -2135,6 +2192,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			if (!isAbortError(err)) {
 				console.warn('[ChatStore] Compaction pre-encode failed:', err);
 			}
+		} finally {
+			if (this.preEncodeControllers.get(convId) === controller)
+				this.preEncodeControllers.delete(convId);
 		}
 	}
 
@@ -2147,21 +2207,33 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		leafId: string,
 		model?: string | null
 	): Promise<void> {
-		this.cancelPreEncode();
-		this.preEncodeAbortController = new AbortController();
+		this.cancelPreEncode(convId);
+		const controller = new AbortController();
 
-		const signal = this.preEncodeAbortController.signal;
+		this.preEncodeControllers.set(convId, controller);
+		const signal = controller.signal;
+		const generation = (this.preEncodeGenerationByConversation.get(convId) ?? 0) + 1;
+
+		this.preEncodeGenerationByConversation.set(convId, generation);
 
 		try {
 			const allIdle = await ChatService.areAllSlotsIdle(model, signal);
 
-			if (!allIdle || signal.aborted) return;
+			if (
+				!allIdle ||
+				signal.aborted ||
+				generation !== this.preEncodeGenerationByConversation.get(convId)
+			)
+				return;
 
 			await this.preEncodeBranch(convId, leafId, model, signal);
 		} catch (err) {
 			if (!isAbortError(err)) {
 				console.warn('[ChatStore] Pre-encode failed:', err);
 			}
+		} finally {
+			if (this.preEncodeControllers.get(convId) === controller)
+				this.preEncodeControllers.delete(convId);
 		}
 	}
 }

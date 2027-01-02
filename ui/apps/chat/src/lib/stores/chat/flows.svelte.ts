@@ -44,7 +44,7 @@ import {
 export interface ChatFlowsHost {
 	processing: ChatProcessingStore;
 	streamConnectionState: StreamConnectionState;
-	cancelPreEncode(): void;
+	cancelPreEncode(convId?: string): void;
 	clearChatStreaming(convId: string, messageId?: string): void;
 	cleanupStreaming(convId: string): void;
 	createAssistantMessage(parentId?: string): Promise<DatabaseMessage>;
@@ -533,7 +533,7 @@ export class ChatMessageFlows {
 
 		if (!activeConv || this.host.isChatLoadingInternal(activeConv.id)) return;
 
-		this.host.cancelPreEncode();
+		this.host.cancelPreEncode(activeConv.id);
 		const result = this.getMessageByIdWithRole(messageId, MessageRole.ASSISTANT);
 
 		if (!result) return;
@@ -571,7 +571,7 @@ export class ChatMessageFlows {
 
 		if (!activeConv || this.host.isChatLoadingInternal(activeConv.id)) return;
 
-		this.host.cancelPreEncode();
+		this.host.cancelPreEncode(activeConv.id);
 		try {
 			const idx = conversationsStore.findMessageIndex(messageId);
 
@@ -697,7 +697,7 @@ export class ChatMessageFlows {
 
 		if (!anchor) return;
 
-		this.host.cancelPreEncode();
+		this.host.cancelPreEncode(activeConv.id);
 		this.host.setChatLoading(activeConv.id, true);
 		this.host.clearChatStreaming(activeConv.id);
 		try {
