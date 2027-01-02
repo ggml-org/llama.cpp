@@ -18,6 +18,17 @@ find_package(CUDAToolkit)
 if (CUDAToolkit_FOUND)
     message(STATUS "CUDA Toolkit found")
 
+    # FindCUDAToolkit can take libcudart from a system dir with another CUDA major version than nvcc
+    if (NOT WIN32 AND CUDA_CUDART)
+        get_filename_component(GGML_CUDA_CUDART_REALPATH "${CUDA_CUDART}" REALPATH)
+        if (GGML_CUDA_CUDART_REALPATH MATCHES "libcudart\\.so\\.([0-9]+)" AND NOT CMAKE_MATCH_1 STREQUAL CUDAToolkit_VERSION_MAJOR)
+            message(FATAL_ERROR
+                "CUDA runtime ${GGML_CUDA_CUDART_REALPATH} does not match CUDA Toolkit ${CUDAToolkit_VERSION} (${CUDAToolkit_BIN_DIR}). "
+                "Kernels compiled with this nvcc can fail at launch with this runtime. "
+                "Set CUDAToolkit_ROOT to the toolkit directory, e.g. -DCUDAToolkit_ROOT=${CUDAToolkit_LIBRARY_ROOT}")
+        endif()
+    endif()
+
     if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         # native == GPUs available at build time
         # 50     == Maxwell, lowest CUDA 12 standard
