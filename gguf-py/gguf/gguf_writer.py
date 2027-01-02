@@ -1503,7 +1503,6 @@ class GGUFWriter:
 
         if not isinstance(value, str):
             template_default = None
-            template_names = set()
 
             for choice in value:
                 name = choice.get('name', '')
@@ -1516,11 +1515,13 @@ class GGUFWriter:
                     if name == 'default':
                         template_default = template
                     else:
-                        template_names.add(name)
                         self.add_string(Keys.Tokenizer.CHAT_TEMPLATE_N.format(name=name), template)
 
-            if template_names:
-                self.add_array(Keys.Tokenizer.CHAT_TEMPLATES, list(template_names))
+            # Include named templates added by earlier calls, in the order they were written.
+            prefix = Keys.Tokenizer.CHAT_TEMPLATE_N.format(name="")
+            template_names = [key.removeprefix(prefix) for key in self.kv_data[0] if key.startswith(prefix)]
+            self.remove_key(Keys.Tokenizer.CHAT_TEMPLATES)
+            self.add_array(Keys.Tokenizer.CHAT_TEMPLATES, template_names)
 
             if template_default is None:
                 return

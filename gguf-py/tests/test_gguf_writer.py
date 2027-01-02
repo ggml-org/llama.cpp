@@ -7,6 +7,30 @@ import pytest
 from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType, quantize, dequantize
 
 
+def test_named_chat_templates_across_calls(tmp_path):
+    path = tmp_path / "templates.gguf"
+    writer = GGUFWriter(path, "llama")
+    writer.add_chat_template([
+        {"name": "default", "template": "chat"},
+        {"name": "tool-use", "template": "tools"},
+    ])
+    writer.add_chat_template([
+        {"name": "asr", "template": "transcribe"},
+        {"name": "empty", "template": ""},
+        {"name": "tts", "template": "speak"},
+    ])
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    fields = GGUFReader(path).fields
+    assert fields["tokenizer.chat_template"].contents() == "chat"
+    assert fields["tokenizer.chat_templates"].contents() == ["tool_use", "asr", "tts"]
+    assert fields["tokenizer.chat_template.tool_use"].contents() == "tools"
+    assert "tokenizer.chat_template.empty" not in fields
+
+
 @pytest.mark.parametrize("use_temp_file", [False, True])
 def test_tensor_filter_preserves_data_offsets(tmp_path, use_temp_file):
     path = tmp_path / "filtered.gguf"
