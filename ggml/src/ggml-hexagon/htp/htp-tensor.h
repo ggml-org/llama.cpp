@@ -19,7 +19,9 @@
 #define HTP_TENSOR_TILE_SIZE_Q5_0   704
 #define HTP_TENSOR_TILE_SIZE_Q5_1   768
 #define HTP_TENSOR_TILE_SIZE_Q8_0   1088
-#define HTP_TENSOR_TILE_SIZE_IQ4_NL 576
+#define HTP_TENSOR_TILE_SIZE_IQ4_NL  576
+#define HTP_TENSOR_TILE_SIZE_IQ3_S   576
+#define HTP_TENSOR_TILE_SIZE_IQ3_XXS 576
 #define HTP_TENSOR_TILE_SIZE_MXFP4  544
 #define HTP_TENSOR_TILE_SIZE_NVFP4  576
 #define HTP_TENSOR_TILE_SIZE_IQ2_XXS    264
@@ -44,7 +46,7 @@
 #define HTP_TENSOR_TILE_K_Q2_0      64
 #define HTP_TENSOR_TILE_SIZE_Q2_0   576
 
-// Tiled weight tensor layouts (Q4_0, Q5_0, Q5_1, Q8_0, IQ4_NL, MXFP4, NVFP4, F8_E4M3, IQ2_XXS, Q1_0, Q2_0, K-quants):
+// Tiled weight tensor layouts (Q4_0, Q5_0, Q5_1, Q8_0, IQ4_NL, IQ3_S, IQ3_XXS, MXFP4, NVFP4, F8_E4M3, IQ2_XXS, Q1_0, Q2_0, K-quants):
 // See docs/backend/snapdragon/developer.md ("Tiled Weight Formats").
 
 struct htp_tensor_mdev_range {
@@ -109,7 +111,9 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
     switch (type) {
         case HTP_TYPE_Q4_0:   return HTP_TENSOR_TILE_SIZE_Q4_0;
         case HTP_TYPE_IQ4_NL:
-        case HTP_TYPE_IQ4_XS: return HTP_TENSOR_TILE_SIZE_IQ4_NL;
+        case HTP_TYPE_IQ4_XS:  return HTP_TENSOR_TILE_SIZE_IQ4_NL;
+        case HTP_TYPE_IQ3_S:   return HTP_TENSOR_TILE_SIZE_IQ3_S;
+        case HTP_TYPE_IQ3_XXS: return HTP_TENSOR_TILE_SIZE_IQ3_XXS;
         case HTP_TYPE_Q4_1:   return HTP_TENSOR_TILE_SIZE_Q4_1;
         case HTP_TYPE_Q5_0:   return HTP_TENSOR_TILE_SIZE_Q5_0;
         case HTP_TYPE_Q5_1:   return HTP_TENSOR_TILE_SIZE_Q5_1;
@@ -169,7 +173,9 @@ static inline uint32_t htp_tensor_get_row_size(int type, uint32_t ne00) {
         case HTP_TYPE_Q4_K:   return (ne00 / 256) * 144;
         case HTP_TYPE_Q5_K:   return (ne00 / 256) * 176;
         case HTP_TYPE_Q6_K:   return (ne00 / 256) * 210;
-        case HTP_TYPE_IQ4_XS: return (ne00 / 256) * 136;
+        case HTP_TYPE_IQ4_XS:  return (ne00 / 256) * 136;
+        case HTP_TYPE_IQ3_S:   return (ne00 / 256) * 110;
+        case HTP_TYPE_IQ3_XXS: return (ne00 / 256) * 98;
         case HTP_TYPE_Q1_0:   return (ne00 / HTP_TENSOR_TILE_K_Q1_0) * 18;
         case HTP_TYPE_I32:    return ne00 * 4;
         case HTP_TYPE_I64:    return ne00 * 8;

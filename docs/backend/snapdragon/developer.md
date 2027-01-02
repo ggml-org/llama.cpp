@@ -108,6 +108,18 @@ columns `k = 0..31` are split into 8 groups `g = k / 4` of 4 consecutive columns
   - **Quants**: the 4-bit indices of the 32-element group, same layout as `IQ4_NL`.
   - **Scales**: 32 FP16 values, storing `d * (ls - 32)` of the group for each row (rounded to FP16, so the tile is larger than `block_iq4_xs` and not bit-exact).
 
+- **IQ3_S** (576 bytes per tile, `HTP_TENSOR_TILE_SIZE_IQ3_S`):
+  - **Quants** (bytes 0..511, 512 bytes):
+    Same 4-K-grouped nibble layout as `IQ4_NL`, storing 4-bit indices `q = (w + 15) / 2` for the expanded signed odd weights `w in {-15, -13, ..., +15}`.
+  - **Scales** (bytes 512..575, 64 bytes):
+    32 FP16 values, storing `d * (1 + 2 * ls)` of the 32-element group for each row (rounded to FP16, so the tile is larger than `block_iq3_s` and not bit-exact).
+
+- **IQ3_XXS** (576 bytes per tile, `HTP_TENSOR_TILE_SIZE_IQ3_XXS`):
+  - **Quants** (bytes 0..511, 512 bytes):
+    Same 4-K-grouped nibble layout as `IQ4_NL`, storing 4-bit indices for the 16 expanded signed weights `w in {-62, -52, -44, -36, -28, -20, -12, -4, +4, +12, +20, +28, +36, +44, +52, +62}`.
+  - **Scales** (bytes 512..575, 64 bytes):
+    32 FP16 values, storing `d * (0.5 + ls) * 0.5` of the 32-element group for each row (rounded to FP16, so the tile is larger than `block_iq3_xxs` and not bit-exact).
+
 - **MXFP4** (544 bytes per tile, `HTP_TENSOR_TILE_SIZE_MXFP4`):
   - **Quants** (bytes 0..511, 512 bytes):
     Same 4-K-grouped nibble layout as `Q4_0`, storing 4-bit OCP Microscaling FP4 (E2M1) values.

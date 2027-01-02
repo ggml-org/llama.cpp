@@ -63,6 +63,16 @@ static const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_x8_lut[128] = 
     0,    0, 0xf8, 0, 0xf0, 0, 0xe8, 0, 0xe0, 0, 0xd0, 0, 0xc0, 0, 0xa0, 0,
 };
 
+static const uint8_t __attribute__((aligned(VLEN))) kvalues_iq3s_x8_lut[128] = {
+    0x88, 0, 0x98, 0, 0xa8, 0, 0xb8, 0, 0xc8, 0, 0xd8, 0, 0xe8, 0, 0xf8, 0,
+    0x08, 0, 0x18, 0, 0x28, 0, 0x38, 0, 0x48, 0, 0x58, 0, 0x68, 0, 0x78, 0,
+};
+
+static const uint8_t __attribute__((aligned(VLEN))) kvalues_iq3xxs_x2_lut[128] = {
+    0x84, 0, 0x98, 0, 0xa8, 0, 0xb8, 0, 0xc8, 0, 0xd8, 0, 0xe8, 0, 0xf8, 0,
+    0x08, 0, 0x18, 0, 0x28, 0, 0x38, 0, 0x48, 0, 0x58, 0, 0x68, 0, 0x7c, 0,
+};
+
 // Rudin-Shapiro-32 sign sequence (max |H_32(D)| = 8 vs 32) to prevent DC spikes on one-sided activations.
 static const uint32_t hmx_w8a8_fwht32_rs_s8[8] = {
     0xff010101u, 0x01ff0101u, 0xff010101u, 0xff01ffffu,
@@ -929,20 +939,23 @@ static __attribute__((always_inline)) inline void rescale_q5_0_weight_superblock
 }
 DEFINE_RESCALE_WEIGHT_SUPERBLOCK_BOTH_ENTRIES(q5_0)
 
-static __attribute__((always_inline)) inline void rescale_iq4_nl_weight_superblock_impl(
+static __attribute__((always_inline)) inline void rescale_4bit_lut_weight_superblock_impl(
         const uint8_t * restrict src_base,
         uint8_t * restrict dst_wt,
         float * restrict dst_scales,
         HVX_Vector * restrict bias_out,
         uint32_t tiles_per_group,
         size_t dst_tile_stride,
-        bool use_fwht) {
+        bool use_fwht,
+        const uint8_t * restrict lut_ptr,
+        float scale_fwht,
+        float scale_plain) {
 
     assert(tiles_per_group >= 2 && (tiles_per_group & 1) == 0);
 
     const size_t     tile_stride     = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ4_NL);
     const size_t     dst_stride_vecs = dst_tile_stride / sizeof(HVX_Vector);
-    const HVX_Vector v_lut           = *(const HVX_Vector *) kvalues_iq4nl_lut;
+    const HVX_Vector v_lut           = *(const HVX_Vector *) lut_ptr;
     HVX_Vector       v_max_sc        = hmx_w8a8_scan_max_f16_scales(src_base, tile_stride, 512, tiles_per_group);
 
     HVX_Vector v_max_sf, v_inv127_qf;
@@ -962,11 +975,10 @@ static __attribute__((always_inline)) inline void rescale_iq4_nl_weight_superblo
         tile_dst += dst_stride_vecs;
     }
 
-    hmx_w8a8_emit_scales_and_bias(v_max_sf, use_fwht ? (32.0f / 127.0f) : (128.0f / 127.0f), v_sum_w, v_l1_w, dst_scales, bias_out);
+    hmx_w8a8_emit_scales_and_bias(v_max_sf, use_fwht ? scale_fwht : scale_plain, v_sum_w, v_l1_w, dst_scales, bias_out);
 }
-DEFINE_RESCALE_WEIGHT_SUPERBLOCK_BOTH_ENTRIES(iq4_nl)
 
-static __attribute__((always_inline)) inline void rescale_iq4_nl_weight_subblock_range_impl(
+static __attribute__((always_inline)) inline void rescale_4bit_lut_weight_subblock_range_impl(
         const uint8_t * restrict src_base,
         uint8_t * restrict dst_wt,
         size_t dst_tile_stride,
@@ -976,13 +988,14 @@ static __attribute__((always_inline)) inline void rescale_iq4_nl_weight_subblock
         HVX_Vector * restrict max_sf_out,
         HVX_Vector * restrict sum_w_out,
         HVX_Vector * restrict l1_w_out,
-        bool use_fwht) {
+        bool use_fwht,
+        const uint8_t * restrict lut_ptr) {
 
     assert(kt_lo < kt_hi && kt_hi <= tiles_per_group);
 
     const size_t     tile_stride     = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ4_NL);
     const size_t     dst_stride_vecs = dst_tile_stride / sizeof(HVX_Vector);
-    const HVX_Vector v_lut           = *(const HVX_Vector *) kvalues_iq4nl_lut;
+    const HVX_Vector v_lut           = *(const HVX_Vector *) lut_ptr;
     HVX_Vector       v_max_sc        = hmx_w8a8_scan_max_f16_scales(src_base, tile_stride, 512, tiles_per_group);
 
     HVX_Vector v_max_sf, v_inv127_qf;
@@ -1010,7 +1023,57 @@ static __attribute__((always_inline)) inline void rescale_iq4_nl_weight_subblock
     *sum_w_out  = v_sum_w;
     *l1_w_out   = v_l1_w;
 }
+
+static __attribute__((always_inline)) inline void rescale_iq4_nl_weight_superblock_impl(
+        const uint8_t * restrict src_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
+        HVX_Vector * restrict bias_out, uint32_t tiles_per_group, size_t dst_tile_stride, bool use_fwht) {
+    rescale_4bit_lut_weight_superblock_impl(src_base, dst_wt, dst_scales, bias_out, tiles_per_group, dst_tile_stride,
+                                            use_fwht, kvalues_iq4nl_lut, 32.0f / 127.0f, 128.0f / 127.0f);
+}
+DEFINE_RESCALE_WEIGHT_SUPERBLOCK_BOTH_ENTRIES(iq4_nl)
+
+static __attribute__((always_inline)) inline void rescale_iq4_nl_weight_subblock_range_impl(
+        const uint8_t * restrict src_base, uint8_t * restrict dst_wt, size_t dst_tile_stride,
+        uint32_t tiles_per_group, uint32_t kt_lo, uint32_t kt_hi,
+        HVX_Vector * restrict max_sf_out, HVX_Vector * restrict sum_w_out, HVX_Vector * restrict l1_w_out, bool use_fwht) {
+    rescale_4bit_lut_weight_subblock_range_impl(src_base, dst_wt, dst_tile_stride, tiles_per_group, kt_lo, kt_hi,
+                                                max_sf_out, sum_w_out, l1_w_out, use_fwht, kvalues_iq4nl_lut);
+}
 DEFINE_RESCALE_WEIGHT_SUBBLOCK_BOTH_ENTRIES(iq4_nl)
+
+static __attribute__((always_inline)) inline void rescale_iq3_s_weight_superblock_impl(
+        const uint8_t * restrict src_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
+        HVX_Vector * restrict bias_out, uint32_t tiles_per_group, size_t dst_tile_stride, bool use_fwht) {
+    rescale_4bit_lut_weight_superblock_impl(src_base, dst_wt, dst_scales, bias_out, tiles_per_group, dst_tile_stride,
+                                            use_fwht, kvalues_iq3s_x8_lut, 4.0f / 127.0f, 16.0f / 127.0f);
+}
+DEFINE_RESCALE_WEIGHT_SUPERBLOCK_BOTH_ENTRIES(iq3_s)
+
+static __attribute__((always_inline)) inline void rescale_iq3_s_weight_subblock_range_impl(
+        const uint8_t * restrict src_base, uint8_t * restrict dst_wt, size_t dst_tile_stride,
+        uint32_t tiles_per_group, uint32_t kt_lo, uint32_t kt_hi,
+        HVX_Vector * restrict max_sf_out, HVX_Vector * restrict sum_w_out, HVX_Vector * restrict l1_w_out, bool use_fwht) {
+    rescale_4bit_lut_weight_subblock_range_impl(src_base, dst_wt, dst_tile_stride, tiles_per_group, kt_lo, kt_hi,
+                                                max_sf_out, sum_w_out, l1_w_out, use_fwht, kvalues_iq3s_x8_lut);
+}
+DEFINE_RESCALE_WEIGHT_SUBBLOCK_BOTH_ENTRIES(iq3_s)
+
+static __attribute__((always_inline)) inline void rescale_iq3_xxs_weight_superblock_impl(
+        const uint8_t * restrict src_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
+        HVX_Vector * restrict bias_out, uint32_t tiles_per_group, size_t dst_tile_stride, bool use_fwht) {
+    rescale_4bit_lut_weight_superblock_impl(src_base, dst_wt, dst_scales, bias_out, tiles_per_group, dst_tile_stride,
+                                            use_fwht, kvalues_iq3xxs_x2_lut, 16.0f / 127.0f, 64.0f / 127.0f);
+}
+DEFINE_RESCALE_WEIGHT_SUPERBLOCK_BOTH_ENTRIES(iq3_xxs)
+
+static __attribute__((always_inline)) inline void rescale_iq3_xxs_weight_subblock_range_impl(
+        const uint8_t * restrict src_base, uint8_t * restrict dst_wt, size_t dst_tile_stride,
+        uint32_t tiles_per_group, uint32_t kt_lo, uint32_t kt_hi,
+        HVX_Vector * restrict max_sf_out, HVX_Vector * restrict sum_w_out, HVX_Vector * restrict l1_w_out, bool use_fwht) {
+    rescale_4bit_lut_weight_subblock_range_impl(src_base, dst_wt, dst_tile_stride, tiles_per_group, kt_lo, kt_hi,
+                                                max_sf_out, sum_w_out, l1_w_out, use_fwht, kvalues_iq3xxs_x2_lut);
+}
+DEFINE_RESCALE_WEIGHT_SUBBLOCK_BOTH_ENTRIES(iq3_xxs)
 
 static __attribute__((always_inline)) inline void rescale_q1_0_weight_superblock_impl(
         const uint8_t * restrict src_base,
@@ -1820,6 +1883,16 @@ static inline void resolve_int_weight_rescale_fns(
             RESOLVE_RESCALE_FNS(iq4_nl);
             *fn_range  = use_fwht ? rescale_iq4_nl_fwht32_weight_subblock_range : rescale_iq4_nl_weight_subblock_range;
             *scale_mul = use_fwht ? (32.0f / 127.0f) : (128.0f / 127.0f);
+            break;
+        case HTP_TYPE_IQ3_S:
+            RESOLVE_RESCALE_FNS(iq3_s);
+            *fn_range  = use_fwht ? rescale_iq3_s_fwht32_weight_subblock_range : rescale_iq3_s_weight_subblock_range;
+            *scale_mul = use_fwht ? (4.0f / 127.0f) : (16.0f / 127.0f);
+            break;
+        case HTP_TYPE_IQ3_XXS:
+            RESOLVE_RESCALE_FNS(iq3_xxs);
+            *fn_range  = use_fwht ? rescale_iq3_xxs_fwht32_weight_subblock_range : rescale_iq3_xxs_weight_subblock_range;
+            *scale_mul = use_fwht ? (16.0f / 127.0f) : (64.0f / 127.0f);
             break;
         case HTP_TYPE_MXFP4:   RESOLVE_RESCALE_FNS(mxfp4);   break;
         case HTP_TYPE_Q5_0:    RESOLVE_RESCALE_FNS(q5_0);    break;

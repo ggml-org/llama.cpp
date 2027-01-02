@@ -13,7 +13,8 @@ static inline bool htp_is_tiled_weight_type(enum ggml_type type) {
            type == GGML_TYPE_Q5_0  || type == GGML_TYPE_Q5_1   ||
            type == GGML_TYPE_MXFP4 || type == GGML_TYPE_IQ4_NL ||
            type == GGML_TYPE_NVFP4 || type == GGML_TYPE_IQ2_XXS ||
-           type == GGML_TYPE_IQ4_XS ||
+           type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ3_S  ||
+           type == GGML_TYPE_IQ3_XXS ||
            type == GGML_TYPE_Q8_0  || type == GGML_TYPE_Q6_K   ||
            type == GGML_TYPE_Q2_K  || type == GGML_TYPE_Q3_K   ||
            type == GGML_TYPE_Q4_K  || type == GGML_TYPE_Q5_K   ||
@@ -42,7 +43,7 @@ static inline bool htp_is_tiled_weight_tensor(const struct ggml_tensor * t) {
 }
 
 // Size of one tiled row in the DSP tiled layout. The Q3_K..Q6_K tiles store uncompressed scales/mins,
-// so they are larger than the ggml blocks, and IQ4_XS is stored as IQ4_NL tiles.
+// so they are larger than the ggml blocks; IQ4_XS is stored as IQ4_NL tiles and IQ3_S/IQ3_XXS as 4-bit LUT tiles.
 // For the other tiled types (Q2_K included) the tile has the same size.
 static inline size_t htp_tiled_row_size(enum ggml_type type, int64_t ne0) {
     if (type == GGML_TYPE_F16 || type == GGML_TYPE_F32 || type == GGML_TYPE_BF16) {
@@ -65,6 +66,12 @@ static inline size_t htp_tiled_row_size(enum ggml_type type, int64_t ne0) {
     }
     if (type == GGML_TYPE_IQ4_XS) {
         return (size_t) (ne0 / 32) * (HTP_TENSOR_TILE_SIZE_IQ4_NL / 32);
+    }
+    if (type == GGML_TYPE_IQ3_S) {
+        return (size_t) (ne0 / 32) * (HTP_TENSOR_TILE_SIZE_IQ3_S / 32);
+    }
+    if (type == GGML_TYPE_IQ3_XXS) {
+        return (size_t) (ne0 / 32) * (HTP_TENSOR_TILE_SIZE_IQ3_XXS / 32);
     }
     return ggml_row_size(type, ne0);
 }

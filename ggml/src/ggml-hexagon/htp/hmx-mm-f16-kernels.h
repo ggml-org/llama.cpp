@@ -12,6 +12,16 @@ static const __fp16 iq4_nl_to_fp16_lut[64] __attribute__((aligned(VLEN))) = {
     1,    0, 13,   0, 25,  0, 38,  0, 53,  0, 69,  0, 89,  0, 113, 0,
 };
 
+static const __fp16 iq3_s_to_fp16_lut[64] __attribute__((aligned(VLEN))) = {
+    -15, 0, -13, 0, -11, 0, -9, 0, -7, 0, -5, 0, -3, 0, -1, 0,
+    1,   0, 3,   0, 5,   0, 7,  0, 9,  0, 11, 0, 13, 0, 15, 0,
+};
+
+static const __fp16 iq3_xxs_to_fp16_lut[64] __attribute__((aligned(VLEN))) = {
+    -62, 0, -52, 0, -44, 0, -36, 0, -28, 0, -20, 0, -12, 0, -4, 0,
+    4,   0, 12,  0, 20,  0, 28,  0, 36,  0, 44,  0, 52,  0, 62, 0,
+};
+
 // --- tiled format dequantizers ---
 
 typedef struct tiled_dequantize_state tiled_dequantize_state_t;
@@ -208,9 +218,10 @@ static inline void dequantize_4bit_lut_fp16_tile_step(
     }
 }
 
-static void dequantize_tiled_weight_to_fp16_task_iq4_nl(
+static __attribute__((always_inline)) inline void dequantize_tiled_weight_to_fp16_4bit_lut_impl(
         const tiled_dequantize_state_t *state,
-        uint32_t start_tile, uint32_t end_tile) {
+        uint32_t start_tile, uint32_t end_tile,
+        const __fp16 * restrict lut) {
 
     if (start_tile >= end_tile) {
         return;
@@ -218,7 +229,7 @@ static void dequantize_tiled_weight_to_fp16_task_iq4_nl(
 
     const size_t          tile_stride = htp_tensor_get_tile_padded_size(HTP_TYPE_IQ4_NL);
     const HVX_Vector      mask_h4     = Q6_Vb_vsplat_R(0x0F);
-    const HVX_Vector      vlut_cvt    = hvx_vmem(iq4_nl_to_fp16_lut);
+    const HVX_Vector      vlut_cvt    = hvx_vmem(lut);
     const uint8_t * restrict tile_src = state->src + (size_t) start_tile * tile_stride;
     __fp16 * restrict        dst_ptr  = state->dst + (size_t) start_tile * HTP_MM_HMX_TILE_N_ELMS;
 
@@ -235,6 +246,24 @@ static void dequantize_tiled_weight_to_fp16_task_iq4_nl(
         dst_ptr  += HTP_MM_HMX_TILE_N_ELMS;
     }
     dequantize_4bit_lut_fp16_tile_step(tile_src, dst_ptr, v_scale, vlut_cvt, mask_h4);
+}
+
+static void dequantize_tiled_weight_to_fp16_task_iq4_nl(
+        const tiled_dequantize_state_t *state,
+        uint32_t start_tile, uint32_t end_tile) {
+    dequantize_tiled_weight_to_fp16_4bit_lut_impl(state, start_tile, end_tile, iq4_nl_to_fp16_lut);
+}
+
+static void dequantize_tiled_weight_to_fp16_task_iq3_s(
+        const tiled_dequantize_state_t *state,
+        uint32_t start_tile, uint32_t end_tile) {
+    dequantize_tiled_weight_to_fp16_4bit_lut_impl(state, start_tile, end_tile, iq3_s_to_fp16_lut);
+}
+
+static void dequantize_tiled_weight_to_fp16_task_iq3_xxs(
+        const tiled_dequantize_state_t *state,
+        uint32_t start_tile, uint32_t end_tile) {
+    dequantize_tiled_weight_to_fp16_4bit_lut_impl(state, start_tile, end_tile, iq3_xxs_to_fp16_lut);
 }
 
 static inline HVX_Vector mxfp4_e8m0_to_f16_scale(HVX_Vector v_raw) {

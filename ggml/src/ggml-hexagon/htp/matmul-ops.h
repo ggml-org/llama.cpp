@@ -91,7 +91,8 @@ static inline bool htp_is_hmx_w8a8_weight_type(int wtype) {
            wtype == HTP_TYPE_IQ2_XXS || wtype == HTP_TYPE_Q4_1  ||
            wtype == HTP_TYPE_Q4_K    || wtype == HTP_TYPE_Q5_1  ||
            wtype == HTP_TYPE_Q5_K    || wtype == HTP_TYPE_Q2_K  ||
-           wtype == HTP_TYPE_F8_E4M3 || wtype == HTP_TYPE_IQ4_XS;
+           wtype == HTP_TYPE_F8_E4M3 || wtype == HTP_TYPE_IQ4_XS ||
+           wtype == HTP_TYPE_IQ3_S   || wtype == HTP_TYPE_IQ3_XXS;
 }
 
 static inline uint32_t htp_hmx_w8a8_min_k(int wtype) {
@@ -202,9 +203,13 @@ struct htp_mm_kernel_params {
 #if defined(__cplusplus)
 static_assert(sizeof(struct htp_mm_kernel_params) <= 128, "htp_matmul_kernel_params is too large for kernel_params blob");
 static_assert(HTP_OP_MAX_OUTPUTS <= 8, "HTP_OP_MAX_OUTPUTS exceeds scale_mask (8 bits) and scale_mode (8 x 2 bits)");
+static_assert(HTP_TENSOR_TILE_SIZE_IQ3_S == HTP_TENSOR_TILE_SIZE_IQ4_NL, "shared 4-bit LUT kernels require identical IQ3_S and IQ4_NL tile sizes");
+static_assert(HTP_TENSOR_TILE_SIZE_IQ3_XXS == HTP_TENSOR_TILE_SIZE_IQ4_NL, "shared 4-bit LUT kernels require identical IQ3_XXS and IQ4_NL tile sizes");
 #else
 _Static_assert(sizeof(struct htp_mm_kernel_params) <= 128, "htp_matmul_kernel_params is too large for kernel_params blob");
 _Static_assert(HTP_OP_MAX_OUTPUTS <= 8, "HTP_OP_MAX_OUTPUTS exceeds scale_mask (8 bits) and scale_mode (8 x 2 bits)");
+_Static_assert(HTP_TENSOR_TILE_SIZE_IQ3_S == HTP_TENSOR_TILE_SIZE_IQ4_NL, "shared 4-bit LUT kernels require identical IQ3_S and IQ4_NL tile sizes");
+_Static_assert(HTP_TENSOR_TILE_SIZE_IQ3_XXS == HTP_TENSOR_TILE_SIZE_IQ4_NL, "shared 4-bit LUT kernels require identical IQ3_XXS and IQ4_NL tile sizes");
 #endif
 
 struct mmid_row_mapping {
@@ -325,7 +330,9 @@ static inline enum htp_mm_hvx_act_format htp_mm_get_hvx_act_format(int weight_ty
 static inline bool htp_mm_hvx_is_packed_tile_type(int wtype) {
     return wtype == HTP_TYPE_Q4_0   ||
            wtype == HTP_TYPE_IQ4_NL ||
-           wtype == HTP_TYPE_IQ4_XS ||
+           wtype == HTP_TYPE_IQ4_XS  ||
+           wtype == HTP_TYPE_IQ3_S   ||
+           wtype == HTP_TYPE_IQ3_XXS ||
            wtype == HTP_TYPE_Q8_0;
 }
 

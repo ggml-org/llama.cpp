@@ -27,6 +27,18 @@ const uint8_t __attribute__((aligned(VLEN))) kvalues_iq4nl_lut[] = {
     0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0, 0,    0,
 };
 
+// IQ3_S dequantization LUT: maps 4-bit index (0-15) to signed odd int8 weight (-15..+15)
+const uint8_t __attribute__((aligned(VLEN))) kvalues_iq3s_lut[128] = {
+    0xF1, 0, 0xF3, 0, 0xF5, 0, 0xF7, 0, 0xF9, 0, 0xFB, 0, 0xFD, 0, 0xFF, 0,
+    0x01, 0, 0x03, 0, 0x05, 0, 0x07, 0, 0x09, 0, 0x0B, 0, 0x0D, 0, 0x0F, 0,
+};
+
+// IQ3_XXS dequantization LUT: maps 4-bit index (0-15) to signed int8 weight (-62..+62)
+const uint8_t __attribute__((aligned(VLEN))) kvalues_iq3xxs_lut[128] = {
+    0xC2, 0, 0xCC, 0, 0xD4, 0, 0xDC, 0, 0xE4, 0, 0xEC, 0, 0xF4, 0, 0xFC, 0,
+    0x04, 0, 0x0C, 0, 0x14, 0, 0x1C, 0, 0x24, 0, 0x2C, 0, 0x34, 0, 0x3E, 0,
+};
+
 const uint8_t __attribute__((aligned(VLEN))) kvalues_mxfp4_lut[] = {
     0,    0, 1,    0, 2,    0, 3, 0, 4, 0, 6, 0, 8, 0, 12, 0, 0, 0, 0xff, 0, 0xfe, 0, 0xfd, 0, 0xfc, 0,
     0xfa, 0, 0xf8, 0, 0xf4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0,    0, 0,    0, 0,    0, 0,    0,
