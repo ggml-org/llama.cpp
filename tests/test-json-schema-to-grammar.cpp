@@ -9,7 +9,9 @@
 #include "json.h"
 
 #include <cassert>
+#include <exception>
 #include <regex>
+#include <string>
 
 static std::string trim(const std::string & source) {
     std::string s(source);
@@ -1623,6 +1625,32 @@ int main() {
             tc.verify_status(FAILURE);
         }
     });
+
+    // bounds at the int64 limits must convert, including INT64_MIN as a real maximum
+    {
+        fprintf(stderr, "- integer bounds at the int64 limits\n");
+        const char * schemas[] = {
+            R"({"type":"integer","minimum":-9223372036854775807})",
+            R"({"type":"integer","maximum":-9223372036854775808})",
+            R"({"type":"integer","exclusiveMinimum":-9223372036854775808})",
+            R"({"type":"integer","minimum":-9223372036854775808,"maximum":-9223372036854775808})",
+        };
+        for (const char * schema : schemas) {
+            std::string grammar;
+            try {
+                grammar = json_schema_to_grammar(common_json::parse(schema), true);
+            } catch (const std::exception & ex) {
+                fprintf(stderr, "# schema conversion failed: %s\n# %s\n", schema, ex.what());
+                assert(false);
+            }
+            llama_grammar_parser state;
+            state.parse(grammar.c_str());
+            if (state.symbol_ids.find("root") == state.symbol_ids.end()) {
+                fprintf(stderr, "# grammar failed to parse:\n%s\n", grammar.c_str());
+                assert(false);
+            }
+        }
+    }
 
     // a document parsed up front gives the same grammar as the JSON, recursion included
     {

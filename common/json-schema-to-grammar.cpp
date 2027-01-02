@@ -45,9 +45,16 @@ static std::string build_repetition(const std::string & item_rule, int min_items
     return result;
 }
 
+static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left, bool top_level, bool has_min, bool has_max);
+
+// INT64_MIN / INT64_MAX mean unbounded at the schema boundary
 static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true) {
-    auto has_min = min_value != std::numeric_limits<int64_t>::min();
-    auto has_max = max_value != std::numeric_limits<int64_t>::max();
+    build_min_max_int(min_value, max_value, out, decimals_left, top_level,
+        min_value != std::numeric_limits<int64_t>::min(),
+        max_value != std::numeric_limits<int64_t>::max());
+}
+
+static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left, bool top_level, bool has_min, bool has_max) {
 
     auto digit_range = [&](char from, char to) {
         out << "[";
@@ -131,15 +138,23 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
 
     if (has_min && has_max) {
         if (min_value < 0 && max_value < 0) {
+            // -INT64_MIN overflows, and no smaller integer exists
+            if (max_value == std::numeric_limits<int64_t>::min()) {
+                if (min_value > max_value) {
+                    throw std::runtime_error("empty integer range");
+                }
+                out << "\"-9223372036854775808\"";
+                return;
+            }
             out << "\"-\" (";
-            build_min_max_int(-max_value, -min_value, out, decimals_left, /* top_level= */ true);
+            build_min_max_int(-max_value, -min_value, out, decimals_left, /* top_level= */ true, true, true);
             out << ")";
             return;
         }
 
         if (min_value < 0) {
             out << "\"-\" (";
-            build_min_max_int(0, -min_value, out, decimals_left, /* top_level= */ true);
+            build_min_max_int(0, -min_value, out, decimals_left, /* top_level= */ true, true, true);
             out << ") | ";
             min_value = 0;
         }
@@ -163,7 +178,7 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
     if (has_min) {
         if (min_value < 0) {
             out << "\"-\" (";
-            build_min_max_int(std::numeric_limits<int64_t>::min(), -min_value, out, decimals_left, /* top_level= */ false);
+            build_min_max_int(0, -min_value, out, decimals_left, /* top_level= */ false, false, true);
             out << ") | [0] | [1-9] ";
             more_digits(0, decimals_left - 1);
         } else if (min_value == 0) {
@@ -198,7 +213,7 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
             }
             digit_range(c, c);
             out << " (";
-            build_min_max_int(std::stoll(min_s.substr(1)), std::numeric_limits<int64_t>::max(), out, less_decimals, /* top_level= */ false);
+            build_min_max_int(std::stoll(min_s.substr(1)), 0, out, less_decimals, /* top_level= */ false, true, false);
             out << ")";
             if (c < '9') {
                 out << " | ";
@@ -217,10 +232,13 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
                 more_digits(0, less_decimals);
                 out << " | ";
             }
-            build_min_max_int(0, max_value, out, decimals_left, /* top_level= */ true);
+            build_min_max_int(0, max_value, out, decimals_left, /* top_level= */ true, true, true);
+        } else if (max_value == std::numeric_limits<int64_t>::min()) {
+            // -INT64_MIN overflows, and no smaller integer exists
+            out << "\"-9223372036854775808\"";
         } else {
             out << "\"-\" (";
-            build_min_max_int(-max_value, std::numeric_limits<int64_t>::max(), out, decimals_left, /* top_level= */ false);
+            build_min_max_int(-max_value, 0, out, decimals_left, /* top_level= */ false, true, false);
             out << ")";
         }
         return;
