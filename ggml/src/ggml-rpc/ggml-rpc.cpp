@@ -660,11 +660,19 @@ private:
     std::condition_variable cvar;
 };
 
+struct rpc_payload {
+    const void * data = nullptr;
+    size_t size       = 0;
+    size_t n_copies   = 1;
+    size_t stride     = 0;
+};
+
 class rpc_dispatcher {
 public:
     rpc_dispatcher() {
     }
 
+    void dispatch(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, rpc_payload payload, void * output, size_t output_size, bool async);
     void send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size);
     void send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output = nullptr, size_t output_size = 0);
 
@@ -722,8 +730,7 @@ private:
         size_t                        input_size;
         void                        * output;
         size_t                        output_size;
-        const void                  * payload      = nullptr;
-        size_t                        payload_size = 0;
+        rpc_payload                   payload;
         std::promise<void>            completion;
     };
     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
@@ -752,7 +759,7 @@ static void rpc_dispatcher_trampoline(rpc_dispatcher * dispatcher)
     dispatcher->work();
 }
 
-void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size) {
+void rpc_dispatcher::dispatch(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, rpc_payload payload, void * output, size_t output_size, bool async) {
     auto msg = std::make_shared<rpc_msg>();
     msg->cmd = cmd;
     msg->input = std::move(input);
@@ -760,20 +767,18 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
     msg->output = output;
     msg->output_size = output_size;
     msg->payload = payload;
-    msg->payload_size = payload_size;
     GGML_ASSERT(queue.push(msg));
-    auto future = msg->completion.get_future();
-    future.wait();
+    if (!async) {
+        msg->completion.get_future().wait();
+    }
+}
+
+void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size) {
+    dispatch(cmd, std::move(input), input_size, { payload, payload_size }, output, output_size, /*async=*/ false);
 }
 
 void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
-    auto msg = std::make_shared<rpc_msg>();
-    msg->cmd = cmd;
-    msg->input = std::move(input);
-    msg->input_size = input_size;
-    msg->output = output;
-    msg->output_size = output_size;
-    GGML_ASSERT(queue.push(msg));
+    dispatch(cmd, std::move(input), input_size, {}, output, output_size, /*async=*/ true);
 }
 
 ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
@@ -873,8 +878,19 @@ void rpc_dispatcher::work() {
             if (msg_ptr->output) {
                 bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
                 RPC_STATUS_ASSERT(status);
+            } else if (msg_ptr->payload.n_copies > 1) {
+                // Pack strided slices on the endpoint's worker so different endpoints can pack in parallel.
+                const auto & payload = msg_ptr->payload;
+                GGML_ASSERT(payload.size <= (SIZE_MAX - msg_ptr->input_size) / payload.n_copies);
+                rpc_writer writer(msg_ptr->input_size + payload.size*payload.n_copies);
+                writer.write_bytes(msg_ptr->input.get(), msg_ptr->input_size);
+                for (size_t i = 0; i < payload.n_copies; i++) {
+                    writer.write_bytes((const char *) payload.data + i*payload.stride, payload.size);
+                }
+                bool status = send_rpc_cmd(sock, msg_ptr->cmd, writer.data().get(), writer.size());
+                RPC_STATUS_ASSERT(status);
             } else {
-                bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
+                bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload.data, msg_ptr->payload.size);
                 RPC_STATUS_ASSERT(status);
             }
             if (trace) {
@@ -1029,7 +1045,7 @@ static void ggml_backend_rpc_buffer_memset_tensor(
 // to the cache directory and later served from there.
 // hashing is slow (~1 GB/s), so only do it when the server asks for tensor hashes.
 static bool rpc_use_hash_cache(const rpc_dispatcher & dispatcher, const ggml_tensor * tensor, size_t size) {
-    return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD && tensor->buffer && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
 }
 
 // true if the server loaded the data from its cache; on a miss, cache_flag asks it to cache the data sent next
@@ -1062,18 +1078,18 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
     ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), data, size, nullptr, 0);
 }
 
+static void rpc_set_tensor_2d(rpc_dispatcher & dispatcher, const ggml_tensor * tensor, const void * data,
+        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data, bool async) {
+    LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s, n_copies: %zu, stride: %zu\n", __func__,
+             rpc_log_format_tensor(tensor).c_str(), offset, rpc_log_format_size(size).c_str(), n_copies, stride_tensor);
+    auto request = std::make_shared<rpc_msg_tensor_2d_req>(rpc_msg_tensor_2d_req{ serialize_tensor(tensor), offset, size, n_copies, stride_tensor });
+    dispatcher.dispatch(RPC_CMD_SET_TENSOR_2D, request, sizeof(*request), { data, size, n_copies, stride_data }, nullptr, 0, async);
+}
+
 static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
-    LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s, n_copies: %zu, stride: %zu\n", __func__,
-             rpc_log_format_tensor(tensor).c_str(), offset, rpc_log_format_size(size).c_str(), n_copies, stride_tensor);
-    // | rpc_msg_tensor_2d_req | data (size * n_copies bytes) |
-    rpc_writer writer(sizeof(rpc_msg_tensor_2d_req) + size*n_copies);
-    writer.write(rpc_msg_tensor_2d_req{ serialize_tensor(tensor), offset, size, n_copies, stride_tensor });
-    for (size_t i = 0; i < n_copies; i++) {
-        writer.write_bytes((const char *) data + i*stride_data, size);
-    }
-    ctx->dispatcher->send(RPC_CMD_SET_TENSOR_2D, writer.data(), writer.size(), nullptr, 0, nullptr, 0);
+    rpc_set_tensor_2d(*ctx->dispatcher, tensor, data, offset, size, n_copies, stride_tensor, stride_data, /*async=*/ false);
 }
 
 static void ggml_backend_rpc_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data,
@@ -1292,7 +1308,12 @@ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tenso
     if (rpc_set_tensor_from_cache(*ctx->dispatcher, tensor, wire, data, offset, size, cache_flag)) {
         return;
     }
-    // the caller may reuse data once this returns, so it is copied into the request
+    // The loader keeps whole weights alive until synchronization. Copy other inputs as before.
+    if (tensor->buffer && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && offset == 0 && size == ggml_nbytes(tensor)) {
+        auto request = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
+        ctx->dispatcher->dispatch(RPC_CMD_SET_TENSOR, request, sizeof(*request), { data, size }, nullptr, 0, /*async=*/ true);
+        return;
+    }
     rpc_writer writer(sizeof(rpc_msg_set_tensor_req) + size);
     writer.write(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
     writer.write_bytes(data, size);
@@ -1404,8 +1425,9 @@ static void ggml_backend_rpc_event_wait(ggml_backend_t backend, ggml_backend_eve
 
 static void ggml_backend_rpc_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
-    ggml_backend_tensor_set_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
-    GGML_UNUSED(backend);
+    ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *) backend->context;
+    const bool async = tensor->buffer && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && offset == 0 && size*n_copies == ggml_nbytes(tensor);
+    rpc_set_tensor_2d(*ctx->dispatcher, tensor, data, offset, size, n_copies, stride_tensor, stride_data, async);
 }
 
 static void ggml_backend_rpc_get_tensor_2d_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data,
