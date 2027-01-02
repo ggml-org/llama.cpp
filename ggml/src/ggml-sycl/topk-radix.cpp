@@ -74,9 +74,10 @@ static void top_k_radix_select_f32(
 
     const int copy = tid & (SYCL_TOP_K_RADIX_HIST_COPIES - 1);
 
-    uint32_t prefix = 0;   // digits fixed so far, in place
-    uint32_t mask   = 0;   // which bits of prefix are fixed
-    uint32_t need   = (uint32_t) k;
+    uint32_t prefix     = 0;   // digits fixed so far, in place
+    uint32_t mask       = 0;   // which bits of prefix are fixed
+    uint32_t need       = (uint32_t) k;
+    uint32_t bucket_cnt = 0;
 
     for (int shift = 32 - SYCL_TOP_K_RADIX_BITS; shift >= 0; shift -= SYCL_TOP_K_RADIX_BITS) {
         for (int i = tid; i < SYCL_TOP_K_RADIX_HIST_SIZE; i += block_size) {
@@ -112,9 +113,9 @@ static void top_k_radix_select_f32(
         }
         sycl::group_barrier(item_ct1.get_group());
 
-        const uint32_t digit      = *s_digit;
-        const uint32_t bucket_cnt = *s_bucket;
-        need   = *s_need;
+        const uint32_t digit = *s_digit;
+        bucket_cnt = *s_bucket;
+        need       = *s_need;
         prefix |= digit << shift;
         mask   |= (uint32_t) (SYCL_TOP_K_RADIX_BUCKETS - 1) << shift;
 
@@ -129,21 +130,36 @@ static void top_k_radix_select_f32(
 
     sycl::group_barrier(item_ct1.get_group());
 
-    // Exactly k - need columns have (key & mask) > prefix; the first need of the pivot-equal
-    // columns fill the tail. Both counters live in SLM since the whole row is this group.
+    // Use an ordered scan only when pivot-equal ties are cut at k (bucket_cnt > need).
     const uint32_t base_eq = (uint32_t) k - need;
 
-    for (int col = tid; col < ncols; col += block_size) {
-        const uint32_t kp = top_k_radix_key(src[col]) & mask;
-        if (kp > prefix) {
-            const uint32_t pos = local_atomic(*s_cnt_gt).fetch_add(1u);
-            dst_idx[pos] = col;
-        } else if (kp == prefix) {
-            const uint32_t pos = local_atomic(*s_cnt_eq).fetch_add(1u);
-            if (pos < need) {
-                dst_idx[base_eq + pos] = col;
+    if (bucket_cnt == need) {
+        for (int col = tid; col < ncols; col += block_size) {
+            const uint32_t kp = top_k_radix_key(src[col]) & mask;
+            if (kp > prefix) {
+                dst_idx[local_atomic(*s_cnt_gt).fetch_add(1u)] = col;
+            } else if (kp == prefix) {
+                dst_idx[base_eq + local_atomic(*s_cnt_eq).fetch_add(1u)] = col;
             }
         }
+        return;
+    }
+
+    for (int col = tid; col < ncols; col += block_size) {
+        if ((top_k_radix_key(src[col]) & mask) > prefix) {
+            dst_idx[local_atomic(*s_cnt_gt).fetch_add(1u)] = col;
+        }
+    }
+
+    uint32_t eq_base = 0;
+    for (int64_t col0 = 0; col0 < ncols && eq_base < need; col0 += block_size) {
+        const int64_t  col  = col0 + tid;
+        const uint32_t eq   = (col < ncols && (top_k_radix_key(src[col]) & mask) == prefix) ? 1u : 0u;
+        const uint32_t incl = eq_base + sycl::inclusive_scan_over_group(item_ct1.get_group(), eq, sycl::plus<uint32_t>());
+        if (eq && incl <= need) {
+            dst_idx[base_eq + incl - 1] = (int32_t) col;
+        }
+        eq_base = sycl::group_broadcast(item_ct1.get_group(), incl, block_size - 1);
     }
 }
 
@@ -207,8 +223,7 @@ static constexpr int SYCL_TOP_K_RADIX_ROW_PREFIX = SYCL_TOP_K_RADIX_BUCKETS + 1;
 static constexpr int SYCL_TOP_K_RADIX_ROW_MASK   = SYCL_TOP_K_RADIX_BUCKETS + 2;
 static constexpr int SYCL_TOP_K_RADIX_ROW_NEED   = SYCL_TOP_K_RADIX_BUCKETS + 3;
 static constexpr int SYCL_TOP_K_RADIX_ROW_CNT_GT = SYCL_TOP_K_RADIX_BUCKETS + 4;
-static constexpr int SYCL_TOP_K_RADIX_ROW_CNT_EQ = SYCL_TOP_K_RADIX_BUCKETS + 5;
-static constexpr int SYCL_TOP_K_RADIX_ROW_WORDS  = SYCL_TOP_K_RADIX_BUCKETS + 6;
+static constexpr int SYCL_TOP_K_RADIX_ROW_WORDS  = SYCL_TOP_K_RADIX_BUCKETS + 5;
 
 // How wide the split goes is a property of the device, not of the model: enough groups to
 // cover the cores, and no more. Past that the extra groups add histogram traffic without
@@ -250,6 +265,7 @@ using top_k_radix_gatomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relax
 static void top_k_radix_split_pass_f32(
     const float *   src,
     uint32_t *      state,
+    uint32_t *      part_hist,
     const int       ncols,
     const int       k,
     const int       shift,
@@ -309,6 +325,9 @@ static void top_k_radix_split_pass_f32(
         for (int c = 0; c < SYCL_TOP_K_RADIX_HIST_COPIES; c++) {
             sum += hist[b * SYCL_TOP_K_RADIX_HIST_COPIES + c];
         }
+        if (part_hist) {
+            part_hist[(size_t) part * SYCL_TOP_K_RADIX_BUCKETS + b] = sum;
+        }
         if (sum) {
             top_k_radix_gatomic(state[b]).fetch_add(sum);
         }
@@ -357,14 +376,15 @@ static void top_k_radix_split_pass_f32(
 }
 
 static void top_k_radix_split_emit_f32(
-    const float *   src,
-    int32_t *       dst_idx,
-    uint32_t *      state,
-    const int       ncols,
-    const int       k,
-    const int       part,
-    const int       nparts,
-    uint32_t *      slm,
+    const float *    src,
+    int32_t *        dst_idx,
+    uint32_t *       state,
+    const uint32_t * part_hist,
+    const int        ncols,
+    const int        k,
+    const int        part,
+    const int        nparts,
+    uint32_t *       slm,
     const sycl::nd_item<1> & item_ct1
 ) {
     using local_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
@@ -378,21 +398,36 @@ static void top_k_radix_split_emit_f32(
     uint32_t * s_eq      = slm + 1;
     uint32_t * s_base_gt = slm + 2;
     uint32_t * s_base_eq = slm + 3;
-
-    uint32_t * s_row = slm + 4;   // prefix, mask, need
+    uint32_t * s_tie     = slm + 4;
+    uint32_t * s_row     = slm + 5;   // prefix, mask, need
 
     if (tid == 0) {
-        *s_gt = 0;
-        *s_eq = 0;
+        *s_gt    = 0;
+        *s_eq    = 0;
         s_row[0] = state[SYCL_TOP_K_RADIX_ROW_PREFIX];
         s_row[1] = state[SYCL_TOP_K_RADIX_ROW_MASK];
         s_row[2] = state[SYCL_TOP_K_RADIX_ROW_NEED];
+
+        // Prefix sum of pivot-equal counts from earlier partitions, published by the shift == 0 launch.
+        const uint32_t digit0 = s_row[0] & (SYCL_TOP_K_RADIX_BUCKETS - 1);
+        uint32_t eq_total = 0;
+        uint32_t eq_off   = 0;
+        for (int p = 0; p < nparts; p++) {
+            if (p == part) {
+                eq_off = eq_total;
+            }
+            eq_total += part_hist[(size_t) p * SYCL_TOP_K_RADIX_BUCKETS + digit0];
+        }
+        *s_base_eq = eq_off;
+        *s_tie     = eq_total > s_row[2] ? 1u : 0u;
     }
     sycl::group_barrier(item_ct1.get_group());
 
-    const uint32_t prefix = s_row[0];
-    const uint32_t mask   = s_row[1];
-    const uint32_t need   = s_row[2];
+    const uint32_t prefix    = s_row[0];
+    const uint32_t mask      = s_row[1];
+    const uint32_t need      = s_row[2];
+    const uint32_t base_eq_g = *s_base_eq;
+    const bool     has_tie   = *s_tie != 0u;
 
     // Exactly k - need columns beat the pivot; the first need pivot-equal ones fill the tail.
     const uint32_t base_eq = (uint32_t) k - need;
@@ -401,41 +436,55 @@ static void top_k_radix_split_emit_f32(
     const int col0  = part * chunk;
     const int col1  = std::min(ncols, col0 + chunk);
 
-    // Counting first and reserving one range per group keeps the row's two counters out of
-    // the inner loop: a per-element global atomic on a single address serialises the whole
-    // emit, and at k in the thousands that alone outweighs every read the kernel does.
-    for (int col = col0 + tid; col < col1; col += block_size) {
-        const uint32_t kp = top_k_radix_key(src[col]) & mask;
-        if (kp > prefix) {
-            local_atomic(*s_gt).fetch_add(1u);
-        } else if (kp == prefix) {
-            local_atomic(*s_eq).fetch_add(1u);
+    uint32_t base_gt_g = 0;
+    if (base_eq > 0) {
+        for (int col = col0 + tid; col < col1; col += block_size) {
+            if ((top_k_radix_key(src[col]) & mask) > prefix) {
+                local_atomic(*s_gt).fetch_add(1u);
+            }
+        }
+        sycl::group_barrier(item_ct1.get_group());
+
+        if (tid == 0) {
+            const uint32_t n_gt = *s_gt;
+            *s_base_gt = n_gt ? top_k_radix_gatomic(state[SYCL_TOP_K_RADIX_ROW_CNT_GT]).fetch_add(n_gt) : 0u;
+            *s_gt = 0;
+        }
+        sycl::group_barrier(item_ct1.get_group());
+        base_gt_g = *s_base_gt;
+    }
+
+    if (!has_tie) {
+        for (int col = col0 + tid; col < col1; col += block_size) {
+            const uint32_t kp = top_k_radix_key(src[col]) & mask;
+            if (kp > prefix) {
+                dst_idx[base_gt_g + local_atomic(*s_gt).fetch_add(1u)] = col;
+            } else if (kp == prefix) {
+                dst_idx[base_eq + base_eq_g + local_atomic(*s_eq).fetch_add(1u)] = col;
+            }
+        }
+        return;
+    }
+
+    if (base_eq > 0) {
+        for (int col = col0 + tid; col < col1; col += block_size) {
+            if ((top_k_radix_key(src[col]) & mask) > prefix) {
+                dst_idx[base_gt_g + local_atomic(*s_gt).fetch_add(1u)] = col;
+            }
         }
     }
-    sycl::group_barrier(item_ct1.get_group());
 
-    if (tid == 0) {
-        const uint32_t n_gt = *s_gt;
-        const uint32_t n_eq = *s_eq;
-        *s_base_gt = n_gt ? top_k_radix_gatomic(state[SYCL_TOP_K_RADIX_ROW_CNT_GT]).fetch_add(n_gt) : 0u;
-        *s_base_eq = n_eq ? top_k_radix_gatomic(state[SYCL_TOP_K_RADIX_ROW_CNT_EQ]).fetch_add(n_eq) : 0u;
-        *s_gt = 0;
-        *s_eq = 0;
-    }
-    sycl::group_barrier(item_ct1.get_group());
-
-    const uint32_t base_gt_g = *s_base_gt;
-    const uint32_t base_eq_g = *s_base_eq;
-
-    for (int col = col0 + tid; col < col1; col += block_size) {
-        const uint32_t kp = top_k_radix_key(src[col]) & mask;
-        if (kp > prefix) {
-            dst_idx[base_gt_g + local_atomic(*s_gt).fetch_add(1u)] = col;
-        } else if (kp == prefix) {
-            const uint32_t pos = base_eq_g + local_atomic(*s_eq).fetch_add(1u);
-            if (pos < need) {
-                dst_idx[base_eq + pos] = col;
+    if (base_eq_g < need) {
+        const uint32_t rem = need - base_eq_g;
+        uint32_t eq_base   = 0;
+        for (int64_t c0 = col0; c0 < col1 && eq_base < rem; c0 += block_size) {
+            const int64_t  col  = c0 + tid;
+            const uint32_t eq   = (col < col1 && (top_k_radix_key(src[col]) & mask) == prefix) ? 1u : 0u;
+            const uint32_t incl = eq_base + sycl::inclusive_scan_over_group(item_ct1.get_group(), eq, sycl::plus<uint32_t>());
+            if (eq && incl <= rem) {
+                dst_idx[base_eq + base_eq_g + incl - 1] = (int32_t) col;
             }
+            eq_base = sycl::group_broadcast(item_ct1.get_group(), incl, block_size - 1);
         }
     }
 }
@@ -457,12 +506,13 @@ static void top_k_radix_split_f32_sycl(
     GGML_ASSERT(block_size >= SYCL_TOP_K_RADIX_BUCKETS);
 
     const size_t state_words = (size_t) nrows * SYCL_TOP_K_RADIX_ROW_WORDS;
-    ggml_sycl_pool_alloc<uint32_t> state_alloc(ctx.pool(), state_words);
-    uint32_t * state = state_alloc.get();
+    const size_t hist_words  = (size_t) nrows * (size_t) nparts * SYCL_TOP_K_RADIX_BUCKETS;
 
-    // Zero histogram, done counter and both emit counters. prefix/mask/need are seeded by
-    // the first pass, which ignores the stored values.
-    // The queue is in-order, so the passes below are already ordered after this fill.
+    ggml_sycl_pool_alloc<uint32_t> state_alloc(ctx.pool(), state_words + hist_words);
+    uint32_t * state     = state_alloc.get();
+    uint32_t * part_hist = state + state_words;
+
+    // Zero state; prefix/mask/need are seeded on the first pass and part_hist is written on shift == 0.
     SYCL_CHECK(CHECK_TRY_ERROR(main_stream->memset(state, 0, state_words * sizeof(uint32_t))));
 
     const sycl::range<1> block_dims(block_size);
@@ -471,6 +521,7 @@ static void top_k_radix_split_f32_sycl(
     bool first = true;
     for (int shift = 32 - SYCL_TOP_K_RADIX_BITS; shift >= 0; shift -= SYCL_TOP_K_RADIX_BITS) {
         const bool is_first = first;
+        const bool is_last  = (shift == 0);
         first = false;
         main_stream->submit([&](sycl::handler &cgh) {
             sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(SYCL_TOP_K_RADIX_HIST_SIZE + 4), cgh);
@@ -485,6 +536,7 @@ static void top_k_radix_split_f32_sycl(
                     top_k_radix_split_pass_f32(
                         src + (int64_t) row * ncols,
                         state + (int64_t) row * SYCL_TOP_K_RADIX_ROW_WORDS,
+                        is_last ? part_hist + (size_t) row * (size_t) nparts * SYCL_TOP_K_RADIX_BUCKETS : nullptr,
                         (int) ncols, k, shift, is_first, part, nparts,
                         slm.get_multi_ptr<sycl::access::decorated::no>().get(),
                         item_ct1);
@@ -506,6 +558,7 @@ static void top_k_radix_split_f32_sycl(
                     src + (int64_t) row * ncols,
                     dst_indices + (int64_t) row * k,
                     state + (int64_t) row * SYCL_TOP_K_RADIX_ROW_WORDS,
+                    part_hist + (size_t) row * (size_t) nparts * SYCL_TOP_K_RADIX_BUCKETS,
                     (int) ncols, k, part, nparts,
                     slm.get_multi_ptr<sycl::access::decorated::no>().get(),
                     item_ct1);

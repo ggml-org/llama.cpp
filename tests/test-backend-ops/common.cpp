@@ -1932,10 +1932,9 @@ test_top_k::test_top_k(ggml_type type,
     : type(type), ne(ne), k(k), ties(ties) {}
 
 bool test_top_k::deterministic(ggml_backend_t backend) {
-    // TODO: SYCL is not deterministic yet, it gathers the ties with an atomic counter
     const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
-    // ROCm and Vulkan have no cub::DeviceTopK, every row goes through their own deterministic paths
-    if (strcmp(name, "ROCm") == 0 || strcmp(name, "Vulkan") == 0) {
+    // ROCm, SYCL and Vulkan have no cub::DeviceTopK, every row goes through their own deterministic paths
+    if (strcmp(name, "ROCm") == 0 || strcmp(name, "SYCL") == 0 || strcmp(name, "Vulkan") == 0) {
         return ties;
     }
     if (strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0) {
