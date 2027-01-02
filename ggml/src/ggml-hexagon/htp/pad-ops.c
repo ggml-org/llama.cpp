@@ -377,18 +377,88 @@ static void pad_thread_circular(const htp_thread_t * th, unsigned int nth, unsig
          row_start, row_end);
 }
 
+// Reflect-1D PAD pipeline callbacks (whole row fits in VTCM)
+
+static bool pad_reflect1d_next_task(void * ctx, struct dma_pipe_task * task) {
+    struct pad_pipe_state * s = (struct pad_pipe_state *) ctx;
+    if (s->row >= s->row_end) {
+        return false;
+    }
+    task->row = s->row++;
+    task->off = 0;
+    task->len = s->ne0;
+    task->aux = 0;
+    return true;
+}
+
+static void pad_reflect1d_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
+    struct pad_pipe_state * s = (struct pad_pipe_state *) ctx;
+    uint32_t i1, i2, i3;
+    pad_decompose_row(task->row, s->ne1, s->ne2, s->kparams, &i1, &i2, &i3);
+    const dma_addr_t src_addr = pad_src_row_data(s->src, i1, i2, i3, 0, 0, 0);
+    const size_t     bytes    = (size_t) s->ne00 * s->type_size;
+    dma_queue_push(dma_q, dma_make_data(in_spad, src_addr), s->chunk_bytes_aligned, bytes, bytes, 1);
+}
+
+static void __attribute__((noinline)) pad_reflect1d_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
+    (void) task;
+    struct pad_pipe_state * s = (struct pad_pipe_state *) ctx;
+    const float * src_f = (const float *) in_spad;
+    float *       dst_f = (float *) out_spad;
+    const uint32_t p0   = (uint32_t) s->lp0;
+    const uint32_t p1   = (uint32_t) s->rp0;
+    const uint32_t ne00 = s->ne00;
+
+    float * left  = dst_f + p0;
+    float * right = dst_f + (s->ne0 - p1 - 1);
+    memcpy(left, src_f, (size_t) ne00 * sizeof(float));
+    for (uint32_t i = 1; i <= p0; i++) {
+        left[-(int32_t) i] = left[i];
+    }
+    for (uint32_t i = 1; i <= p1; i++) {
+        right[i] = right[-(int32_t) i];
+    }
+}
+
+static void pad_thread_reflect1d(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    (void) nth;
+    const struct htp_pad_context * pctx = (const struct htp_pad_context *) data;
+
+    const uint32_t row_start = pctx->row_start + pctx->nrows_per_hvx * ith;
+    const uint32_t row_end   = MIN(row_start + pctx->nrows_per_hvx, pctx->row_start + pctx->total_dst_rows);
+    if (row_start >= row_end) {
+        return;
+    }
+
+    uint8_t * src_spad = pctx->vtcm_src0 + ith * pctx->src0_bytes_per_hvx;
+    uint8_t * dst_spad = pctx->vtcm_dst  + ith * pctx->dst_bytes_per_hvx;
+    void *    in_buf[2]  = { src_spad, src_spad + pctx->chunk_bytes_aligned };
+    void *    out_buf[2] = { dst_spad, dst_spad + pctx->chunk_bytes_aligned };
+
+    struct pad_pipe_state s;
+    pad_state_init(&s, pctx, row_start, row_end);
+
+    dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
+                    pad_reflect1d_next_task, pad_reflect1d_push_in, pad_reflect1d_compute, pad_push_out);
+}
+
 int op_pad(struct htp_ops_context * octx) {
     const struct htp_pad_kernel_params * kparams =
         (const struct htp_pad_kernel_params *) octx->kernel_params;
 
+    const bool reflect_1d = (octx->op == HTP_OP_PAD_REFLECT_1D);
+    if (reflect_1d && (octx->src[0]->type != HTP_TYPE_F32 || octx->dst->type != HTP_TYPE_F32)) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+
     const int32_t lp0 = octx->op_params[0];
     const int32_t rp0 = octx->op_params[1];
-    const int32_t lp1 = octx->op_params[2];
-    const int32_t rp1 = octx->op_params[3];
-    const int32_t lp2 = octx->op_params[4];
-    const int32_t rp2 = octx->op_params[5];
-    const int32_t lp3 = octx->op_params[6];
-    const int32_t rp3 = octx->op_params[7];
+    const int32_t lp1 = reflect_1d ? 0 : octx->op_params[2];
+    const int32_t rp1 = reflect_1d ? 0 : octx->op_params[3];
+    const int32_t lp2 = reflect_1d ? 0 : octx->op_params[4];
+    const int32_t rp2 = reflect_1d ? 0 : octx->op_params[5];
+    const int32_t lp3 = reflect_1d ? 0 : octx->op_params[6];
+    const int32_t rp3 = reflect_1d ? 0 : octx->op_params[7];
 
     const uint32_t total_dst_rows = kparams->total_rows;
     const size_t   type_size      = kparams->elem_size;
@@ -435,17 +505,21 @@ int op_pad(struct htp_ops_context * octx) {
     };
 
     FARF(HIGH, "pad-hvx%s: (%ux%ux%ux%u) -> (%ux%ux%ux%u) pads=(%d,%d,%d,%d,%d,%d,%d,%d)\n",
-         (kparams->kernel_type == HTP_PAD_KERNEL_HVX_CIRCULAR) ? "-circ" : "",
+         kparams->kernel_type == HTP_PAD_KERNEL_HVX_REFLECT_1D ? "-reflect1d" :
+         kparams->kernel_type == HTP_PAD_KERNEL_HVX_CIRCULAR   ? "-circ" : "",
          octx->src[0]->ne[0], octx->src[0]->ne[1], octx->src[0]->ne[2], octx->src[0]->ne[3],
          octx->dst->ne[0],    octx->dst->ne[1],    octx->dst->ne[2],    octx->dst->ne[3],
          lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3);
 
     switch (kparams->kernel_type) {
         case HTP_PAD_KERNEL_HVX_CIRCULAR:
-            work_queue_run(octx->ctx->hvx_queue, pad_thread_circular, &pctx, n_hvx);
+            work_queue_run(octx->ctx->hvx_queue, pad_thread_circular,  &pctx, n_hvx);
+            break;
+        case HTP_PAD_KERNEL_HVX_REFLECT_1D:
+            work_queue_run(octx->ctx->hvx_queue, pad_thread_reflect1d, &pctx, n_hvx);
             break;
         default:
-            work_queue_run(octx->ctx->hvx_queue, pad_thread,          &pctx, n_hvx);
+            work_queue_run(octx->ctx->hvx_queue, pad_thread,           &pctx, n_hvx);
             break;
     }
 

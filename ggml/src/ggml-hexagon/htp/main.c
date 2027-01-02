@@ -1067,6 +1067,7 @@ static int execute_op(struct htp_ops_context * octx) {
             return op_solve_tri(octx);
 
         case HTP_OP_PAD:
+        case HTP_OP_PAD_REFLECT_1D:
             return op_pad(octx);
 
         case HTP_OP_IM2COL:
@@ -1081,6 +1082,9 @@ static int execute_op(struct htp_ops_context * octx) {
 
         case HTP_OP_CONV_2D_DW:
             return op_conv_2d_dw(octx);
+
+        case HTP_OP_CONV_TRANSPOSE_1D:
+            return op_conv_transpose_1d(octx);
 
         case HTP_OP_ROLL:
             return op_roll(octx);
