@@ -82,9 +82,15 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const float2 v
 #define V_DOT2_F32_F16_AVAILABLE
 #endif // defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA))
 
+template <bool use_builtin = false>
 static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v, const half2 u) {
 #ifdef V_DOT2_F32_F16_AVAILABLE
-    asm volatile("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(acc) : "v"(v), "v"(u));
+    if constexpr (use_builtin) {
+        acc = __builtin_amdgcn_fdot2(v, u, acc, false);
+    } else {
+        // TODO: Remove the assembly fallback once the builtin no longer causes spills in Flash Attention.
+        asm volatile("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(acc) : "v"(v), "v"(u));
+    }
 #else
 #ifdef FAST_FP16_AVAILABLE
     const float2 tmp = __half22float2(v*u);
