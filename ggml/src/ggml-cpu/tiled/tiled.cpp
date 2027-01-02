@@ -1241,8 +1241,9 @@ bool ggml_compute_forward_mul_mat_id_tiled(
     if (!ggml_tiled_supported(dst)) {
         return false;
     }
-    // profitability is per expert: the rows routed to this expert
-    if (!ggml_tiled_min_batch(cne1)) {
+    // use the average, cne1 depends on the other sequences in the batch
+    const int64_t avg_rows = dst->src[2]->ne[0] * dst->src[2]->ne[1] / dst->src[0]->ne[2];
+    if (!ggml_tiled_min_batch(avg_rows)) {
         return false;
     }
     return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);
