@@ -310,6 +310,29 @@ static void test_conditionals(testing & t) {
         "False,False"
     );
 
+    test_template(t, "container equality uses identity shortcut for nan",
+        "{% set n = 'nan' | float %}{{ n == n }},{{ [n] == [n] }},{{ {'a': n} == {'a': n} }}",
+        json::object(),
+        "False,True,True"
+    );
+
+    test_template(t, "namespace equality uses identity",
+        "{% set a = namespace(x=1) %}{% set b = namespace(x=1) %}{{ a == a }},{{ a == b }},{{ a == {'x': 1} }}",
+        json::object(),
+        "True,False,False"
+    );
+
+    test_template(t, "self-comparing cyclic list",
+        "{% set a = [] %}{% set _ = a.append(a) %}{{ a == a }}",
+        json::object(),
+        "True"
+    );
+
+    test_template_error(t, "distinct cyclic lists hit recursion limit",
+        "{% set a = [] %}{% set b = [] %}{% set _ = a.append(a) %}{% set _ = b.append(b) %}{{ a == b }}",
+        "value is nested more than 128 levels deep"
+    );
+
     test_template(t, "logical and",
         "{% if a and b %}both{% endif %}",
         {{"a", true}, {"b", true}},
