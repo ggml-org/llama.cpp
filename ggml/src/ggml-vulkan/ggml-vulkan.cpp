@@ -5013,7 +5013,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 
-    ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_short_f32, "sum_rows_short_f32", sum_rows_short_f32_len, sum_rows_short_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {256, 1, 1}, { 256 }, 1, true);
@@ -15991,22 +15991,25 @@ void ggml_vk_cross_entropy_loss_back(ggml_backend_vk_context * ctx, vk_context& 
 
 // The argmax shader uses one workgroup per row, which leaves shader cores idle when there are fewer rows than cores.
 // TOP_K with k = 1 is faster then, because its tournament spreads each row over many workgroups.
-static bool ggml_vk_argmax_use_topk(const ggml_backend_vk_context * ctx, const ggml_tensor * src0) {
+static bool ggml_vk_argmax_use_topk(const ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * dst) {
     const vk_device & device = ctx->device;
     const uint32_t k1_pipeline = std::max(1u, device->subgroup_size_log2);
     // A wide row needs one X workgroup per block in the first tournament pass.
     const uint32_t block_size = 1u << std::min(topk_preferred_pipeline, device->max_workgroup_size_log2);
-    return uint64_t(src0->ne[0]) <= uint64_t(block_size) * device->properties.limits.maxComputeWorkGroupCount[0] &&
+    return ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+           uint64_t(src0->ne[0]) <= uint64_t(block_size) * device->properties.limits.maxComputeWorkGroupCount[0] &&
            ggml_nrows(src0) <= std::max(16u, device->shader_core_count) &&
-           device->pipeline_topk_f32[k1_pipeline] != nullptr && get_misalign_bytes(ctx, src0) == 0;
+           device->pipeline_topk_f32[k1_pipeline] != nullptr &&
+           get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, dst) == 0;
 }
 
 void ggml_vk_argmax(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
-    if (ggml_vk_argmax_use_topk(ctx, src0)) {
+    if (ggml_vk_argmax_use_topk(ctx, src0, dst)) {
         ggml_vk_topk(ctx, subctx, src0, dst, 1);
         return;
     }
-    ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_ARGMAX, { (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], 0.0f, 0.0f, 0.0f, 0.0f });
+    ggml_vk_op_f32<vk_op_unary_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_ARGMAX,
+        vk_op_unary_push_constants_init(src0, dst, src0->ne[1]));
 }
 
 void ggml_vk_count_equal(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -20541,7 +20544,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 return true;
             }
         case GGML_OP_ARGMAX:
-            return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+                   ggml_is_matrix(op->src[0]) &&
+                   (op->src[0]->nb[0] % sizeof(float)) == 0 &&
+                   (op->src[0]->nb[1] % sizeof(float)) == 0 &&
+                   (op->nb[0] % sizeof(int32_t)) == 0;
         case GGML_OP_CROSS_ENTROPY_LOSS:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32
                 && ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_F32
