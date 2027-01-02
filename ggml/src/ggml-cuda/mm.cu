@@ -667,14 +667,25 @@ static ggml_cuda_mul_mat_id_sorted_extra ggml_cuda_mul_mat_id_get_sorted_extra(c
     return res;
 }
 
-size_t ggml_cuda_mul_mat_id_get_alloc_size(const int device, const ggml_tensor * dst) {
-    // without quantization the kernel selection also depends on the data pointers, which are not set yet: that scratch stays in the pool
-    if (!ggml_is_quantized(dst->src[0]->type)) {
-        return ggml_nbytes(dst);
+// returns false only if ggml_cuda_mul_mat_id can not take the fallback, whatever the alignment of the data:
+// the allocation size is computed before the data pointers are set
+static bool ggml_cuda_mul_mat_id_may_need_sync(const ggml_tensor * dst, const int cc) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    if (!ggml_is_quantized(src0->type)) {
+        return true; // MMVF, few-row MMQ and MMF all need aligned data
     }
+    if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && dst->ne[2] <= ggml_cuda_mmvq_get_mmid_max_batch(src0->type, cc)) {
+        return false;
+    }
+    return !ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2]);
+}
+
+size_t ggml_cuda_mul_mat_id_get_alloc_size(const int device, const ggml_tensor * dst) {
     ggml_cuda_set_device(device); // the kernel selection reads the limits of the current device
     const int cc = ggml_cuda_info().devices[device].cc;
-    return ggml_cuda_mul_mat_id_needs_sync(dst, cc) ? ggml_cuda_mul_mat_id_get_sorted_extra(dst, cc).end : ggml_nbytes(dst);
+    return ggml_cuda_mul_mat_id_may_need_sync(dst, cc) ? ggml_cuda_mul_mat_id_get_sorted_extra(dst, cc).end : ggml_nbytes(dst);
 }
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
@@ -747,6 +758,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
+    GGML_ASSERT(ggml_cuda_mul_mat_id_may_need_sync(dst, cc)); // else the allocation of dst has no scratch
     cudaStream_t stream = ctx.stream();
 
     GGML_ASSERT(nb12 % nb11 == 0);
@@ -764,14 +776,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     int32_t * ids_to_sorted_host   = ids_buf_host.data() + 0*ne_get_rows;
     int32_t * ids_from_sorted_host = ids_buf_host.data() + 1*ne_get_rows;
 
-    // for quantized experts in the allocation of dst, so that the compute buffer size has it, see ggml_cuda_mul_mat_id_get_alloc_size
+    // in the allocation of dst, so that the compute buffer size has it, see ggml_cuda_mul_mat_id_get_alloc_size
     const ggml_cuda_mul_mat_id_sorted_extra extra = ggml_cuda_mul_mat_id_get_sorted_extra(dst, cc);
-    ggml_cuda_pool_alloc<char> extra_pool(ctx.pool());
-    char * extra_data = ggml_is_quantized(src0->type) ? (char *) dst->data + extra.ids : extra_pool.alloc(extra.end - extra.ids);
 
-    int32_t * ids_buf_dev = (int32_t *) extra_data;
-    char    * src1_sorted = extra_data + (extra.src1 - extra.ids);
-    char    * dst_sorted  = extra_data + (extra.dst  - extra.ids);
+    int32_t * ids_buf_dev = (int32_t *) ((char *) dst->data + extra.ids);
+    char    * src1_sorted = (char *) dst->data + extra.src1;
+    char    * dst_sorted  = (char *) dst->data + extra.dst;
 
     std::vector<int32_t> tokens_per_expert(ne02);
 
