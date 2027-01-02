@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 import os
 import sys
+import tempfile
 
 # Necessary to load the local gguf package
 if "NO_LOCAL_GGUF" not in os.environ and (Path(__file__).parent.parent.parent / 'gguf-py').exists():
@@ -236,6 +237,20 @@ class TestMetadataMethod(unittest.TestCase):
         expect = gguf.Metadata(datasets=[{'name': 'OpenHermes 2.5', 'organization': 'Teknium', 'version': '2.5', 'repo_url': 'https://huggingface.co/teknium/OpenHermes-2.5'}])
         got = gguf.Metadata.apply_metadata_heuristic(gguf.Metadata(), model_card, None, None)
         self.assertEqual(got, expect)
+
+    def test_load_model_card_norwegian_language(self):
+        # a plain "no" is the language code for Norwegian, not a boolean
+        for language, expect in (
+            ("\n- no\n- nb", ["no", "nb"]),
+            ("\n- no  # Norwegian\n- nb", ["no", "nb"]),
+            ("\n- no \n- nb", ["no", "nb"]),
+            (" [en, no]", ["en", "no"]),
+            (" no", "no"),
+        ):
+            with self.subTest(language=language), tempfile.TemporaryDirectory() as model_dir:
+                (Path(model_dir) / "README.md").write_text(f"---\nlanguage:{language}\ninference: false\n---\n", encoding="utf-8")
+                got = gguf.Metadata.load_model_card(Path(model_dir))
+                self.assertEqual(got, {"language": expect, "inference": False})
 
     def test_apply_metadata_heuristic_from_hf_parameters(self):
         hf_params = {"_name_or_path": "./hermes-2-pro-llama-3-8b-DPO"}
