@@ -196,7 +196,8 @@ static void test_dry(
     const std::vector<float> & probs, const std::vector<llama_token> & last_tokens,
     const std::vector<float> & expected_probs, float dry_multiplier, float dry_base,
     int dry_allowed_length, int dry_penalty_last_n,
-    const std::vector<std::vector<llama_token>> & seq_breakers
+    const std::vector<std::vector<llama_token>> & seq_breakers,
+    bool reversed = false
 ) {
     GGML_ASSERT(probs.size() == expected_probs.size());
 
@@ -208,10 +209,22 @@ static void test_dry(
         llama_sampler_accept(sampler, last_tokens[i]);
     }
 
+    auto * first = tester.cur_p.data;
+    auto * last  = tester.cur_p.data + tester.cur_p.size;
+    if (reversed) {
+        // candidates that are not indexed by token id
+        std::reverse(first, last);
+    }
+
     DUMP(&tester.cur_p);
     tester.apply(sampler);
     tester.apply(llama_sampler_init_dist(0));
     DUMP(&tester.cur_p);
+
+    if (reversed) {
+        std::reverse(first, last);
+    }
+
     tester.check();
 }
 
@@ -495,6 +508,7 @@ int main(void) {
     test_dry({0.25f, 0.25f, 0.25f, 0.25f}, {0, 1, 2, 0, 1}, {0.296923f, 0.296923f, 0.109232f, 0.296923f}, 1.0f, 1.1f, 2, 5, {});
     test_dry({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 3, 4, 0, 1}, {0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, 1.0f, 1.1f, 2, 6, {{3}});
     test_dry({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 1}, {0.241818f, 0.241818f, 0.032727f, 0.241818f, 0.241818f}, 2.0f, 1.1f, 2, 5, {});
+    test_dry({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 1}, {0.241818f, 0.241818f, 0.032727f, 0.241818f, 0.241818f}, 2.0f, 1.1f, 2, 5, {}, true);
     test_dry({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 3, 4, 0, 1}, {0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, 1.0f, 1.1f, 4, 7, {});
 
     test_top_n_sigma({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.428571f, 0.571429f}, 1.00f);
