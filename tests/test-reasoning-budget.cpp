@@ -333,6 +333,21 @@ static void test_reasoning_budget_end_match() {
         llama_sampler_free(sampler);
     }
 
+    // prefill past the budget: tokens that were not forced do not advance the forced sequence
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102, 101}, 2, REASONING_BUDGET_IDLE);
+
+        llama_sampler_accept(sampler, 100); // COUNTING
+        llama_sampler_accept(sampler, 50);
+        llama_sampler_accept(sampler, 51);  // budget exhausted, FORCING
+        llama_sampler_accept(sampler, 52);  // prompt token, not forced
+        llama_sampler_accept(sampler, 53);  // prompt token, not forced
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+        GGML_ASSERT(get_forced_token(sampler, 104) == 102);
+
+        llama_sampler_free(sampler);
+    }
+
     // forced_tokens not ending with a known end sequence records nothing
     {
         auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102}, 0, REASONING_BUDGET_FORCING);
@@ -394,13 +409,13 @@ int main(void) {
 
     // Test 2: Budget exhausted, forcing should occur
     // Flow: i=0 apply()->passthrough, accept(100)->COUNTING; i=1 accept(50)->remaining=1
-    // i=2 accept(51)->remaining=0->FORCING; i=3 apply() forces token[0]; i=4 apply() forces token[1]
+    // i=2 accept(51)->remaining=0->FORCING; i=3 apply() forces token[0], accept(102)->force_pos=1; i=4 apply() forces token[1]
     // At i=4, accept() advances force_pos to 2 which equals forced_tokens.size(), so state becomes DONE
     {
         const std::vector<llama_token> start = {100};
         const std::vector<llama_token> end = {101};
         const std::vector<llama_token> forced = {102, 101}; // forced message + end
-        const std::vector<llama_token> sequence = {100, 50, 51, 52, 53}; // start + 4 tokens (budget=2)
+        const std::vector<llama_token> sequence = {100, 50, 51, 102, 101}; // start + 2 tokens + forced sequence (budget=2)
 
         test_reasoning_budget("budget exhausted forcing", sequence, {start}, {end}, forced,
             2,      // budget of 2 tokens
@@ -411,11 +426,12 @@ int main(void) {
 
     // Test 3: Activate immediately with budget=0, forcing should start right away
     // Flow: init promotes COUNTING+budget=0 to FORCING, so apply() sees FORCING at i=0
+    // i=0 accept(102)->force_pos=1; i=1 accept(101)->force_pos=2->DONE
     {
         const std::vector<llama_token> start = {100};
         const std::vector<llama_token> end = {101};
         const std::vector<llama_token> forced = {102, 101};
-        const std::vector<llama_token> sequence = {100, 50, 51, 52}; // start token first, then 3 tokens
+        const std::vector<llama_token> sequence = {102, 101, 50, 51}; // forced sequence first, then 2 tokens
 
         test_reasoning_budget("activate immediately budget=0", sequence, {start}, {end}, forced,
             0,      // budget of 0 tokens
@@ -440,11 +456,12 @@ int main(void) {
     // Test 5: Activate immediately with budget > 0, count down then force
     // Flow: i=0 accept(50)->remaining=1, i=1 accept(51)->remaining=0->FORCING
     // Forcing starts at i=2 (apply sees FORCING after accept at i=1 transitioned)
+    // i=2 accept(102)->force_pos=1; i=3 accept(101)->force_pos=2->DONE
     {
         const std::vector<llama_token> start = {100};
         const std::vector<llama_token> end = {101};
         const std::vector<llama_token> forced = {102, 101};
-        const std::vector<llama_token> sequence = {50, 51, 52, 53};
+        const std::vector<llama_token> sequence = {50, 51, 102, 101};
 
         test_reasoning_budget("activate immediately with budget", sequence, {start}, {end}, forced,
             2,      // budget of 2 tokens
@@ -461,13 +478,13 @@ int main(void) {
     //       i=2 accept(101)->end_matcher matches, DONE;
     //       i=3 accept(100)->re-arm, COUNTING rem=2;
     //       i=4 accept(60)->rem=1; i=5 accept(61)->rem=0->FORCING;
-    //       i=6 apply()->forces token[0]=102, accept(62)->force_pos=1, stay FORCING;
-    //       i=7 apply()->forces token[1]=101, accept(63)->force_pos=2->DONE.
+    //       i=6 apply()->forces token[0]=102, accept(102)->force_pos=1, stay FORCING;
+    //       i=7 apply()->forces token[1]=101, accept(101)->force_pos=2->DONE.
     {
         const std::vector<llama_token> start = {100};
         const std::vector<llama_token> end = {101};
         const std::vector<llama_token> forced = {102, 101};
-        const std::vector<llama_token> sequence = {100, 50, 101, 100, 60, 61, 62, 63};
+        const std::vector<llama_token> sequence = {100, 50, 101, 100, 60, 61, 102, 101};
 
         test_reasoning_budget("multi-block re-arms budget after DONE", sequence, {start}, {end}, forced,
             2,      // budget of 2 tokens (per block)
@@ -478,12 +495,12 @@ int main(void) {
 
     // Test 7: Multiple start sequences - the second sequence activates counting
     // Flow: i=0 accept(110), i=1 accept(111)->COUNTING rem=2; i=2 accept(50)->rem=1;
-    //       i=3 accept(51)->rem=0->FORCING; i=4..5 apply() forces the end sequence
+    //       i=3 accept(51)->rem=0->FORCING; i=4..5 apply() forces the end sequence, accept(102), accept(101)->DONE
     {
         const std::vector<llama_tokens> start = {{100}, {110, 111}};
         const std::vector<llama_tokens> end = {{101}};
         const std::vector<llama_token> forced = {102, 101};
-        const std::vector<llama_token> sequence = {110, 111, 50, 51, 52, 53};
+        const std::vector<llama_token> sequence = {110, 111, 50, 51, 102, 101};
 
         test_reasoning_budget("multiple start sequences", sequence, start, end, forced,
             2,      // budget of 2 tokens
