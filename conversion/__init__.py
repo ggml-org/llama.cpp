@@ -113,6 +113,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "GPTNeoXForCausalLM": "gptneox",
     "GPTRefactForCausalLM": "refact",
     "Gemma2ForCausalLM": "gemma",
+    "Gemma3CausalTextModel": "gemma",
     "Gemma3ForCausalLM": "gemma",
     "Gemma3ForConditionalGeneration": "gemma",
     "Gemma3TextModel": "gemma",
