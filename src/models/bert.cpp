@@ -133,7 +133,7 @@ llama_model_bert::graph::graph(const llm_graph_params & params) : llm_graph_cont
 
             // RoPE
             if (model.arch == LLM_ARCH_NOMIC_BERT || model.arch == LLM_ARCH_NOMIC_BERT_MOE ||
-                model.arch == LLM_ARCH_JINA_BERT_V3) {
+                model.arch == LLM_ARCH_JINA_BERT_V3 || model.arch == LLM_ARCH_GTE) {
                 Qcur = build_rope(Qcur, inp_pos, il);
                 Kcur = build_rope(Kcur, inp_pos, il);
             }
@@ -198,6 +198,13 @@ llama_model_bert::graph::graph(const llm_graph_params & params) : llm_graph_cont
                     model.layers[il].ffn_gate, NULL,
                     model.layers[il].ffn_down, model.layers[il].ffn_down_b, NULL,
                     type_op, LLM_FFN_PAR, il);
+            cb(cur, "ffn_out", il);
+        } else if (model.arch == LLM_ARCH_GTE) {
+            cur = build_ffn(cur,
+                    model.layers[il].ffn_up, NULL,
+                    model.layers[il].ffn_gate, NULL,
+                    model.layers[il].ffn_down, model.layers[il].ffn_down_b, NULL,
+                    LLM_FFN_GELU_ERF, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
             cur = build_ffn(cur,
