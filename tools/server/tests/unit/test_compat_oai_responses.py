@@ -9,6 +9,48 @@ def create_server():
     global server
     server = ServerPreset.tinyllama2()
 
+
+def test_responses_completed_assistant_message():
+    global server
+    server.jinja = True
+    server.chat_template_file = "../../../models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja"
+    server.start()
+
+    messages = [
+        {"role": "user", "content": "What is the best book?"},
+        {"role": "assistant", "content": "The best book is the one you finish."},
+    ]
+    response_input = [
+        messages[0],
+        {
+            "type": "message",
+            "role": "assistant",
+            "id": "msg_previous",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": messages[1]["content"], "annotations": []}],
+        },
+    ]
+    chat = server.make_request("POST", "/chat/completions", data={
+        "messages": messages,
+        "max_tokens": 8,
+    })
+    assert chat.status_code == 200
+    chat_tokens = chat.body["usage"]["prompt_tokens"]
+
+    for extra_params in ({"continue_final_message": True, "add_generation_prompt": False}, {}):
+        data = {"input": response_input, "extra_params": extra_params}
+        count = server.make_request("POST", "/responses/input_tokens", data=data)
+        response = server.make_request("POST", "/responses", data={**data, "max_output_tokens": 8})
+        assert count.status_code == 200
+        assert response.status_code == 200
+        input_tokens = count.body["input_tokens"]
+        assert response.body["usage"]["input_tokens"] == input_tokens
+        if extra_params:
+            assert input_tokens == chat_tokens
+        else:
+            assert input_tokens > chat_tokens
+
+
 def test_responses_with_openai_library():
     global server
     server.start()
