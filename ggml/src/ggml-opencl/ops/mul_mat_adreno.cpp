@@ -5114,6 +5114,15 @@ struct ggml_cl_a7_dp4a_plane {
     size_t           width;
 };
 
+// X1E: the library dp4a GEMM also takes 2 to 31 tokens, ahead of the coopk c8 kernels
+static bool ggml_cl_a7_dp4a_few_tokens(const ggml_backend_opencl_context * backend_ctx, const ggml_cl_a7_dp4a_gemm & g) {
+    static const char * env = getenv("GGML_OPENCL_A7_DP4A_FEW_TOKENS");
+    if (g.gemm == nullptr) {
+        return false;
+    }
+    return env ? atoi(env) != 0 : backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E;
+}
+
 static bool ggml_cl_mul_mat_a7_dp4a(ggml_backend_opencl_context * backend_ctx, ggml_cl_a7_dp4a_gemm & g,
                                     std::initializer_list<ggml_cl_a7_dp4a_plane> planes,
                                     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -5121,7 +5130,9 @@ static bool ggml_cl_mul_mat_a7_dp4a(ggml_backend_opencl_context * backend_ctx, g
     const int64_t K = src0->ne[0];
     const int64_t N = src1->ne[1];
 
-    if (!g.gemm || src0->view_src != nullptr || N < 32 || M % 2 != 0 || K % g.k_align != 0 ||
+    const int64_t n_min = ggml_cl_a7_dp4a_few_tokens(backend_ctx, g) ? 2 : 32;
+
+    if (!g.gemm || src0->view_src != nullptr || N < n_min || M % 2 != 0 || K % g.k_align != 0 ||
         src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
         src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || dst->nb[1] != (size_t)M * sizeof(float)) {
         return false;
@@ -5468,7 +5479,8 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
     int N = ne1;
     int K = ne00;
 
-    if (ggml_cl_mul_mat_q4_0_f32_coopk_bin_c8(backend_ctx, src0, src1, dst)) {
+    if (!ggml_cl_a7_dp4a_few_tokens(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q4_0) &&
+        ggml_cl_mul_mat_q4_0_f32_coopk_bin_c8(backend_ctx, src0, src1, dst)) {
         return;
     }
 
@@ -7895,8 +7907,10 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
     int N = ne1;
     int K = ne00;
 
+    const bool a7_few_tokens = ggml_cl_a7_dp4a_few_tokens(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q4_K);
+
     const int coopk_c8_min_n = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E ? 2 : 5;
-    if (backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_bin_c8 != nullptr &&
+    if (!a7_few_tokens && backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_bin_c8 != nullptr &&
         N >= coopk_c8_min_n && N <= 8 && M > 0 && K > 0 && M % 256 == 0 && K % 256 == 0 &&
         src0->ne[0] == K && src0->ne[1] == M && dst->ne[1] == N &&
         K <= INT_MAX / 8 && (int64_t) M * K / 8 <= INT_MAX &&
@@ -7988,7 +8002,7 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
     }
 
     // CoopK handles with _bin use the bin weight layout (uint-transposed q), with K-major Q8_1 activations (K contiguous).
-    if (ne1 >= 2 && ne1 <= 4 &&
+    if (ne1 >= 2 && ne1 <= (a7_few_tokens ? 2 : 4) &&
         ggml_cl_coopk_dp4a_narrow_on(backend_ctx, dst, backend_ctx->mul_mat.rows_coopk_dp4a_q4_k) &&
         backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_bin_c4 != nullptr &&
         ((ne1 <= 2) ? backend_ctx->mul_mat.kernel_gemm_coopk_q4_k_q8_1_dp4a_bin_c2
@@ -9629,7 +9643,8 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const gg
     const int N = ne1;
     const int K = ne00;
 
-    if (backend_ctx->mul_mat.kernel_gemm_coopk_q6_k_q8_1_dp4a_bin_c8 != nullptr &&
+    if (!ggml_cl_a7_dp4a_few_tokens(backend_ctx, backend_ctx->mul_mat.a7_dp4a_q6_K) &&
+        backend_ctx->mul_mat.kernel_gemm_coopk_q6_k_q8_1_dp4a_bin_c8 != nullptr &&
         N >= 2 && N <= 8 && M > 0 && K > 0 && M % 4 == 0 && K % 256 == 0 &&
         src0->ne[0] == K && src0->ne[1] == M && dst->ne[1] == N &&
         K <= INT_MAX / 8 && (int64_t) M * K / 8 <= INT_MAX &&
