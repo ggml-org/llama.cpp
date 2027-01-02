@@ -863,6 +863,12 @@ static void ggml_cuda_mmvq_switch_type(
 // ---------------------------------------------------------------------------------------------
         CASE(GGML_TYPE_MXFP4);
         CASE(GGML_TYPE_NVFP4);
+// ---------------------------------------------------------------------------------------------
+        CASE(GGML_TYPE_JQ2_K);
+        CASE(GGML_TYPE_JQ3_K);
+        CASE(GGML_TYPE_JQ4_K);
+        CASE(GGML_TYPE_JQ5_K);
+        CASE(GGML_TYPE_JQ6_K);
         default:
             GGML_ABORT("fatal error");
     }
