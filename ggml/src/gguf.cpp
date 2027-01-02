@@ -355,6 +355,11 @@ struct gguf_reader {
         return start_offset;
     }
 
+    // bytes left to read from the current position
+    uint64_t remain() const {
+        return nbytes_remain;
+    }
+
     bool seek(uint64_t absolute_offset) const {
         const uint64_t end_offset = uint64_t(data_offset) + nbytes_remain;
         if (absolute_offset > end_offset) {
@@ -834,6 +839,15 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
             mem_size = overhead;
         } else {
+            // the file must hold the whole data section, fail here instead of
+            // trying to allocate a buffer the file cannot fill
+            if (ctx->size > gr.remain()) {
+                GGML_LOG_ERROR("%s: tensor data size %zu exceeds remaining file size %" PRIu64 " bytes\n",
+                    __func__, ctx->size, gr.remain());
+                gguf_free(ctx);
+                return nullptr;
+            }
+
             if ((n_tensors + 1) != 0 && SIZE_MAX / (n_tensors + 1) < ggml_tensor_overhead()) {
                 GGML_LOG_ERROR("%s: memory size overflow while allocating ggml context\n", __func__);
                 gguf_free(ctx);
